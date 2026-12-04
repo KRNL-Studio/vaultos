@@ -109,12 +109,19 @@ Agents that work through a shell use `vaultos-agent`, with the same token discov
 vaultos-agent status | whoami | projects | pending
 vaultos-agent keys PROJECT
 vaultos-agent search TEXT
-vaultos-agent inject PROJECT /absolute/project/.env --keys A,B --format dotenv
+vaultos-agent exec PROJECT [--keys A,B] -- ./deploy.sh       # values in the command's environment only
+vaultos-agent exec PROJECT --file P8_KEY=KEY_PATH -- ./upload.sh   # one key as a file, removed at the end
+vaultos-agent inject PROJECT --temp --keys A,B [--ttl-minutes 10]  # a file in the secrets folder, removed later
+vaultos-agent inject PROJECT /absolute/project/.env --keys A,B --format dotenv   # a file you keep
 printf %s "$VALUE" | vaultos-agent add PROJECT KEY --note "optional"
 vaultos-agent import PROJECT /absolute/project/.env [--create-project]
 vaultos-agent run PROJECT [--keys A,B] -- npm test           # run scope; output is masked
 vaultos-agent request-access --project PROJECT --scope read --reason "why"
 ```
+
+Prefer `exec` whenever a command only needs the values while it runs: it writes no file, so there is nothing for an agent to `cat` into its chat. It uses the inject scope and runs COMMAND here, as the agent, with the project's approved values in its environment (keys awaiting approval are left out and named on stderr), streams its output with every value replaced by `<concealed by VaultOS>`, and exits with its exit code; there is no time limit and stdin is passed through. Under the hood the owner writes the values to a new private folder in the VaultOS secrets folder and `exec` reads and deletes that file before starting the command. `--file KEY[=VAR]` (repeatable) is for tools that only read a key from a file, such as an App Store Connect `.p8`: KEY is written to a 0600 file in that folder instead of the environment, VAR (default `KEY_FILE`) is set to its path, and the folder is removed when the command ends, or by the owner soon after if `exec` is killed.
+
+The **VaultOS secrets folder** is the one place VaultOS writes short-lived secret files: `~/Library/Caches/VaultOS-Preview/secrets` on macOS, `$XDG_RUNTIME_DIR/VaultOS-Preview/secrets` (else `~/.cache/VaultOS-Preview/secrets`) on Linux, and `<data directory>-secrets` beside a vault kept elsewhere with `VAULTOS_DATA_DIR`. It is 0700; each use gets its own 0700 folder named `<expiry>-<random>` holding 0600 files. `inject PROJECT --temp` (inject scope, no approved folder needed, since the owner picks the path) writes there and prints the file's path; the owner removes it after `--ttl-minutes` (1 to 60, default 10). `inject PROJECT FILE` still writes, and merges into, a file you name inside an approved folder; use it only for a file that has to stay, such as a project's `.env` for a dev server.
 
 Successful enrollment and other metadata commands return JSON without secret values or tokens. `add` reads the value from stdin only and refuses one passed as an argument. `--replace` turns off merging. Sync is an owner action, so agents cannot request a round. Exit codes: 2 usage, 3 not running, 4 locked, 5 token problem.
 

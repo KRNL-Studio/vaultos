@@ -1205,3 +1205,196 @@ fn live_enrollment_requires_review_and_saves_private_tokens() {
         1
     );
 }
+
+/// `exec` gives a command the values in its environment only, or as a 0600 file in the
+/// VaultOS secrets folder that is gone when it ends; `inject --temp` writes to that folder.
+#[test]
+fn the_agent_execs_with_values_only_in_its_environment() {
+    const PEM: &str = "-----BEGIN PRIVATE KEY-----\nsynthetic-pem-body\n-----END PRIVATE KEY-----";
+    let env = Env::with_vault();
+    let token = {
+        let mut store = Store::new(&env.data).unwrap();
+        store.unlock(&SecretString::new(PW), None).unwrap();
+        store
+            .set_item(
+                "Example App",
+                &Fields {
+                    key: "PEM_KEY".into(),
+                    value: Some(SecretString::new(PEM)),
+                    ..Default::default()
+                },
+                "human",
+            )
+            .unwrap();
+        let scopes = ["read", "inject"].map(str::to_owned);
+        store
+            .enrol_agent(
+                "Exec Agent",
+                Some(&scopes),
+                &["Example App".to_owned()],
+                &[env.work.to_string_lossy().into_owned()],
+                Wildcards::default(),
+            )
+            .unwrap()
+            .token
+            .expose()
+            .to_owned()
+    };
+    let cfg = Config {
+        data_dir: env.data.clone(),
+        idle_lock: None,
+        wait_for_owner: false,
+        sync_repo: None,
+        confirm: None,
+    };
+    let daemon = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(cfg))
+    });
+    let owner = Client::with_token(env.data.clone(), None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while owner.live(Duration::from_millis(500)).is_none() {
+        assert!(Instant::now() < deadline, "the daemon did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(env.admin(&["unlock"]).json()["locked"], false);
+    let secrets = env.root.join("data-secrets");
+    let uses = || std::fs::read_dir(&secrets).map(|d| d.count()).unwrap_or(0);
+    let no_value = |o: &Out| {
+        for v in [VALUE, "synthetic-pem-body"] {
+            assert!(
+                !o.stdout.contains(v) && !o.stderr.contains(v),
+                "{}{}",
+                o.stdout,
+                o.stderr
+            );
+        }
+    };
+
+    // Values reach the command's environment, its output is masked and no file is left.
+    let check = r#"test "$HUMAN_KEY" = synthetic-human-value || exit 9
+        test -z "$VAULTOS_AGENT_TOKEN" || exit 8
+        printf %s "$HUMAN_KEY"; exit 7"#;
+    let ran = env.agent(
+        &["exec", "Example App", "--", "/bin/sh", "-c", check],
+        "",
+        &token,
+    );
+    no_value(&ran);
+    assert_eq!(
+        (ran.code, ran.stdout.as_str()),
+        (7, "<concealed by VaultOS>"),
+        "{}",
+        ran.stderr
+    );
+    assert_eq!(mode(&secrets), 0o700);
+    assert_eq!(uses(), 0, "nothing is left in the secrets folder");
+
+    // A key asked for as a file is a 0600 file in the secrets folder, not a variable, and it
+    // is removed when the command ends.
+    let check = r#"test -z "$PEM_KEY" || exit 9
+        test -n "$(find "$KEY_PATH" -perm 600)" || exit 8
+        test "$(cat "$KEY_PATH")" = "$(printf '%s\n%s\n%s' '-----BEGIN PRIVATE KEY-----' synthetic-pem-body '-----END PRIVATE KEY-----')" || exit 7
+        printf %s "$KEY_PATH""#;
+    let ran = env.agent(
+        &[
+            "exec",
+            "Example App",
+            "--keys",
+            "HUMAN_KEY",
+            "--file",
+            "PEM_KEY=KEY_PATH",
+            "--",
+            "/bin/sh",
+            "-c",
+            check,
+        ],
+        "",
+        &token,
+    );
+    no_value(&ran);
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    let key_path = PathBuf::from(&ran.stdout);
+    assert!(key_path.starts_with(&secrets), "{}", ran.stdout);
+    assert!(!key_path.exists() && uses() == 0, "the key file is removed");
+
+    // A missing file key runs nothing and leaves nothing.
+    let missing = env.agent(
+        &[
+            "exec",
+            "Example App",
+            "--file",
+            "NO_SUCH_KEY",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit 0",
+        ],
+        "",
+        &token,
+    );
+    assert_eq!(missing.code, 1);
+    assert!(
+        missing.stderr.contains("nothing was run"),
+        "{}",
+        missing.stderr
+    );
+    assert_eq!(uses(), 0);
+    assert_eq!(
+        env.agent(
+            &["exec", "Example App", "--file", "a-b", "--", "true"],
+            "",
+            &token
+        )
+        .code,
+        2
+    );
+
+    // inject --temp: the owner picks a private file in the secrets folder.
+    let temp = env.agent(
+        &[
+            "inject",
+            "Example App",
+            "--temp",
+            "--ttl-minutes",
+            "1",
+            "--keys",
+            "HUMAN_KEY",
+        ],
+        "",
+        &token,
+    );
+    no_value(&temp);
+    let temp = temp.json();
+    assert_eq!(
+        (&temp["wrote"], &temp["deleteAfterSeconds"]),
+        (&json!(1), &json!(60))
+    );
+    let file = PathBuf::from(temp["file"].as_str().unwrap());
+    assert!(file.starts_with(&secrets), "{file:?}");
+    assert_eq!((mode(&file), mode(file.parent().unwrap())), (0o600, 0o700));
+    // FILE or --temp, not both or neither.
+    assert_eq!(env.agent(&["inject", "Example App"], "", &token).code, 2);
+    assert_eq!(
+        env.agent(&["inject", "Example App", "x.env", "--temp"], "", &token)
+            .code,
+        2
+    );
+    // The old way still writes the file it is given.
+    let old = env
+        .agent(
+            &["inject", "Example App", "old.env", "--format", "dotenv"],
+            "",
+            &token,
+        )
+        .json();
+    assert_eq!(old["wrote"], 2);
+
+    assert_eq!(env.human(&["lock"], "").json()["locked"], true);
+    assert_eq!(env.admin(&["--stop-backend", "projects"]).code, 0);
+    daemon.join().unwrap().unwrap();
+}

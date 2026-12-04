@@ -1,6 +1,7 @@
 //! `vaultos-agent`: ask for enrollment, then make requests to `vaultosd` with the
-//! agent token. Values are never printed. `run`
-//! gives an allowed command a project's values and masks them in its output.
+//! agent token. Values are never printed. `exec` runs a command here with a project's values
+//! in its environment only (no file is left), `run` has the owner run an allowed command with
+//! them, and both mask them in the command's output.
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -66,10 +67,34 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Write approved keys into FILE (merges by default)
+    /// Run COMMAND here with approved keys in its environment only; nothing is written to
+    /// disk unless --file asks for a key file, which is removed when COMMAND ends (inject scope)
+    Exec {
+        project: String,
+        /// Only these keys (comma-separated)
+        #[arg(long, value_name = "A,B")]
+        keys: Option<String>,
+        /// Give KEY to COMMAND as a private file in the VaultOS secrets folder instead of as a
+        /// variable, with VAR (default KEY_FILE) set to its path; repeatable
+        #[arg(long = "file", value_name = "KEY[=VAR]")]
+        files: Vec<String>,
+        /// The command and its arguments, after --
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Write approved keys into FILE (merges by default). Prefer `exec`, which writes no file;
+    /// --temp writes to the VaultOS secrets folder and removes the file after a few minutes
     Inject {
         project: String,
-        file: PathBuf,
+        #[arg(required_unless_present = "temp", conflicts_with = "temp")]
+        file: Option<PathBuf>,
+        /// Write to a new private file in the VaultOS secrets folder, removed after --ttl-minutes
+        #[arg(long)]
+        temp: bool,
+        /// With --temp: remove the file after this long (1 to 60)
+        #[arg(long, value_name = "MINUTES", default_value_t = 10, requires = "temp",
+              value_parser = clap::value_parser!(u64).range(1..=60))]
+        ttl_minutes: u64,
         /// Only these keys (comma-separated)
         #[arg(long, value_name = "A,B")]
         keys: Option<String>,
@@ -128,6 +153,14 @@ fn absolute(p: &std::path::Path) -> Result<String> {
         .into_owned())
 }
 
+fn split_keys(k: &str) -> Vec<String> {
+    k.split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn run(command: Command, client: &Client) -> Result<()> {
     let get = |route: &str| client.request("GET", route, None).map_err(Fail::from);
     match command {
@@ -150,38 +183,49 @@ fn run(command: Command, client: &Client) -> Result<()> {
         Command::Keys { project } => emit(&get(&format!("/projects/{}/secrets", enc(&project)))?),
         Command::Search { text } => emit(&get(&format!("/search?q={}", enc(&text.join(" "))))?),
         Command::Pending => emit(&get("/pending")?),
+        Command::Exec {
+            project,
+            keys,
+            files,
+            command,
+        } => vaultos_cli::exec::run(client, &project, keys.as_deref(), &files, command),
         Command::Inject {
             project,
             file,
+            temp,
+            ttl_minutes,
             keys,
             format,
             replace,
         } => {
-            let keys = keys.map(|k| {
-                k.split(',')
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
+            let keys = keys.map(|k| split_keys(&k));
             let format = match format {
                 Format::Dotenv => "dotenv",
                 Format::Json => "json",
                 Format::Shell => "shell",
             };
-            let body = json!({
+            let mut body = json!({
                 "project": project,
-                "target_path": absolute(&file)?,
                 "format": format,
                 "merge": !replace,
                 "keys": keys,
             });
+            match file {
+                Some(file) if !temp => body["target_path"] = json!(absolute(&file)?),
+                _ => {
+                    body["temporary"] = json!(true);
+                    body["ttl_seconds"] = json!(ttl_minutes * 60);
+                }
+            }
             let r = client.request("POST", "/inject", Some(&body))?;
             let mut out = Map::new();
             out.insert("project".into(), r["project"].clone());
             out.insert("file".into(), r["target"].clone());
             out.insert("format".into(), r["format"].clone());
             out.insert("wrote".into(), r["count"].clone());
+            if temp {
+                out.insert("deleteAfterSeconds".into(), r["deleteAfterSeconds"].clone());
+            }
             if r["heldForApproval"].as_array().is_some_and(|h| !h.is_empty()) {
                 out.insert("heldForApproval".into(), r["heldForApproval"].clone());
             }
@@ -254,13 +298,7 @@ fn run(command: Command, client: &Client) -> Result<()> {
             command,
         } => {
             use std::io::Write;
-            let keys = keys.map(|k| {
-                k.split(',')
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            });
+            let keys = keys.map(|k| split_keys(&k));
             let mut body = json!({
                 "project": project,
                 "command": command,

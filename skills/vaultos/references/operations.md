@@ -55,8 +55,12 @@ and one-time code custom fields are never sent to agents.
 
 Agents without MCP can run `vaultos-agent`, which ships next to `vaultos-mcp` in
 the app, with the same token configuration: `status`, `whoami`,
-`projects`, `keys`, `search`, `inject PROJECT FILE [--keys A,B] [--format F]
-[--replace]`, `add PROJECT KEY` (value on stdin only), `import PROJECT FILE
+`projects`, `keys`, `search`, `exec PROJECT [--keys A,B] [--file KEY[=VAR]] --
+COMMAND` (inject scope; the values are only in COMMAND's environment and its
+output is masked; `--file` gives one key as a 0600 file, path in VAR, removed when
+COMMAND ends), `inject PROJECT --temp [--keys A,B] [--ttl-minutes N]` (a file in
+the VaultOS secrets folder that the owner removes after N minutes), `inject PROJECT
+FILE [--keys A,B] [--format F] [--replace]`, `add PROJECT KEY` (value on stdin only), `import PROJECT FILE
 [--create-project]`, `pending`, `run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` (run scope; the owner runs
 it and prints masked output when it ends) and `request-access --project P --scope S --reason R [--minutes N]`. Output never contains values. Never
 pass a value as an argument. Exit code 3 means not running and 4 means locked;
@@ -66,6 +70,12 @@ with the desktop open and unlocked. The human reviews and confirms in VaultOS.
 The CLI saves the token to a private file and reports its path.
 
 ## Injection details
+
+- To run a build, deploy, upload or test that needs secrets, use `vaultos-agent
+  exec PROJECT -- COMMAND` (or `--file KEY=VAR` for a tool that wants a key file),
+  not `inject` followed by `source`: no file is left for anyone to print. Use
+  `inject --temp` when another program must read a file; never `cat`, `head` or
+  `grep` it. Write an `inject PROJECT FILE` file only when it must stay.
 
 - Use absolute target paths within granted existing folders and select the keys
   needed for the application. Omitted `keys` requests all eligible records;

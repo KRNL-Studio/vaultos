@@ -10,6 +10,8 @@ use vaultos_core::agents::{Enrollment, Selection};
 use vaultos_core::{fs_safe, SecretString};
 use zeroize::Zeroizing;
 
+pub mod exec;
+
 /// A failure to report: the message goes to stderr and `code` is the exit status.
 #[derive(Debug)]
 pub struct Fail {

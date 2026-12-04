@@ -33,6 +33,7 @@ pub mod native_host;
 pub mod paths;
 pub mod providers;
 pub mod refs;
+pub mod scratch;
 pub mod secret;
 pub mod secret_key;
 pub mod session;

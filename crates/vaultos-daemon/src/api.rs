@@ -752,8 +752,86 @@ fn inject(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<
         Some(Value::String(s)) => Format::parse(s)?,
         Some(_) => return Err(invalid("Unsupported format")),
     };
+    if body.get("temporary") == Some(&Value::Bool(true)) {
+        return inject_temporary(store, cx, body, &id, format, keys.as_deref());
+    }
     let target = cx.file(store, body.get("target_path"))?;
     to_json(&store.inject(&id, &target, format, merge, keys.as_deref(), &cx.actor)?)
+}
+
+pub const TEMPORARY_DEFAULT_SECONDS: u64 = 600;
+pub const TEMPORARY_MAX_SECONDS: u64 = 3600;
+
+/// `inject` with `temporary: true`: the owner, not the agent, picks the file, in a new private
+/// folder in the one secrets folder ([`vaultos_core::scratch`]), and removes it after
+/// `ttl_seconds` (default ten minutes) unless the process that holds it is still running.
+fn inject_temporary(
+    store: &mut Store,
+    cx: &Ctx<'_>,
+    body: &Map<String, Value>,
+    id: &str,
+    format: Format,
+    keys: Option<&[String]>,
+) -> Result<Value> {
+    if body.get("target_path").is_some_and(|t| !t.is_null()) {
+        return Err(invalid(
+            "A temporary inject picks its own file; leave out target_path",
+        ));
+    }
+    let ttl = match body.get("ttl_seconds") {
+        None | Some(Value::Null) => TEMPORARY_DEFAULT_SECONDS,
+        Some(v) => v
+            .as_u64()
+            .filter(|t| (1..=TEMPORARY_MAX_SECONDS).contains(t))
+            .ok_or_else(|| invalid("ttl_seconds must be 1 to 3600"))?,
+    };
+    let base = vaultos_core::scratch::secrets_dir(store.data_dir());
+    vaultos_core::scratch::sweep(&base);
+    let dir = vaultos_core::scratch::new_use_dir(&base, Duration::from_secs(ttl))?;
+    let name = match format {
+        Format::Dotenv => "values.env",
+        Format::Shell => "values.sh",
+        Format::Json => "values.json",
+    };
+    let injected = store.inject(id, &dir.join(name), format, false, keys, &cx.actor);
+    if injected.is_err() {
+        vaultos_core::scratch::remove(&dir);
+    }
+    let mut out = to_json(&injected?)?;
+    out["temporary"] = json!(true);
+    out["deleteAfterSeconds"] = json!(ttl);
+    sweep_later(base);
+    Ok(out)
+}
+
+/// Sweeps the secrets folder every 15 seconds until nothing is left in it, so a temporary file
+/// is removed soon after it expires (or after the process holding it ends). One sweeper runs
+/// at a time.
+fn sweep_later(base: std::path::PathBuf) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("vaultos-secrets-sweep".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(15));
+                if vaultos_core::scratch::sweep(&base) > 0 {
+                    continue;
+                }
+                RUNNING.store(false, Ordering::SeqCst);
+                // A use added after that sweep, while this one still ran, is this sweeper's.
+                if vaultos_core::scratch::sweep(&base) == 0 || RUNNING.swap(true, Ordering::SeqCst)
+                {
+                    break;
+                }
+            }
+        });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
 }
 
 fn import(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<Value> {
