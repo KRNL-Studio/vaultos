@@ -20,12 +20,28 @@ Coding client → vaultos-mcp      Shell agent → vaultos-agent      Browser ex
 | Crate | Role |
 | --- | --- |
 | `vaultos-core` | Format v4, the store, the audit chain, the v3 upgrade, file safety, process hardening. `sites.rs` matches pages to saved logins by registrable domain (the vendored Public Suffix List), `store/browser.rs` keeps browser pairings and finds, fills and saves logins, and `native_host.rs` registers the browser helper |
-| `vaultos-daemon` (`vaultosd`) | The owner's server. `server.rs` serves HTTP/1.1 (hyper, tokio) on `vaultosd.sock`, accepts only peers with this user's id, and requires the session token from `daemon.json` on every route but `/status`. `api.rs` authorizes each agent request independently for scopes, project and folder grants, just-in-time grants and approvals; for `POST /run` it checks the command and reads the values, and `server.rs` then starts the command in the owner, so the agent gets only its masked output. `human.rs` serves `POST /human/values` to `vaultos read`, `render`, `run` and `scan`, confirmed per request with the password or the app's Touch ID. `access.rs` keeps just-in-time grants in memory, `ssh_agent.rs` is the opt-in SSH agent on `ssh-agent.sock`, and `browser.rs` serves the browser extension's `/browser/*` routes (pairing confirmed by the human; every other route needs the pairing key from the paired extension's origin; agent tokens refused). A guard loop restores `daemon.json`, reloads `vault.enc` when another writer replaced it and applies the idle lock. `autosync.rs` runs sync rounds, holding the store only for their local steps. `run_embedded` lets the desktop and service mode run the same server in-process |
+| `vaultos-daemon` (`vaultosd`) | The owner's server. `server.rs` serves HTTP/1.1 (hyper, tokio) on `vaultosd.sock`, accepts only peers with this user's id, and requires the session token from `daemon.json` on every route but `/status`. `api.rs` authorizes each agent request independently for scopes, project and folder grants, just-in-time grants and approvals; both `POST /run` and `POST /jobs/start` use the same command checks and environment plan. `jobs.rs` owns the supervised processes, masked logs and access checks for `POST /jobs`. The human can inspect or stop them through `/human/admin`. `human.rs` serves `POST /human/values` to `vaultos read`, `render`, `run` and `scan`, confirmed per request with the password or the app's Touch ID. `access.rs` keeps just-in-time grants in memory, `ssh_agent.rs` is the opt-in SSH agent on `ssh-agent.sock`, and `browser.rs` serves the browser extension's `/browser/*` routes (pairing confirmed by the human; every other route needs the pairing key from the paired extension's origin; agent tokens refused). A guard loop restores `daemon.json`, reloads `vault.enc` when another writer replaced it and applies the idle lock. `autosync.rs` runs sync rounds, holding the store only for their local steps. `run_embedded` lets the desktop and service mode run the same server in-process |
 | `vaultos-client` | Finds the owner through `daemon.json` and a trusted socket path, discovers the agent token and maps errors to exit codes. It never starts an owner. `run.rs` starts commands with masked output, and `ssh.rs` talks to an SSH agent's socket |
 | `vaultos-mcp` | The stdio MCP bridge (rmcp) with the tool names and schemas in `tools.json`. It keeps no vault state; each tool call is one owner request |
 | `vaultos-cli` (`vaultos`, `vaultos-agent`, `vaultos-ssh-sign`, `vaultos-browser`) | The human CLI, which shares project, item, agent and pending commands in `vaultos-core/src/admin.rs` with the unlocked owner via `/human/admin`, opens the vault itself under the owner lock offline or for exclusive operations, and talks to the owner for `start`, `unlock`, `lock`, `stop`, `status`, `sync now` and, while it runs, `read`, `render`, `run` and `scan`; the agent shell client; Git's SSH signing program; and the browser extension's native messaging host, which relays length-prefixed JSON from the browser to the owner and keeps nothing |
 | `vaultos-sync` | Sync format 3: `scope.rs` verifies membership, rotates ciphertext and migrates repositories. `lib.rs` encrypts, signs, verifies and merges. `git.rs` runs Git with argument arrays, disabled hooks and known paths only |
 | `vaultos-desktop` (`VaultOS`) | The Tauri v2 app (below) |
+
+The owner gives each [supervised job](AGENTS.md#supervised-jobs) a worker
+that reads masked output and checks the deadline independently of client
+connections. It never needs the store mutex. Worker exits wake the owner
+to sign the outcome. The owner schedules the next grant expiry and rechecks
+access on saves, reloads, temporary access changes and job queries. A pre-lock hook
+stops and joins the workers while their exits can still be signed. The
+registry lives only in memory.
+
+For local `vaultos-agent exec`, `POST /inject/exec` checks the agent's inject
+scope, project and key approvals. `server/exec.rs` returns metadata and sends
+the values on a one-use Unix socket beside the owner socket. Only the original
+user and process can collect them, and a lock cancels a pending handoff.
+`vaultos-cli/src/exec.rs` launches the command and masks its output. Only
+`--file` creates secret files. Both ends guard that directory so a dropped
+connection also releases it.
 
 The [headless Linux service](LINUX-SERVER.md) runs `vaultosd` directly. It starts
 locked by default. With unattended unlock enabled, `unlock.rs` checks for
@@ -33,7 +49,11 @@ manual locks before reading the startup credential. The owner verifies the
 master password and any Secret Key on each `POST /human/admin`. Direct desktop
 enrollment uses a separate review route. `vaultos sync now` asks the owner
 for one round. Other CLI sync commands, including device scoping and migration,
-take the owner lock and open the vault directly.
+take the owner lock and open the vault directly. For password rotation, the
+CLI derives the new wrapping keys before staging a managed credential, using
+the startup reader's file checks. It defers termination signals while it saves
+the vault and installs the credential. The configuration lock also protects
+cleanup of staged files abandoned by a previous process.
 
 `vaultos connect` validates the installed helpers and plans user config edits
 in `vaultos-cli/src/bin/vaultos/connection_config.rs`. The CLI alone handles

@@ -387,7 +387,7 @@ impl State {
             .items
             .iter()
             .position(|i| i.meta.key == key_or_id || i.id == key_or_id)
-            .ok_or_else(|| Error::not_found("secret not found"))
+            .ok_or_else(|| Error::missing_key(key_or_id))
     }
 
     fn tombstone(&mut self, reference: String, actor: &str, label: Map<String, Value>) {
@@ -597,6 +597,11 @@ fn check_secret_key(header: Option<&SecretKeyHeader>, given: Option<&SecretKey>)
     }
 }
 
+/// Owner resources whose shutdown must be audited before the signing key is dropped.
+pub trait BeforeLock: std::fmt::Debug + Send + Sync {
+    fn before_lock(&self, store: &mut Store);
+}
+
 #[derive(Debug)]
 pub struct Store {
     data_dir: PathBuf,
@@ -610,6 +615,23 @@ pub struct Store {
     pending: Option<State>,
     /// How many times the vault was locked, so approvals given while it was open end with it.
     locks: u64,
+    changes: u64,
+    before_lock: Option<std::sync::Arc<dyn BeforeLock>>,
+}
+
+/// A verified password change. Keep the store exclusively borrowed until the
+/// caller saves the new keys or drops the change without writing anything.
+#[derive(Debug)]
+#[must_use = "a prepared password change must be committed to take effect"]
+pub struct PasswordChange<'a> {
+    store: &'a mut Store,
+    next: Keys,
+}
+
+impl PasswordChange<'_> {
+    pub fn commit(self) -> Result<()> {
+        self.store.save_keys(self.next, "change_password")
+    }
 }
 
 impl Store {
@@ -625,6 +647,8 @@ impl Store {
             batching: false,
             pending: None,
             locks: 0,
+            changes: 0,
+            before_lock: None,
         })
     }
 
@@ -770,6 +794,7 @@ impl Store {
                 Err(e) => (None, Some(e.to_string())),
             },
         };
+        self.changes += 1;
         self.disk_hash = Some(sha256_hex(bytes));
         self.disk_id = id;
         self.pending = None;
@@ -784,8 +809,21 @@ impl Store {
         });
     }
 
+    /// Changed by each successful load or save, including a committed batch. This
+    /// lets the owner recheck grants after a change without doing so on every read.
+    pub fn change_count(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn set_before_lock(&mut self, hook: std::sync::Arc<dyn BeforeLock>) {
+        self.before_lock = Some(hook);
+    }
+
     pub fn lock(&mut self) {
         if self.open.is_some() {
+            if let Some(hook) = self.before_lock.clone() {
+                hook.before_lock(self);
+            }
             self.locks += 1;
         }
         self.open = None;
@@ -841,6 +879,7 @@ impl Store {
 
     /// Records that `bytes` (encoding `next`) is now the file on disk.
     fn installed(&mut self, next: State, bytes: &[u8]) -> Result<()> {
+        self.changes += 1;
         self.disk_hash = Some(sha256_hex(bytes));
         // Unknown means the next check reads the file instead.
         self.disk_id = fs_safe::file_id(&self.vault_path).ok().flatten();
@@ -970,6 +1009,17 @@ impl Store {
         new: &SecretString,
         secret_key: Option<&SecretKey>,
     ) -> Result<()> {
+        self.prepare_password_change(old, new, secret_key)?.commit()
+    }
+
+    /// Finish both password derivations before the CLI stages a startup credential.
+    /// A failure staging it can still cancel the change before the vault is saved.
+    pub fn prepare_password_change(
+        &mut self,
+        old: &SecretString,
+        new: &SecretString,
+        secret_key: Option<&SecretKey>,
+    ) -> Result<PasswordChange<'_>> {
         validate::password(new.expose())?;
         if self.batching {
             return Err(Error::Conflict("finish the batch first".into()));
@@ -978,7 +1028,7 @@ impl Store {
         let keys = &self.open()?.keys;
         let params = KdfHeader::params(&keys.kdf).unwrap_or(KdfParams::DEFAULT);
         let next = rewrap(keys, new, secret_key, params)?;
-        self.save_keys(next, "change_password")
+        Ok(PasswordChange { store: self, next })
     }
 
     /// Adds, replaces (`Some`) or removes (`None`) the Secret Key.
@@ -1262,6 +1312,23 @@ impl Store {
             .map(|i| (st.projects[i].id.clone(), st.projects[i].meta.name.clone())))
     }
 
+    /// Names in grant order. A wildcard includes every current project.
+    pub(crate) fn grant_project_names(&self, ids: &[String], all: bool) -> Result<Vec<&str>> {
+        let projects = &self.state()?.projects;
+        if all {
+            return Ok(projects.iter().map(|p| p.meta.name.as_str()).collect());
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                projects
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.meta.name.as_str())
+            })
+            .collect())
+    }
+
     /// One item's metadata, by key or id.
     pub fn find_item(&self, project: &str, key_or_id: &str) -> Result<Option<ItemSummary>> {
         let st = self.state()?;
@@ -1353,29 +1420,11 @@ impl Store {
         if resolved.starts_with(&self.data_dir) {
             return Err(Error::invalid("Cannot export over vault data"));
         }
-        let (pname, pairs, held) = {
-            let st = self.state()?;
-            let k = &self.open()?.keys;
-            let p = &st.projects[st.project(project)?];
-            let with_value = p
-                .items
-                .iter()
-                .filter(|i| i.meta.has_value && !i.meta.archived && i.meta.trashed_at.is_empty());
-            let held: Vec<String> = with_value
-                .clone()
-                .filter(|i| !i.meta.inject_approved)
-                .map(|i| i.meta.key.clone())
-                .collect();
-            let mut pairs = Vec::new();
-            for i in with_value.filter(|i| i.meta.inject_approved) {
-                if keys.is_some_and(|ks| !ks.contains(&i.meta.key)) {
-                    continue;
-                }
-                let secret = k.open_secret(p, i)?;
-                pairs.push((i.meta.key.clone(), Zeroizing::new(secret.value.clone())));
-            }
-            (p.meta.name.clone(), pairs, held)
-        };
+        let EnvValues {
+            project: pname,
+            pairs,
+            held_for_approval: held,
+        } = self.approved_values(project, keys)?;
         let shown = target.to_string_lossy().into_owned();
         self.audit(
             "inject",
@@ -1569,7 +1618,7 @@ impl Store {
             let pi = st.project(project)?;
             let i = &st.projects[pi].items[st.item(pi, key)?];
             if !i.meta.shown_to(actor) {
-                return Err(Error::not_found("secret not found"));
+                return Err(Error::missing_key(key));
             }
             can_delete(&i.meta, actor)?;
         }
@@ -1794,7 +1843,7 @@ impl Store {
             let p = &st.projects[pi];
             let i = &p.items[ii];
             if !i.meta.shown_to(actor) && is_agent(actor) {
-                return Err(Error::not_found("secret not found"));
+                return Err(Error::missing_key(key));
             }
             let secret = keys.open_secret(p, i)?;
             // Concealed and one-time code fields are the human's.

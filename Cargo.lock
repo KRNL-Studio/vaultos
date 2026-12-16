@@ -6121,6 +6121,7 @@ dependencies = [
  "age",
  "clap",
  "libc",
+ "nix",
  "rpassword",
  "serde",
  "serde_json",

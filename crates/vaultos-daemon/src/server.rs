@@ -4,12 +4,15 @@
 //! `daemon.json`. Browsers cannot reach a Unix socket; requests carrying browser headers are
 //! refused anyway.
 
+mod exec;
+
 use crate::access::{self, Access, Grant};
 use crate::api::{self, Reply, Request, MAX_BODY};
 use crate::autosync::AutoSync;
 use crate::browser;
 use crate::enrollment::{self, Review};
 use crate::human;
+use crate::jobs::{self, Jobs, Viewer};
 use crate::ssh_agent::{self, SshAgent};
 use crate::unlock::{self, Source};
 use bytes::Bytes;
@@ -27,6 +30,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 use tokio::sync::Notify;
+use vaultos_client::run::{RunMode, RUN_SECONDS};
 use vaultos_core::crypto::{ct_eq, hex, random_array};
 use vaultos_core::fs_safe::{claim, LockFile};
 use vaultos_core::session::{prepare_socket_dir, socket_path, Session};
@@ -40,8 +44,8 @@ const MAX_ADMIN_BODY: usize = 6 * vaultos_core::env::MAX_ENV_BYTES as usize + 16
 const GUARD_INTERVAL: Duration = Duration::from_secs(10);
 const FAILED_UNLOCK_DELAY: Duration = Duration::from_secs(1);
 /// The longest a connection is served: an agent's command may run for ten minutes.
-const CONNECTION_LIMIT: Duration = Duration::from_secs(api::RUN_MAX_TIMEOUT + 30);
-/// Agents' commands running at once; more are refused.
+const CONNECTION_LIMIT: Duration = Duration::from_secs(RUN_SECONDS + 30);
+/// One-shot runs only. Long-running jobs have a separate limit in the job registry.
 const MAX_RUNS: usize = 4;
 /// The stdout and stderr kept of each, masked.
 const MAX_RUN_OUTPUT: usize = 64 * 1024;
@@ -92,7 +96,8 @@ pub(crate) struct Shared {
     pub(crate) access: Access,
     pub(crate) enrollment_review: Mutex<Option<(Review, Duration)>>,
     pub(crate) runtime: tokio::runtime::Handle,
-    runs: AtomicUsize,
+    runs: Arc<AtomicUsize>,
+    pub(crate) jobs: Arc<Jobs>,
     /// How the app asks the human to pair a browser extension; without one, it cannot.
     pub(crate) browser_confirm: Mutex<Option<Confirm>>,
     /// When the human last declined pairing a browser.
@@ -112,8 +117,12 @@ impl std::fmt::Debug for Shared {
 impl Shared {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut Store) -> R) -> R {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = store.change_count();
         let r = f(&mut store);
         self.unlocked.store(store.is_unlocked(), Ordering::SeqCst);
+        if before != store.change_count() {
+            self.jobs.permissions_changed(&mut store, &self.access);
+        }
         r
     }
 
@@ -252,7 +261,11 @@ impl Handle {
 
     /// Ends an agent's grants: all of them, or one project's. Returns how many ended.
     pub fn end_access(&self, agent_id: &str, project_id: Option<&str>) -> usize {
-        self.0.access.end(agent_id, project_id)
+        self.0.with_store(|store| {
+            let ended = self.0.access.end(agent_id, project_id);
+            self.0.jobs.permissions_changed(store, &self.0.access);
+            ended
+        })
     }
 }
 
@@ -302,6 +315,8 @@ async fn serve(
     let token = hex(&random_array::<32>());
     let session = Session::new(socket.clone(), token.clone());
     session.write(&cfg.data_dir)?;
+    let jobs = Arc::new(Jobs::new());
+    store.set_before_lock(jobs.clone());
     let shared = Arc::new(Shared {
         auto_unlock: unlock.is_some(),
         unlocked: AtomicBool::new(store.is_unlocked()),
@@ -318,19 +333,24 @@ async fn serve(
         access: Access::default(),
         enrollment_review: Mutex::new(None),
         runtime: tokio::runtime::Handle::current(),
-        runs: AtomicUsize::new(0),
+        runs: Arc::new(AtomicUsize::new(0)),
+        jobs,
         browser_confirm: Mutex::new(None),
         browser_declined: Mutex::new(None),
     });
 
     let guard = tokio::spawn(guard_loop(shared.clone(), cfg.idle_lock));
+    let jobs = tokio::spawn(Jobs::watch(shared.clone()));
     let autosync = tokio::spawn(AutoSync::run_loop(shared.clone()));
     ready(Handle(shared.clone()));
     let result = accept_loop(&listener, shared.clone(), signals).await;
     guard.abort();
+    jobs.abort();
     autosync.abort();
     ssh_agent::stop(&shared);
-    // Ending the connections stopped the agents' commands; wait for them to go, so none that
+    let s = shared.clone();
+    let _ = tokio::task::spawn_blocking(move || s.with_store(|store| s.jobs.shutdown(store))).await;
+    // Ending the connections stopped one-shot commands; wait for them to go, so none that
     // this process gave values to is still running once another process owns the vault.
     let until = std::time::Instant::now() + Duration::from_secs(10);
     while shared.runs.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
@@ -449,7 +469,7 @@ impl AsRef<[u8]> for Wiped {
 }
 
 /// The reply as JSON, in a buffer sized up front so growing it leaves no copies behind.
-fn encode(v: &Value) -> Zeroizing<Vec<u8>> {
+fn encode(v: &impl serde::Serialize) -> Zeroizing<Vec<u8>> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -587,8 +607,10 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         };
         return access::request(shared, token, body, pid).await;
     }
-    let method_changes = method != "GET";
-    let run = method == "POST" && target == "/run";
+    let job_query = method == "POST" && target == "/jobs";
+    let method_changes = method != "GET" && !job_query;
+    let run = method == "POST" && matches!(target.as_str(), "/run" | "/jobs/start");
+    let exec = method == "POST" && target == "/inject/exec";
     let request = Request {
         method,
         target,
@@ -601,10 +623,16 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     if run {
         return run_command(shared, request).await;
     }
+    if exec {
+        return exec::request(shared, request, pid).await;
+    }
     let s = shared.clone();
     let reply = tokio::task::spawn_blocking(move || {
         let mut request = request;
         s.with_store(|store| {
+            if job_query {
+                return jobs::agent_query(&s, store, &request).map(Reply::ok).unwrap_or_else(|reply| reply);
+            }
             request.grants = s.access.live(store.lock_count());
             let Some(reply) = api::owner(store, &request) else {
                 return api::handle(store, &request);
@@ -633,19 +661,19 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     reply
 }
 
-/// A place among the [`MAX_RUNS`] commands running, given back when dropped.
-struct RunSlot(Arc<Shared>);
+/// A place among the [`MAX_RUNS`] one-shot commands, given back when dropped.
+struct RunSlot(Arc<AtomicUsize>);
 
 impl RunSlot {
     fn take(shared: &Arc<Shared>) -> Option<Self> {
-        let slot = Self(shared.clone());
+        let slot = Self(shared.runs.clone());
         (shared.runs.fetch_add(1, Ordering::SeqCst) < MAX_RUNS).then_some(slot)
     }
 }
 
 impl Drop for RunSlot {
     fn drop(&mut self) {
-        self.0.runs.fetch_sub(1, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -659,27 +687,42 @@ impl Drop for Abandon {
     }
 }
 
-/// `POST /run`: the run scope. The plan is checked and the values read under the store
-/// (`api::run_plan`); this process then starts the command without holding it, and the
-/// agent gets the exit code and masked output, never the values. The command is stopped at
-/// its timeout, when this request is dropped, or when the vault locks; its output is then
-/// withheld.
+/// Both routes authorize under the store lock. The registry limits jobs independently
+/// of one-shot runs. A synchronous `/run` belongs to the request, so disconnecting stops
+/// it and locking withholds output.
 async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
     if request.agent_token.is_none() {
         return Reply::error(403, "An enrolled, active agent token is required");
     }
+    let s = shared.clone();
+    if request.target == "/jobs/start" {
+        let reply = tokio::task::spawn_blocking(move || {
+            s.with_store(|store| {
+                request.grants = s.access.live(store.lock_count());
+                s.jobs
+                    .start(store, &request)
+                    .map(Reply::ok)
+                    .unwrap_or_else(|reply| reply)
+            })
+        })
+        .await
+        .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+        if reply.status == 200 {
+            shared.touch();
+        }
+        return reply;
+    }
     let Some(slot) = RunSlot::take(&shared) else {
         return Reply::error(
             429,
-            "Four commands are already running; try again when one finishes",
+            format!("All {MAX_RUNS} one-shot run slots are in use. Try again when a run finishes."),
         );
     };
-    let s = shared.clone();
     let plan = tokio::task::spawn_blocking(move || {
         s.with_store(|store| {
             let locks = store.lock_count();
             request.grants = s.access.live(locks);
-            api::run_plan(store, &request).map(|p| (p, locks))
+            api::run_plan(store, &request, RunMode::Once).map(|p| (p, locks))
         })
     })
     .await;
@@ -695,6 +738,7 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         project,
         held_for_approval,
         too_short,
+        ..
     } = plan;
     let abandoned = Arc::new(AtomicBool::new(false));
     let _abandon = Abandon(abandoned.clone());
@@ -722,6 +766,9 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         );
     }
     match out {
+        Ok(Ok(c)) if c.stopped => {
+            Reply::error(500, "The command stopped because its watchdog exited")
+        }
         Ok(Ok(c)) => Reply::ok(serde_json::json!({
             "project": project,
             "exitCode": c.exit_code,
@@ -798,6 +845,13 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if let Admin::Job(query) = command {
+                let result = shared
+                    .jobs
+                    .query(store, &shared.access, Viewer::Human, query)?;
+                shared.touch();
+                return Ok(Reply::ok(result));
+            }
             let changes = command.changes_store();
             let end_access = matches!(command, Admin::Enroll(_) | Admin::Revoke { .. });
             let result = command

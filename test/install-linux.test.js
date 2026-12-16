@@ -130,6 +130,7 @@ test("headless install, opt-in user services and uninstall are repeatable", t =>
     assert(!unit("vaultosd.service").includes("unlock"));
     assert(unit("vaultos-health.service").includes(`Environment="VAULTOS_DATA_DIR=${env.VAULTOS_DATA_DIR}"`));
     assert(unit("vaultos-health.service").includes("status --check --alert"));
+    assert(unit("vaultos-health.service").includes("SuccessExitStatus=3 4 5 6"));
     assert(unit("vaultos-health.timer").includes("OnUnitActiveSec=5min"));
     assert.deepEqual(fs.readdirSync(log), []);
     install("--enable-service", "--enable-health", "--enable-linger");

@@ -23,7 +23,14 @@ fn fixture() -> Env {
     let cli = env!("CARGO_BIN_EXE_vaultos");
     let local = bin.join("vaultos");
     if fs::hard_link(cli, &local).is_err() {
-        fs::copy(cli, &local).unwrap();
+        // Across filesystems, copy in a child. A concurrent fork in this test
+        // process could otherwise inherit the writer and cause ETXTBSY on exec.
+        assert!(Command::new("cp")
+            .arg(cli)
+            .arg(&local)
+            .status()
+            .unwrap()
+            .success());
     }
     // The MCP executable is registered, never started by the setup command.
     // This also works when only the vaultos-cli package is built.
@@ -620,6 +627,43 @@ fn live_grants_are_additive_and_only_cover_the_reviewed_agents() {
     for action in ["request_access", "grant_agent", "deny_access"] {
         assert!(log.iter().any(|a| a == action));
     }
+}
+
+#[test]
+fn incremental_grants_retire_reviewed_projects_before_access_is_removed() {
+    let env = fixture();
+    with_owner(&env, |_| {
+        env.admin(&["unlock"]).json();
+        let other = env.admin(&["project", "create", "Other"]).json();
+        let original = connect(
+            &env,
+            &["codex", "--project", "Example App", "--project", "Other"],
+        )
+        .json();
+        let stale = original["requestId"].as_str().unwrap();
+        let grant = |flag| {
+            env.admin(&["agents", "grant", "codex", flag, "Example App"])
+                .json()
+        };
+        assert_eq!(
+            grant("--add-project")["projectNames"],
+            json!(["Example App"])
+        );
+        assert_eq!(grant("--remove-project")["projectNames"], json!([]));
+
+        // Approving the remaining request must never restore the removed grant.
+        assert_ne!(env.admin(&["approve", stale]).code, 0);
+        let requests = env.admin(&["requests"]).json();
+        assert_eq!(requests.as_array().unwrap().len(), 1);
+        let current = requests[0]["id"].as_str().unwrap();
+        assert_ne!(current, stale);
+        assert_eq!(requests[0]["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(requests[0]["projects"][0]["id"], other["id"]);
+        env.admin(&["approve", current]).json();
+        let token = read_token_file(&env.data.join("agents/codex.token")).unwrap();
+        let who = env.agent(&["whoami"], "", token.expose()).json();
+        assert_eq!(who["projects"], json!([other["id"]]));
+    });
 }
 
 #[test]

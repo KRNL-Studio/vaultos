@@ -272,14 +272,9 @@ impl Store {
             .cloned())
     }
 
-    /// Checks grants: projects must exist (they are stored by id) and folders must be real,
-    /// absolute directories that neither are the filesystem root nor contain the vault.
-    pub fn validate_access(
-        &self,
-        projects: &[String],
-        roots: &[String],
-    ) -> Result<(Vec<String>, Vec<String>)> {
-        if projects.len() > 1000 || roots.len() > 100 {
+    /// Resolve project names and IDs before applying a grant or comparing two edits.
+    pub(crate) fn grant_project_ids(&self, projects: &[String]) -> Result<Vec<String>> {
+        if projects.len() > 1000 {
             return Err(Error::invalid("Invalid agent access"));
         }
         let mut ids: Vec<String> = Vec::new();
@@ -291,6 +286,20 @@ impl Store {
                 ids.push(id);
             }
         }
+        Ok(ids)
+    }
+
+    /// Checks grants: projects must exist (they are stored by id) and folders must be real,
+    /// absolute directories that neither are the filesystem root nor contain the vault.
+    pub fn validate_access(
+        &self,
+        projects: &[String],
+        roots: &[String],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        if roots.len() > 100 {
+            return Err(Error::invalid("Invalid agent access"));
+        }
+        let ids = self.grant_project_ids(projects)?;
         let data = std::fs::canonicalize(self.data_dir())
             .map_err(Error::io("cannot resolve the data directory"))?;
         let mut folders: Vec<String> = Vec::new();

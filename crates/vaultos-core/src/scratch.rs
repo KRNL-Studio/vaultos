@@ -26,6 +26,45 @@ pub const DIR_NAME: &str = "secrets";
 /// The name of the file that keeps a use's folder while its process runs.
 const PID_FILE: &str = "pid";
 
+/// Bound the one-use exec transfer at both ends.
+pub const MAX_EXEC_BYTES: usize = 4 * 1024 * 1024;
+
+/// Both the owner and the shell client can clean up a file-based exec. In
+/// particular, losing the client connection releases the owner's guard.
+#[derive(Debug)]
+pub struct ExecDir(PathBuf);
+
+impl ExecDir {
+    pub fn create(base: &Path, pid: u32) -> Result<Self> {
+        let dir = Self(new_use_dir(base, Duration::from_secs(60))?);
+        hold(&dir.0, pid)?;
+        Ok(dir)
+    }
+
+    pub fn open(base: &Path, dir: &Path) -> Result<Self> {
+        let pid = dir.join(PID_FILE);
+        if use_dir_of(base, &pid).is_none()
+            || !crate::session::private_to_us(dir)
+            || crate::fs_safe::read_regular(&pid, 32)? != std::process::id().to_string().as_bytes()
+        {
+            return Err(Error::invalid(
+                "Expected this command's private VaultOS secrets folder",
+            ));
+        }
+        Ok(Self(dir.to_owned()))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ExecDir {
+    fn drop(&mut self) {
+        remove(&self.0);
+    }
+}
+
 /// The secrets folder for the vault in `data_dir`.
 pub fn secrets_dir(data_dir: &Path) -> PathBuf {
     secrets_dir_from(

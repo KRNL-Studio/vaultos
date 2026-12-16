@@ -42,6 +42,10 @@ impl Grant {
     pub fn allows(&self, project_id: &str, scope: &str) -> bool {
         self.project_id == project_id && self.scopes.iter().any(|s| s == scope)
     }
+
+    pub(crate) fn expires_in(&self) -> Duration {
+        self.until.saturating_duration_since(Instant::now())
+    }
 }
 
 #[derive(Default)]

@@ -79,7 +79,8 @@ remembers a password.
 
 Once the service is unlocked, the human can add a test key and connect Codex
 or Claude Code. Each command asks for the master password and any required
-Secret Key. Run `connect` under the account that runs the coding tool.
+Secret Key. The prompts hide the password and test value. Run `connect`
+under the account that runs the coding tool.
 
 ```sh
 vaultos add "Example App" EXAMPLE_API_KEY
@@ -91,23 +92,43 @@ vaultos approve --all                           # review the agents and projects
 `connect` configures MCP and the shell client with a private token file. Use
 `--dry-run` to preview the edits. For a subset of agents, use `vaultos approve ID1 ID2`.
 `approve --all` needs a terminal. With `--password-stdin`, give explicit IDs.
-A folder grant is separate. Use `vaultos agents grant` to change permissions
-while the service runs. Verify the owner and agent without printing a value.
+
+Use explicit project grants. Add a separate folder grant for project files
+or for commands the owner will run in that folder. You can change these grants
+while the service runs.
+
+To grant another existing project, run
+`vaultos agents grant codex --add-project "Another App"`.
+Repeat `--add-project` or `--remove-project` for more changes.
+`--projects` replaces the whole list. Each change prints the resulting projects
+and takes effect on the agent's next request. Verify the owner and agent without
+printing a value. This example accepts sync being off on a new server.
 
 ```sh
 vaultos status --json
-vaultos status --check
+vaultos status --check || test "$?" -eq 5
 export VAULTOS_AGENT=codex
 vaultos-agent whoami
 vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAMPLE_API_KEY"'
 ```
 
-Restart the coding tool after connection. To import an existing env file
-while the owner runs, use `vaultos import "Example App" /absolute/project/.env`
+Restart the coding tool after connection. For a client you configure manually,
+run `vaultos agents enroll worker --projects "Example App" --scopes read,inject`.
+Use the absolute path to `~/.local/bin/vaultos-mcp` and set
+`VAULTOS_AGENT=worker` in that client's environment.
+
+To import an existing env file while the owner runs,
+use `vaultos import "Example App" /absolute/project/.env`
 and confirm the displayed key names on the terminal. For
 [noninteractive imports](AGENTS.md#import-a-env-file), pass the digest from
 a reviewed dry run or list the exact replacements. Follow
 [agent setup](AGENTS.md) for other clients, grants and `exec --file`.
+
+For [supervised builds and deploys](AGENTS.md#supervised-jobs), the human
+must also grant `run`, approve a folder and allow the command. Jobs survive the
+client logging out while the owner stays unlocked. The human can check
+`vaultos job list` before restarting the service. Locking, stopping or
+restarting the service ends all jobs and clears their logs.
 
 ### Alternatives when user credentials are unavailable
 
@@ -141,9 +162,42 @@ before resuming sync.
 With unattended unlock configured, `vaultos lock` blocks future startup unlocks
 until the human runs `vaultos unlock` against the running service. A desktop
 lock marker is also respected and only the desktop clears it. The headless
-owner has no screen lock or default idle timeout. Stop the unit for exclusive
-CLI operations such as `vaultos rotate-password`.
-After rotation, rerun the chosen enable command with the new password.
+owner has no screen lock or default idle timeout.
+
+For password rotation use the same account, config home and vault directory
+as the installed user service. Stop the service and run the following commands
+one at a time, checking the result before continuing.
+
+```sh
+systemctl --user stop vaultosd.service
+vaultos rotate-password
+systemctl --user start vaultosd.service
+vaultos status --json
+```
+
+With managed auto-unlock enabled, `rotate-password` finishes deriving the new
+keys in memory before staging a systemd credential or the explicitly chosen
+0600 password file. It checks ownership, permissions and links, flushes the
+replacement, saves the vault and atomically replaces the credential. The
+drop-in stays the same. A failed preparation leaves the old password in use.
+Credentials for a different vault and administrator-managed units are untouched.
+
+The CLI defers Ctrl-C, SIGTERM and SIGHUP from staging through replacement.
+A queued signal can end the command after the new password takes effect.
+A crash, power loss or SIGKILL can still leave a temporary credential, which
+contains the password in plaintext when using `--plaintext-file`. The next
+`auto-unlock enable`, `auto-unlock disable` or rotation for this vault removes
+abandoned credential files under the configuration lock.
+
+The vault and credential are separate files. If the command is interrupted
+between replacements or reports that it could not confirm the credential,
+keep the unit stopped and verify which password opens the vault with
+`vaultos projects`. Run `vaultos server auto-unlock status` to check the
+configured method. Use the working password with
+`vaultos server auto-unlock enable` for a systemd credential or
+`vaultos server auto-unlock enable --plaintext-file` for an existing plaintext
+setup. Then run `systemctl --user daemon-reload` and
+`systemctl --user restart vaultosd.service`.
 
 `auto-unlock status` describes the files on disk. Apply changes with
 `systemctl --user daemon-reload` and a service restart. To remove the saved
@@ -182,17 +236,25 @@ as private diagnostic information.
 }
 ```
 
-`vaultos status --check` is silent unless combined with `--json`. The first
-matching condition wins.
+`vaultos status --check` uses the first matching condition below. On exit 5
+it prints `VaultOS sync is off` on stderr. Add `--json` for the summary
+above and the same exit status. The timer uses `--alert` for quiet checks.
 
 | Exit | Condition |
 | --- | --- |
 | 3 | Owner stopped or unreachable |
 | 4 | Owner running but locked |
-| 6 | Sync halted or the last sync reported an error, including a retryable failure |
-| 0 | Unlocked and no reported sync failure, including when sync is off |
+| 6 | Sync halted or the last sync reported an error, even with automatic sync off |
+| 5 | Unlocked with automatic sync off and no reported failure |
+| 0 | Unlocked with automatic sync enabled and no reported failure |
+
+Turning off automatic sync clears a previous retryable error. A halt still
+requires attention. If `vaultos sync now` fails while automatic sync is off,
+the check changes from 5 to 6 and the timer can send a new alert.
 
 The optional timer runs `vaultos status --check --alert` every five minutes.
+The health service accepts codes 3 through 6 as reported states. Rerun the
+installer and reload the user manager to update an older unit for exit 5.
 For notifications, set `VAULTOS_ALERT_URL` in the health service's environment
 or add a single `VAULTOS_ALERT_URL=https://notify.example.org/private-topic`
 line to `~/.config/vaultos-headless/health.env` (use your XDG config home).
@@ -208,8 +270,8 @@ systemctl --user list-timers vaultos-health.timer
 
 The installer also accepts `--enable-health`. Without a URL no request is made.
 The first observation with a URL establishes a silent baseline in
-`health-state` in the data directory. Only changes, including recovery, send
-a fixed message. A failed delivery exits 1 and retries next check if the
+`health-state` in the data directory. Only changes, including turning
+sync off or recovering, send a fixed message. A failed delivery exits 1 and retries next check if the
 change still applies. The endpoint receives no item names, error details,
 hostnames or credentials in the body. Disable checks with
 `systemctl --user disable --now vaultos-health.timer`.
