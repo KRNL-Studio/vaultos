@@ -15,6 +15,32 @@ pub struct EnvValues {
 }
 
 impl Store {
+    /// Recheck a job's original project and key selection without opening any values.
+    pub fn run_keys_approved(
+        &self,
+        project_id: &str,
+        keys: &std::collections::HashSet<String>,
+    ) -> bool {
+        let Ok(state) = self.state() else {
+            return false;
+        };
+        let Some(project) = state.projects.iter().find(|p| p.id == project_id) else {
+            return false;
+        };
+        project
+            .items
+            .iter()
+            .filter(|i| {
+                i.meta.has_value
+                    && i.meta.inject_approved
+                    && !i.meta.archived
+                    && i.meta.trashed_at.is_empty()
+                    && keys.contains(&i.meta.key)
+            })
+            .count()
+            == keys.len()
+    }
+
     /// Resolves references in order, with one audit entry for all of them. Agents cannot
     /// see archived or trashed items, nor read one-time codes; their scopes are checked by
     /// the caller.

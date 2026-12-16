@@ -15,12 +15,28 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use vaultos_client::run::RunMode;
 use vaultos_client::{enc, Client};
 
 const TOOLS: &str = include_str!("tools.json");
-const DEFAULT_TIMEOUT: u64 = 120;
-const MAX_TIMEOUT: u64 = 600;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Advertise the limits enforced by both clients and the owner.
+fn tools() -> serde_json::Result<Vec<Tool>> {
+    let mut tools: Vec<Tool> = serde_json::from_str(TOOLS)?;
+    for tool in &mut tools {
+        let mode = match tool.name.as_ref() {
+            "run_with_secrets" => RunMode::Once,
+            "start_job" => RunMode::Job,
+            _ => continue,
+        };
+        let schema = Arc::make_mut(&mut tool.input_schema);
+        let timeout = &mut schema["properties"]["timeout_seconds"];
+        timeout["maximum"] = json!(mode.max_seconds());
+        timeout["default"] = json!(mode.default_seconds());
+    }
+    Ok(tools)
+}
 
 #[derive(Debug)]
 struct Bridge {
@@ -136,30 +152,26 @@ fn call(client: &Client, name: &str, a: &JsonObject) -> Result<Value, String> {
                 ("reason", "reason"),
             ])),
         ),
-        "run_with_secrets" => {
-            let timeout = match a.get("timeout_seconds") {
-                None | Some(Value::Null) => DEFAULT_TIMEOUT,
-                Some(v) => v
-                    .as_u64()
-                    .filter(|t| (1..=MAX_TIMEOUT).contains(t))
-                    .ok_or("timeout_seconds must be 1 to 600")?,
+        "run_with_secrets" | "start_job" => {
+            let mode = if name == "start_job" {
+                RunMode::Job
+            } else {
+                RunMode::Once
             };
-            let mut body = pick(&[
+            let body = pick(&[
                 ("project", "project"),
                 ("command", "command"),
                 ("cwd", "cwd"),
                 ("keys", "keys"),
+                ("timeout_seconds", "timeout_seconds"),
             ]);
-            body.insert("timeout_seconds".into(), json!(timeout));
-            if let Ok(path) = std::env::var("PATH") {
-                body.insert("path".into(), json!(path));
-            }
-            // The owner replies when the command ends: at most the timeout, plus the time
-            // it takes to stop it and collect its output.
-            let wait = std::time::Duration::from_secs(timeout + 60);
-            client
-                .request_within("POST", "/run", Some(&Value::Object(body)), wait)
-                .map_err(|e| e.message)
+            client.run_command(mode, body).map_err(|e| e.message)
+        }
+        "list_jobs" | "job_status" | "job_output" | "job_stop" => {
+            let mut body = pick(&[("job_id", "job_id"), ("offset", "offset")]);
+            let action = name.strip_prefix("job_").unwrap_or("list");
+            body.insert("action".into(), json!(action));
+            send("POST", "/jobs", Some(body))
         }
         "compare" => send("GET", "/compare", None),
         "list_pending" => send("GET", "/pending", None),
@@ -240,7 +252,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let tools = match serde_json::from_str::<Vec<Tool>>(TOOLS) {
+    let tools = match tools() {
         Ok(t) => t,
         Err(e) => {
             eprintln!("vault-os-mcp: bad tool definitions: {e}");

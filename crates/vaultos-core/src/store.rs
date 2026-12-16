@@ -597,6 +597,11 @@ fn check_secret_key(header: Option<&SecretKeyHeader>, given: Option<&SecretKey>)
     }
 }
 
+/// Owner resources whose shutdown must be audited before the signing key is dropped.
+pub trait BeforeLock: std::fmt::Debug + Send + Sync {
+    fn before_lock(&self, store: &mut Store);
+}
+
 #[derive(Debug)]
 pub struct Store {
     data_dir: PathBuf,
@@ -610,6 +615,8 @@ pub struct Store {
     pending: Option<State>,
     /// How many times the vault was locked, so approvals given while it was open end with it.
     locks: u64,
+    changes: u64,
+    before_lock: Option<std::sync::Arc<dyn BeforeLock>>,
 }
 
 /// A verified password change. Keep the store exclusively borrowed until the
@@ -640,6 +647,8 @@ impl Store {
             batching: false,
             pending: None,
             locks: 0,
+            changes: 0,
+            before_lock: None,
         })
     }
 
@@ -763,6 +772,7 @@ impl Store {
                 Err(e) => (None, Some(e.to_string())),
             },
         };
+        self.changes += 1;
         self.disk_hash = Some(sha256_hex(bytes));
         self.disk_id = id;
         self.pending = None;
@@ -777,8 +787,21 @@ impl Store {
         });
     }
 
+    /// Changed by each successful load or save, including a committed batch. This
+    /// lets the owner recheck grants after a change without doing so on every read.
+    pub fn change_count(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn set_before_lock(&mut self, hook: std::sync::Arc<dyn BeforeLock>) {
+        self.before_lock = Some(hook);
+    }
+
     pub fn lock(&mut self) {
         if self.open.is_some() {
+            if let Some(hook) = self.before_lock.clone() {
+                hook.before_lock(self);
+            }
             self.locks += 1;
         }
         self.open = None;
@@ -834,6 +857,7 @@ impl Store {
 
     /// Records that `bytes` (encoding `next`) is now the file on disk.
     fn installed(&mut self, next: State, bytes: &[u8]) -> Result<()> {
+        self.changes += 1;
         self.disk_hash = Some(sha256_hex(bytes));
         // Unknown means the next check reads the file instead.
         self.disk_id = fs_safe::file_id(&self.vault_path).ok().flatten();

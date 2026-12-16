@@ -31,6 +31,25 @@ pub struct Request {
     pub command: Admin,
 }
 
+/// Job controls are also available to the initiating agent. Only the live owner
+/// can answer them, and only human administration may cross agent boundaries.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobQuery {
+    List,
+    Status {
+        job_id: String,
+    },
+    Output {
+        job_id: String,
+        #[serde(default)]
+        offset: u64,
+    },
+    Stop {
+        job_id: String,
+    },
+}
+
 /// Preserve the existing "all" and {"only": [...]} wire forms. An incremental
 /// edit is a single request, applied to the current IDs under the owner's lock.
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +133,7 @@ pub enum Admin {
         key: String,
     },
     Agents,
+    Job(JobQuery),
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -148,6 +168,7 @@ impl Admin {
                 | Self::Keys { .. }
                 | Self::Show { .. }
                 | Self::Agents
+                | Self::Job(_)
                 | Self::Pending
         )
     }
@@ -218,6 +239,7 @@ impl Admin {
                 json!({ "project": project, "removed": store.delete_item(&project, &key, HUMAN)? })
             }
             Self::Agents => json!(store.list_agents()?),
+            Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
             Self::Enroll(request) => {
                 let plan = store.prepare_enrollment(&request)?;
                 let (issued, summary) = store.issue_enrollment(&plan, VIA)?;

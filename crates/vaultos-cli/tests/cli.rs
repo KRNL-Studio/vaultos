@@ -480,23 +480,20 @@ fn the_daemon_serves_the_agent_cli() {
         json!({"project": "Example App", "stored": "AGENT_KEY", "owner": issued.reference, "injectApproved": false})
     );
     let keys = "ABSENT_B,HUMAN_KEY,ABSENT_A,AGENT_KEY";
-    for command in ["exec", "run"] {
-        env.agent(
-            &[
-                command,
-                "Example App",
-                "--keys",
-                keys,
-                "--",
-                "/bin/sh",
-                "-c",
-                "touch ran",
-            ],
-            "",
-            &token,
-        )
-        .missing_keys();
+    for command in [&["exec"][..], &["run"], &["job", "start"]] {
+        let mut args = command.to_vec();
+        args.extend([
+            "Example App",
+            "--keys",
+            keys,
+            "--",
+            "/bin/sh",
+            "-c",
+            "touch ran",
+        ]);
+        env.agent(&args, "", &token).missing_keys();
     }
+    assert_eq!(env.agent(&["job", "list"], "", &token).json(), json!([]));
     assert!(!env.work.join("ran").exists());
     assert!(!env.root.join("data-secrets").exists());
     let target = env.work.join("existing.env");
@@ -562,6 +559,81 @@ fn the_daemon_serves_the_agent_cli() {
         refused.stderr.contains("not one the human allowed"),
         "{}",
         refused.stderr
+    );
+    let invalid = env.agent(
+        &[
+            "run",
+            "Example App",
+            "--timeout-seconds",
+            "601",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ],
+        "",
+        &token,
+    );
+    assert_eq!(invalid.code, 2);
+    // Separate CLI processes can follow a job. The human uses the authenticated
+    // admin path and can stop it without the agent's token.
+    let start = env
+        .agent(
+            &[
+                "job",
+                "start",
+                "Example App",
+                "--keys",
+                "HUMAN_KEY",
+                "--timeout-seconds",
+                "7200",
+                "--",
+                "/bin/sh",
+                "-c",
+                r#"printf '%s' "$HUMAN_KEY"; sleep 30"#,
+            ],
+            "",
+            &token,
+        )
+        .json();
+    assert_eq!(start["timeoutSeconds"], 7200);
+    assert_eq!(start["heldForApproval"], json!(["AGENT_KEY"]));
+    let id = start["jobId"].as_str().expect("job id");
+    assert_eq!(
+        env.agent(&["job", "list"], "", &token).json()[0]["jobId"],
+        id
+    );
+    assert_eq!(
+        env.agent(&["job", "status", id], "", &token).json()["state"],
+        "running"
+    );
+    assert_eq!(env.admin(&["job", "list"]).json()[0]["jobId"], id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let logs = loop {
+        let page = env
+            .agent(&["job", "logs", id, "--offset", "0"], "", &token)
+            .json();
+        if page["nextOffset"] != 0 {
+            break page;
+        }
+        assert!(Instant::now() < deadline, "job output was not ready");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(logs["output"] == "<concealed by VaultOS>");
+    assert!(env.admin(&["job", "logs", id]).json()["output"] == logs["output"]);
+    let next = logs["nextOffset"].to_string();
+    assert!(
+        env.agent(&["job", "logs", id, "--offset", &next], "", &token)
+            .json()["output"]
+            == ""
+    );
+    assert_eq!(
+        env.admin(&["job", "stop", id]).json()["stopReason"],
+        "owner"
+    );
+    assert_eq!(
+        env.agent(&["job", "stop", id], "", &token).json()["stopReason"],
+        "owner"
     );
     let found = env.agent(&["search", "human"], "", &token).json();
     assert_eq!(found.as_array().unwrap().len(), 1);

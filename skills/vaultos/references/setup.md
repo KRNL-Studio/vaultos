@@ -147,6 +147,10 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
    key, then use **Settings → Agents** to enroll this client. Start with `read`
    and `inject`, select the intended project, and approve an existing project
    folder. Empty project/folder grants do not mean unrestricted access.
+   For commands the owner runs, including supervised jobs, the human must
+   also grant `run` and allow the specific command in the approved folder.
+   A grant for `inject` alone covers local `vaultos-agent exec`. It does not
+   authorize the owner to start a job.
    With the desktop open and unlocked, either CLI can ask the human to review
    enrollment instead:
 
@@ -203,6 +207,10 @@ override is supported, but the private file is preferred.
 Reconnect/restart this client's MCP server, discover its tools, then:
 
 1. Call `whoami` and verify identity, scopes, project IDs, and approved roots.
+   If the task needs command execution, check `runCommands` and the `run`
+   grant on the intended project. For [supervised jobs](operations.md#supervised-jobs)
+   verify that `start_job` and `job_output` are available. Use matching versions
+   of the owner and bridge. Check active jobs before restarting an owner.
    `vault_status` reports owner availability and version information; it alone
    does not prove agent authentication.
 2. Call `list_projects`, then `list_secrets` for the intended project. Empty lists

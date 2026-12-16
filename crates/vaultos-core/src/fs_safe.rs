@@ -9,6 +9,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
 pub const MAX_VAULT_BYTES: u64 = 64 * 1024 * 1024;
@@ -287,15 +289,26 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 #[derive(Debug)]
 pub struct LockFile {
     path: PathBuf,
-    pid: String,
+    pid: u32,
     #[cfg(unix)]
-    _guard: File,
+    guard: File,
 }
 
 impl Drop for LockFile {
     fn drop(&mut self) {
-        if fs::read_to_string(&self.path).is_ok_and(|s| s == self.pid) {
+        // A forked child must never release its parent's lock.
+        if self.pid != std::process::id() {
+            return;
+        }
+        if fs::read_to_string(&self.path).is_ok_and(|s| s == self.pid.to_string()) {
             let _ = fs::remove_file(&self.path);
+        }
+        // Closing our descriptor alone can leave the flock held by an unrelated
+        // child between fork and exec, preventing an immediate owner handoff.
+        #[cfg(unix)]
+        // SAFETY: the guard still owns the descriptor on which we took the lock.
+        unsafe {
+            libc::flock(self.guard.as_raw_fd(), libc::LOCK_UN);
         }
     }
 }
@@ -317,7 +330,6 @@ pub fn pid_alive(pid: i32) -> bool {
 /// Takes the exclusive `flock` on `dir/.NAME.flock` without waiting.
 #[cfg(unix)]
 fn flock_guard(dir: &Path, name: &str) -> Result<File> {
-    use std::os::fd::AsRawFd;
     let path = dir.join(format!(".{name}.flock"));
     regular_file(&path, true, 0)?;
     let mut opts = OpenOptions::new();
@@ -374,7 +386,7 @@ pub fn claim(dir: &Path, name: &str) -> Result<LockFile> {
     #[cfg(unix)]
     let guard = flock_guard(dir, name)?;
     let path = dir.join(name);
-    let pid = std::process::id().to_string();
+    let pid = std::process::id();
     for _ in 0..2 {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
@@ -386,10 +398,9 @@ pub fn claim(dir: &Path, name: &str) -> Result<LockFile> {
                     path,
                     pid,
                     #[cfg(unix)]
-                    _guard: guard,
+                    guard,
                 };
-                f.write_all(lock.pid.as_bytes())
-                    .map_err(Error::io("cannot write a lock file"))?;
+                write!(f, "{pid}").map_err(Error::io("cannot write a lock file"))?;
                 return Ok(lock);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -516,6 +527,22 @@ mod tests {
         // A lock left by a process that no longer exists is taken over.
         fs::write(d.path().join("write.lock"), "999999999").unwrap();
         let _again = claim(d.path(), "write.lock").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_can_restart_before_a_concurrent_child_execs() {
+        let d = tempfile::tempdir().unwrap();
+        let acquire = || claim(d.path(), "owner.lock");
+        let owner = acquire().unwrap();
+        // A child between fork and exec has a copy of the same open file description.
+        let inherited = owner.guard.try_clone().unwrap();
+        assert!(matches!(acquire(), Err(Error::Busy)));
+        drop(owner);
+        let replacement = acquire().unwrap();
+        drop(inherited);
+        assert!(matches!(acquire(), Err(Error::Busy)));
+        drop(replacement);
     }
 
     #[cfg(unix)]

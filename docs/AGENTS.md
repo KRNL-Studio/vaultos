@@ -53,7 +53,7 @@ Client configuration locations vary. Use your client's documented MCP settings. 
 | `run` | Start one of the commands the human allowed with an approved project's values in its environment; the agent gets the masked output, not the values |
 | `reveal` | Return raw secret values and content fingerprints |
 
-A human must approve enrollment and permanent grant changes. Agent credentials do not authorize either. Agents cannot approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token in the desktop to stop future API calls. Revocation does not erase files or values already disclosed.
+A human must approve enrollment and permanent grant changes. Agent credentials do not authorize either. Agents cannot approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token to stop its supervised jobs and future API calls. Revocation does not erase files or values already disclosed.
 
 `import_env` accepts `createProject: true`. It creates the project only when no project with that name exists, requires the same `add` scope as `create_project`, and validates the source path first. An existing project that is not approved for the agent is still refused.
 
@@ -61,9 +61,61 @@ A human must approve enrollment and permanent grant changes. Agent credentials d
 
 ### Running commands with secrets
 
-The `run` scope lets an agent use secrets without receiving them. The human grants it with a list of allowed commands, each a program and optionally its first arguments, in Settings → Agents (Commands…) or with `vaultos agents grant NAME --scopes read,run --run-command "npm test" --run-command "cargo run"`. `run_with_secrets` takes `{project, command, cwd, keys?, timeout_seconds?}`: `command` is an argument list that must begin, word for word, with an allowed entry, `cwd` must be inside an approved folder, and `timeout_seconds` is 1 to 600 (default 120). The owner (the app or `vaultosd`) starts the command itself in a clean environment (see [SECURITY.md](../SECURITY.md#boundaries-and-limitations)), finding a bare program name on the caller's `PATH` less temporary, shared and agent-writable folders (allow an absolute path to pin the program), with the project's approved values in its environment (keys awaiting approval are left out and listed in `heldForApproval`; the owner also withholds values under four bytes and lists them in `tooShortToMask` because it cannot reliably mask them inside other words), and returns its exit code and up to 64 KB of stdout and stderr with every value replaced by `<concealed by VaultOS>`; the agent and the bridge never receive the values. At most four commands run at once; locking the vault stops them and withholds their output (423), and anything a command leaves running in its process group is killed when it exits. `vaultos-agent run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` does the same in the current folder (the timeout is 1 to 600, default 600) and prints the masked output when the command ends; the command gets no stdin. `whoami` lists the allowed commands as `runCommands`.
+Use `run_with_secrets` when you can wait for a command to finish within **ten minutes**. Use [a supervised job](#supervised-jobs) for longer work, live output or a client that may disconnect sooner.
 
-The allowed program does see the values, so choose entries that cannot be steered into printing or sending them: `sh -c`, `node -e` or `python` with any arguments are close to granting `reveal`. Masking catches exact values, not encoded or transformed ones.
+Both need the `run` scope, a project grant, an approved working folder and a command the human allowed in Settings → Agents → Commands or with `vaultos agents grant NAME --scopes read,run --run-command "npm test"`. Check `whoami` for `runCommands`. The command is an argument list that must begin, word for word, with an allowed entry. Never put values in arguments.
+
+`run_with_secrets` takes `{project, command, cwd, keys?, timeout_seconds?}`. The shell equivalent is `vaultos-agent run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` in the current folder. Both default to 600 seconds and accept 1–600. The owner returns the exit code and up to 64 KiB each of masked stdout and stderr. Dropping the request stops the command. A vault lock stops it and withholds its output.
+
+The owner supplies approved values in a clean environment with no stdin. It resolves a bare program name on the caller's filtered `PATH`, excluding temporary, shared and agent folders. Allow an absolute path to pin a program. Specify `keys` to require particular keys. A missing or unapproved key prevents either mode from starting. Omit `keys` to use all eligible values and check `heldForApproval` for pending keys. The owner always withholds values shorter than four bytes and lists them in `tooShortToMask` because whole-token masking can miss embedded values.
+
+The owner has four slots for one-shot runs and four separate slots for supervised jobs. Each agent can run two jobs at once by default. To change that limit for every agent, set `VAULTOS_MAX_JOBS_PER_AGENT` to an integer from 1 to 4 in the owner's environment before startup. Missing or invalid settings use 2. The owner enforces the limit across MCP and CLI clients using the same agent identity.
+
+HTTP 429 identifies the limit reached. For jobs it lists only your active job IDs. At the owner-wide limit you also see how many jobs other agents hold. An ID alone grants no access. Check `list_jobs` for your own work and wait for a slot before retrying.
+
+The allowed program can use the values. An interpreter or a script the agent can edit may let it disclose them. [Masking](../SECURITY.md#boundaries-and-limitations) catches exact values, including ones split across reads. Encoded, transformed or partial copies can escape it.
+
+### Supervised jobs
+
+Start a job with `start_job` using the same arguments as `run_with_secrets`. Choose a lifetime in seconds from 1 to 86,400. The default is one hour. For example, if the human has allowed `npm test`, a two-hour test run could use these arguments.
+
+```json
+{
+  "project": "Example App",
+  "command": ["npm", "test"],
+  "cwd": "/absolute/project",
+  "keys": ["EXAMPLE_API_KEY"],
+  "timeout_seconds": 7200
+}
+```
+
+The call returns a `jobId` immediately. Pass that string as `job_id` on later calls. The job survives a closed terminal or disconnected MCP bridge. To run the same test from the approved folder, use the following shell commands. Replace `ID` with the returned ID and `N` with the last `nextOffset`.
+
+```sh
+vaultos-agent job start "Example App" --keys EXAMPLE_API_KEY --timeout-seconds 7200 -- npm test
+vaultos-agent job list
+vaultos-agent job status ID
+vaultos-agent job logs ID --offset 0
+vaultos-agent job logs ID --offset N
+vaultos-agent job stop ID
+```
+
+| MCP tool | Arguments | Result |
+| --- | --- | --- |
+| `list_jobs` | `{}` | This agent's active and recent jobs. Check here before retrying an interrupted start. |
+| `job_status` | `{job_id}` | `state`, `exitCode`, `stopReason` and start metadata. |
+| `job_output` | `{job_id, offset?}` | A page of combined, masked stdout and stderr in `output`, with the next cursor. |
+| `job_stop` | `{job_id}` | Requests termination of the whole process group. Repeating the request is safe. |
+
+Start at offset 0. Pass `nextOffset` unchanged on the next read. It counts bytes in the masked stream. Drain pages while `hasMore` is true, then poll at intervals while `state` is `running` or `stopping`. After `exited`, `stopped`, `timed_out` or `failed`, drain any remaining output. Only `exited` has an exit code. A nonzero code means the command failed.
+
+The owner keeps the most recent 256 KiB per job in memory and returns up to 32 KiB per page. If you fall behind, `truncated` is true and `offset` gives the first available byte. Finished jobs expire after one hour. Agents share 32 records and can use spare space. When the registry fills, an agent at its share replaces its own oldest finished job first. An agent below its share can reclaim space from the largest history. A failed start never displaces a record.
+
+Only the starting agent with current access can inspect or stop its jobs. The human can use `vaultos job list`, `status ID`, `logs ID [--offset N]` or `stop ID` with the master password and any required Secret Key. Revoking access, reissuing the token or ending a required temporary grant stops the job and blocks the agent from its old output.
+
+The signed audit records the allowed command prefix, working folder and resolved executable for both modes. It omits extra arguments, values and output. Job starts, stops and exits include the job ID. A stop records the requesting agent, `human` for an owner request, or `system` for automatic stops.
+
+A full vault lock, owner shutdown or handover stops jobs and forgets their output. A watchdog kills the process group if the owner crashes during a one-shot run or a job. If the watchdog exits unexpectedly, the owner kills the group. Restarting never restores or replays a job. Check the effect of an interrupted deploy before starting another one. The job itself does not prevent idle lock.
 
 ### Request enrollment in the running desktop
 
@@ -102,7 +154,7 @@ Project and folder grants are deny-by-default: empty lists mean nothing. A human
 
 `inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list requests no keys. Omit `keys` to request all approved records, with pending keys listed in `heldForApproval`.
 
-For `inject_secrets`, `run_with_secrets` and the shell commands below, every explicitly requested key must exist, have a value and be approved. Missing, archived, trashed or pending keys fail the request and the error names the unavailable keys. No command starts and no target is overwritten. The restricted run scope still withholds short values as described above.
+For `inject_secrets`, `run_with_secrets`, `start_job` and their shell equivalents, every explicitly requested key must exist, have a value and be approved. Missing, archived, trashed or pending keys fail the request and the error names the unavailable keys. No command starts and no target is overwritten. The restricted run scope still withholds short values as described above.
 
 ## Shell agents: `vaultos-agent`
 
@@ -122,7 +174,7 @@ vaultos-agent run PROJECT [--keys A,B] -- npm test           # run scope; output
 vaultos-agent request-access --project PROJECT --scope read --reason "why"
 ```
 
-Use `exec` when a command needs values only while it runs. It uses the inject scope and runs locally as the agent, passes through stdin, streams output without a time limit and returns the command's exit code. The owner sends approved values over a one-use Unix socket to the requesting process. No plaintext handoff file is written. Update the owner and CLI together. With `--keys` omitted the command gets all approved values and stderr lists keys awaiting approval.
+For an allowed command the owner should supervise, use [`job start`](#supervised-jobs) with `run` permission. For an interactive local command, use `exec`. It uses the `inject` scope and runs locally as the agent, passes through stdin, streams output without a time limit and returns the command's exit code. The owner sends approved values over a one-use Unix socket to the requesting process. No plaintext handoff file is written. Update the owner and CLI together. With `--keys` omitted the command gets all approved values and stderr lists keys awaiting approval.
 
 For a tool that needs a key file, repeat `--file KEY[=VAR]` as needed. Each named key is required, even when omitted from `--keys`. Only these keys go to 0600 files in a private VaultOS secrets folder. The command receives the path in VAR (default `KEY_FILE`) in place of the value. The CLI cleans up on completion or error. If a signal kills the CLI, the owner removes the folder when its connection closes.
 
