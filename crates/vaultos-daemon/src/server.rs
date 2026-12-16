@@ -8,8 +8,10 @@ use crate::access::{self, Access, Grant};
 use crate::api::{self, Reply, Request, MAX_BODY};
 use crate::autosync::AutoSync;
 use crate::browser;
+use crate::enrollment::{self, Review};
 use crate::human;
 use crate::ssh_agent::{self, SshAgent};
+use crate::unlock::{self, Source};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -72,6 +74,7 @@ impl std::fmt::Debug for Confirm {
 pub(crate) struct Shared {
     store: Mutex<Store>,
     pub(crate) unlocked: AtomicBool,
+    auto_unlock: bool,
     token: String,
     session: Session,
     pub(crate) data_dir: PathBuf,
@@ -84,6 +87,7 @@ pub(crate) struct Shared {
     pub(crate) confirming: AtomicBool,
     pub(crate) ssh: SshAgent,
     pub(crate) access: Access,
+    pub(crate) enrollment_review: Mutex<Option<(Review, Duration)>>,
     pub(crate) runtime: tokio::runtime::Handle,
     runs: AtomicUsize,
     /// How the app asks the human to pair a browser extension; without one, it cannot.
@@ -217,6 +221,16 @@ impl Handle {
         self.0.access.set_confirm(confirm);
     }
 
+    /// How the embedded desktop reviews enrollment. Headless owners leave this unset.
+    pub fn set_enrollment_review(&self, review: Review, timeout: Duration) {
+        *self
+            .0
+            .enrollment_review
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some((review, timeout.min(enrollment::REVIEW_TIMEOUT)));
+    }
+
     /// How the app asks the human to pair a browser extension (see [`crate::browser`]).
     /// Without one, pairing is refused.
     pub fn set_browser_confirm(&self, confirm: Option<Confirm>) {
@@ -242,17 +256,27 @@ impl Handle {
 /// Runs until `/shutdown`, SIGTERM or SIGINT. Returns once the socket and session file are
 /// removed and the vault is released.
 pub async fn run(cfg: Config) -> Result<(), Error> {
-    serve(cfg, true, |_| {}).await
+    run_with_unlock(cfg, None).await
+}
+
+/// Like [`run`], optionally unlocking after claiming ownership, before publishing the session.
+pub async fn run_with_unlock(cfg: Config, unlock: Option<Source>) -> Result<(), Error> {
+    serve(cfg, true, unlock, |_| {}).await
 }
 
 /// For an app that owns the vault: serves agents like `run`, and hands `ready` a [`Handle`]
 /// once the vault is claimed and the socket is listening. Signals are left to the app; the
 /// server stops at `/shutdown` or [`Handle::shutdown`].
 pub async fn run_embedded(cfg: Config, ready: impl FnOnce(Handle) + Send) -> Result<(), Error> {
-    serve(cfg, false, ready).await
+    serve(cfg, false, None, ready).await
 }
 
-async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) -> Result<(), Error> {
+async fn serve(
+    cfg: Config,
+    signals: bool,
+    unlock: Option<Source>,
+    ready: impl FnOnce(Handle) + Send,
+) -> Result<(), Error> {
     vaultos_core::fs_safe::private_dir(&cfg.data_dir)?;
     let sync_repo = match cfg.sync_repo.clone() {
         Some(r) => r,
@@ -260,7 +284,10 @@ async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) ->
     };
     let socket = socket_path(&cfg.data_dir)?;
     let owner_lock = claim_owner(&cfg).await?;
-    let store = Store::new(&cfg.data_dir)?;
+    let mut store = Store::new(&cfg.data_dir)?;
+    if let Some(source) = &unlock {
+        source.unlock(&mut store)?;
+    }
     prepare_socket_dir(&socket, &cfg.data_dir)?;
     remove_stale_socket(&socket)?;
     let listener = UnixListener::bind(&socket).map_err(Error::io("cannot listen on the socket"))?;
@@ -273,8 +300,9 @@ async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) ->
     let session = Session::new(socket.clone(), token.clone());
     session.write(&cfg.data_dir)?;
     let shared = Arc::new(Shared {
+        auto_unlock: unlock.is_some(),
+        unlocked: AtomicBool::new(store.is_unlocked()),
         store: Mutex::new(store),
-        unlocked: AtomicBool::new(false),
         token,
         session,
         data_dir: cfg.data_dir.clone(),
@@ -285,6 +313,7 @@ async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) ->
         confirming: AtomicBool::new(false),
         ssh: SshAgent::default(),
         access: Access::default(),
+        enrollment_review: Mutex::new(None),
         runtime: tokio::runtime::Handle::current(),
         runs: AtomicUsize::new(0),
         browser_confirm: Mutex::new(None),
@@ -459,6 +488,29 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     if !authorized {
         return Reply::error(401, "Unauthorized");
     }
+    if target == "/human/admin" {
+        // Reject even an empty or non-text agent header before parsing credentials.
+        if req.headers().contains_key("x-vault-agent-token") {
+            return Reply::error(403, "Agents cannot administer the vault");
+        }
+        let request = match method.as_str() {
+            "GET" => None,
+            "POST" => {
+                let body = match read_body(req).await {
+                    Ok(b) => Zeroizing::new(b),
+                    Err(r) => return r,
+                };
+                let Ok(request) = serde_json::from_slice(&body) else {
+                    return Reply::error(400, "Invalid admin request");
+                };
+                Some(request)
+            }
+            _ => return Reply::error(405, "Method not allowed"),
+        };
+        return tokio::task::spawn_blocking(move || human_admin(&shared, request))
+            .await
+            .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+    }
     let agent_token = header(&req, "x-vault-agent-token");
     if method == "POST" && target == "/shutdown" {
         if agent_token.is_some() {
@@ -520,6 +572,12 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         )
         .await;
     }
+    if method == "POST" && target == "/agents/enroll" {
+        if agent_token.is_some() {
+            return Reply::error(403, "Enrollment requests do not accept an agent token");
+        }
+        return enrollment::request(shared, body, pid).await;
+    }
     if method == "POST" && target == "/access/request" {
         let Some(token) = agent_token else {
             return Reply::error(403, "Only an enrolled agent can request access");
@@ -545,7 +603,15 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         let mut request = request;
         s.with_store(|store| {
             request.grants = s.access.live(store.lock_count());
-            let reply = api::owner(store, &request).unwrap_or_else(|| api::handle(store, &request));
+            let Some(reply) = api::owner(store, &request) else {
+                return api::handle(store, &request);
+            };
+            if s.auto_unlock && reply.status == 200
+                && unlock::manual_lock(&s.data_dir, !store.is_unlocked()).is_err()
+            {
+                store.lock();
+                return Reply::error(500, "Locked, but could not persist the lock state. Disable unattended unlock before restarting.");
+            }
             if request.target == "/unlock" && reply.status == 401 {
                 // Held with the store, so guesses are one a second however many clients try.
                 std::thread::sleep(FAILED_UNLOCK_DELAY);
@@ -694,6 +760,62 @@ impl Drop for Confirming<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// GET supplies prompt requirements only. POST always verifies fresh credentials
+/// and executes under the same store lock, even if the caller skipped GET.
+fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -> Reply {
+    use vaultos_core::admin::Admin;
+    shared
+        .with_store(|store| {
+            api::ready(store)?;
+            let desktop = shared
+                .enrollment_review
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            let Some(request) = request else {
+                let required = store.uses_secret_key().map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(serde_json::json!({
+                    "secretKeyRequired": required, "desktopEnrollment": desktop
+                })));
+            };
+            let key = if request.secret_key.is_empty() {
+                None
+            } else {
+                Some(
+                    vaultos_core::SecretKey::parse(request.secret_key.expose())
+                        .map_err(|e| Reply::from_error(&e))?,
+                )
+            };
+            if let Err(e) = store.verify_password(&request.password, key.as_ref()) {
+                if matches!(e, Error::Unlock | Error::SecretKeyRequired) {
+                    std::thread::sleep(FAILED_UNLOCK_DELAY);
+                }
+                return Err(Reply::from_error(&e));
+            }
+            let command = request.command;
+            if desktop && matches!(command, Admin::Enroll(_)) {
+                return Err(Reply::error(
+                    403,
+                    "Request enrollment through desktop approval",
+                ));
+            }
+            let changes = command.changes_store();
+            let end_access = matches!(command, Admin::Enroll(_) | Admin::Revoke { .. });
+            let result = command.execute(store).map_err(|e| Reply::from_error(&e))?;
+            if end_access {
+                if let Some(id) = result["id"].as_str() {
+                    shared.access.end(id, None);
+                }
+            }
+            shared.touch();
+            if changes {
+                shared.autosync.poke();
+            }
+            Ok(Reply::ok(result))
+        })
+        .unwrap_or_else(|reply| reply)
 }
 
 /// `POST /human/values`: confirmed with the password, else by the app (Touch ID); see

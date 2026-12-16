@@ -32,7 +32,7 @@ Use the path where you actually put the app. Neither program needs Node.js, keep
 }
 ```
 
-The bridge and `vaultos-agent` find their token in this order: `VAULTOS_AGENT_TOKEN`; `VAULTOS_AGENT_TOKEN_FILE` (absolute, a regular file owned by you with mode 0600); then, when `VAULTOS_AGENT=NAME` is set, `<data directory>/agents/NAME.token` with the same checks. A token file that exists but is unsafe is an error, not a silent fallback. With none of the three set, they use the token in `agents/` when it holds exactly one. They guess an identity from the process tree only when you ask: `VAULTOS_AGENT=auto` picks the one agent whose name begins with the nearest calling program's name (`claude` for `claude-code-laptop`, `codex` for `codex-laptop`; the name is the program's file name or a folder in its path below your home folder, so `~/.claude/remote/ccd-cli/2.1.3` counts as `claude`) and is an error when that is none or several. Set it once in your shell profile to give every agent's shell its own identity without a wrapper. It only chooses among token files your account can already read.
+The bridge and `vaultos-agent` find their token in this order: `VAULTOS_AGENT_TOKEN`; `VAULTOS_AGENT_TOKEN_FILE` (absolute, a regular file owned by you with mode 0600); then, when `VAULTOS_AGENT=NAME` is set, `<data directory>/agents/NAME.token` with the same checks. A token file that exists but is unsafe is an error, not a silent fallback. With none of the three set, they use the token in `agents/` when it holds exactly one. They guess an identity from the process tree only when you ask: `VAULTOS_AGENT=auto` picks the one agent whose name begins with the nearest calling program's name (`claude` for `claude-code-laptop`, `codex` for `codex-laptop`; the name is the program's file name or a folder in its path below your home folder, so `~/.claude/remote/ccd-cli/2.1.3` counts as `claude`) and reports the detected callers when no agent matches or the matching names when several match. A single unrelated token only serves as a default when no selector is set. Set it once in your shell profile to give every agent's shell its own identity without a wrapper. It only chooses among token files your account can already read.
 
 Client configuration locations vary. Use your client's documented MCP settings. If you selected a custom `VAULTOS_DATA_DIR`, set the same absolute path in the bridge environment. Never point the preview at an existing production vault directory. Tokens are credentials: the environment token override is supported for controlled automation, but a private token file avoids embedding one in client settings.
 
@@ -53,7 +53,7 @@ Client configuration locations vary. Use your client's documented MCP settings. 
 | `run` | Start one of the commands the human allowed with an approved project's values in its environment; the agent gets the masked output, not the values |
 | `reveal` | Return raw secret values and content fingerprints |
 
-Agents cannot enroll, widen scopes or folders, approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token in the desktop to stop future API calls. Revocation does not erase files or values already disclosed.
+A human must approve enrollment and permanent grant changes. Agent credentials do not authorize either. Agents cannot approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token in the desktop to stop future API calls. Revocation does not erase files or values already disclosed.
 
 `import_env` accepts `createProject: true`. It creates the project only when no project with that name exists, requires the same `add` scope as `create_project`, and validates the source path first. An existing project that is not approved for the agent is still refused.
 
@@ -65,13 +65,40 @@ The `run` scope lets an agent use secrets without receiving them. The human gran
 
 The allowed program does see the values, so choose entries that cannot be steered into printing or sending them: `sh -c`, `node -e` or `python` with any arguments are close to granting `reveal`. Masking catches exact values, not encoded or transformed ones.
 
+### Request enrollment in the running desktop
+
+With VaultOS open and unlocked, run either command:
+
+```sh
+vaultos-agent request-enroll antigravity --scopes read,inject --projects "Example App" --roots /absolute/project
+vaultos agents enroll antigravity --scopes read,inject --projects "Example App" --roots /absolute/project
+```
+
+The desktop shows the requesting executable and process ID when available, the proposed
+agent name, effective scopes, projects, folder roots, and any retained run commands.
+Choose **Allow** to approve, then confirm with Touch ID when available. If VaultOS
+requires Touch ID for human actions and it is unavailable, enroll in Settings →
+Agents with the master password. The request expires after two minutes. Dismiss
+an expired dialog before asking again. Denying it, letting it expire, or locking the vault during
+review prevents issuance. The headless service and standalone `vaultosd` cannot
+approve `vaultos-agent request-enroll`. The human can use `vaultos agents enroll`
+with the master password while either owner is unlocked.
+
+Both commands save the token to `<data directory>/agents/NAME.token` with mode
+0600 and never print it. Use a plain agent name for the default path or pass an
+absolute `--token-file PATH`. Set `VAULTOS_AGENT=NAME` for the default path or
+`VAULTOS_AGENT_TOKEN_FILE=PATH` for a custom path. The request itself needs no
+agent token. Approving an existing name reissues the credential and invalidates the
+previous one. Omitted grant flags retain their existing settings on reissue.
+New enrollments default to `read,inject` with no approved projects or folders.
+
 ### Just-in-time access
 
 An agent that needs more than it was enrolled with can ask instead of failing: `request_access` takes `{project, scopes, minutes?, reason}` (minutes 1 to 60, default 15), or `vaultos-agent request-access --project P --scope reveal --minutes 10 --reason "check the staging key"`. The app asks the human with Touch ID or a dialog that shows the agent, scopes, project, minutes and reason. A grant covers that project only, lives in the owner's memory and ends when it expires, when the vault locks, or when the human chooses End temporary access in Settings → Agents; `whoami` lists it under `grants`. A refused request returns 403, and the same agent must wait a minute before asking again (429). The background service and `vaultosd` cannot ask anyone and return 503. The project may be one that does not exist yet: the dialog says it will be created, and confirming creates it for this grant. A grant never lets an agent create other projects, and allowed run commands still come only from enrollment. Scope and project refusals say how to ask.
 
 ### All-access grants
 
-Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or pass `--all-projects` / `--any-root` to `vaultos agents grant`. Both default off and no API or MCP call can set them. `allProjects` covers every current and future project within the agent's scopes. `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
+Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
 
 `inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list exports no keys; omitted keys requests all permitted, approved records.
 
@@ -83,20 +110,39 @@ Agents that work through a shell use `vaultos-agent`, with the same token discov
 vaultos-agent status | whoami | projects | pending
 vaultos-agent keys PROJECT
 vaultos-agent search TEXT
-vaultos-agent inject PROJECT /absolute/project/.env --keys A,B --format dotenv
+vaultos-agent exec PROJECT [--keys A,B] -- ./deploy.sh       # values in the command's environment only
+vaultos-agent exec PROJECT --file P8_KEY=KEY_PATH -- ./upload.sh   # one key as a file, removed at the end
+vaultos-agent inject PROJECT --temp --keys A,B [--ttl-minutes 10]  # a file in the secrets folder, removed later
+vaultos-agent inject PROJECT /absolute/project/.env --keys A,B --format dotenv   # a file you keep
 printf %s "$VALUE" | vaultos-agent add PROJECT KEY --note "optional"
 vaultos-agent import PROJECT /absolute/project/.env [--create-project]
 vaultos-agent run PROJECT [--keys A,B] -- npm test           # run scope; output is masked
 vaultos-agent request-access --project PROJECT --scope read --reason "why"
 ```
 
-Output is JSON and never contains values. `add` reads the value from stdin only and refuses one passed as an argument. `--replace` turns off merging. Sync is an owner action, so agents cannot request a round. Exit codes: 2 usage, 3 not running, 4 locked, 5 token problem.
+Prefer `exec` whenever a command only needs the values while it runs: it writes no file, so there is nothing for an agent to `cat` into its chat. It uses the inject scope and runs COMMAND here, as the agent, with the project's approved values in its environment (keys awaiting approval are left out and named on stderr), streams its output with every value replaced by `<concealed by VaultOS>`, and exits with its exit code; there is no time limit and stdin is passed through. Under the hood the owner writes the values to a new private folder in the VaultOS secrets folder and `exec` reads and deletes that file before starting the command. `--file KEY[=VAR]` (repeatable) is for tools that only read a key from a file, such as an App Store Connect `.p8`: KEY is written to a 0600 file in that folder instead of the environment, VAR (default `KEY_FILE`) is set to its path, and the folder is removed when the command ends, or by the owner soon after if `exec` is killed.
+
+The **VaultOS secrets folder** is the one place VaultOS writes short-lived secret files: `~/Library/Caches/VaultOS-Preview/secrets` on macOS, `$XDG_RUNTIME_DIR/VaultOS-Preview/secrets` (else `~/.cache/VaultOS-Preview/secrets`) on Linux, and `<data directory>-secrets` beside a vault kept elsewhere with `VAULTOS_DATA_DIR`. It is 0700; each use gets its own 0700 folder named `<expiry>-<random>` holding 0600 files. `inject PROJECT --temp` (inject scope, no approved folder needed, since the owner picks the path) writes there and prints the file's path; the owner removes it after `--ttl-minutes` (1 to 60, default 10). `inject PROJECT FILE` still writes, and merges into, a file you name inside an approved folder; use it only for a file that has to stay, such as a project's `.env` for a dev server.
+
+Successful enrollment and other metadata commands return JSON without secret values or tokens. `add` reads the value from stdin only and refuses one passed as an argument. `--replace` turns off merging. Sync is an owner action, so agents cannot request a round. Exit codes: 2 usage, 3 not running, 4 locked, 5 token problem.
 
 ## Human CLI: `vaultos`
 
-`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). Commands that read or change the vault directly ask for the master password at a hidden prompt (or read it from stdin with `--password-stdin`) and claim the vault, so lock or close the desktop window first (VaultOS may stay in the menu bar, locked, without owning the vault); `--stop-backend` first asks a running owner (`vaultosd` or the background service) to stop. Keychain-only authorization is deliberately not offered, because any process running as you could use it to grant itself access. With a Secret Key, pass `--secret-key-file PATH` to every command that opens the vault.
+`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
+
+The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, bulk imports, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
 
 ```sh
+vaultos projects
+vaultos project show "Example App"
+vaultos project create Sandbox
+vaultos project rename Sandbox Staging
+vaultos add Staging API_KEY                         # hidden value prompt
+vaultos keys Staging
+vaultos show Staging API_KEY                        # metadata only
+vaultos edit Staging API_KEY                        # requires an existing key
+vaultos remove Staging API_KEY                      # move to Trash
+vaultos project delete Staging --yes                # delete the project and its items
 vaultos agents list
 vaultos agents enroll NAME --token-file /absolute/private/NAME.token --scopes read,inject --projects "Example App" --roots /absolute/project
 vaultos agents grant NAME --all-projects             # or --projects A,B | --no-projects, --roots | --any-root | --no-roots, --scopes
@@ -123,21 +169,39 @@ vaultos ssh keys                                     # public keys the app's SSH
 
 `read`, `render`, `run` and `scan --update-index` or `--names` open the vault themselves when nothing owns it; while the app owns it they ask it, and the app confirms each request with Touch ID (or the CLI asks for the master password). For a pre-commit hook, put `vaultos scan --staged` in `.git/hooks/pre-commit`: it exits 1 when a staged file contains one of the vault's values and needs no password, only the saved index.
 
-`enroll` writes a fresh token to the file (mode 0600, parent created 0700) and never prints it; enrolling an existing name reissues its token and invalidates the old one. `grant` replaces only the dimensions you name. To use the per-agent default, write the token to `<data directory>/agents/NAME.token` and set `VAULTOS_AGENT=NAME`. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+Project renames keep the project ID, existing agent grants and sync device list. Sync sends records and uses the project name when creating a project on another device. Renaming a project does not rename an existing project on a peer.
+
+`grant` replaces only the dimensions you name. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+
+[Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which devices
+can read and update a project's synced records. New projects default to all
+paired devices, including future ones. Before pairing a server, restrict private
+projects on the trusted computer. Grant agents access separately on the server.
+The human CLI needs exclusive access for `sync scope` and `sync migrate`.
+Agent enrollment and grant changes can use the unlocked owner.
 
 ### Without the desktop
+
+On Linux, the [server package](LINUX-SERVER.md) installs
+`vaultos-agent` and `vaultos-mcp` in `~/.local/bin` by default. Use the absolute
+bridge path and the same token selectors as above. With systemd, use
+`systemctl --user start vaultosd.service` in place of `vaultos start`. The human
+can enroll agents and change grants while the service is unlocked.
+The service starts locked unless the human opts in to unattended unlock.
+Use `vaultos status --json` for the owner's summary and
+[`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
 
 The same tools run a vault with no window, for a server or a terminal-only setup. The human runs these; each password prompt is hidden.
 
 ```sh
 vaultos init                                  # add --new-secret-key-file /absolute/private/vault.secret-key to require a Secret Key
-vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 vaultos start
 vaultos unlock
+vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
+vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 ```
 
-`vaultos add` reads the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password; it refuses a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. Both create the project if it does not exist, and keys a human adds need no approval before injection.
+`vaultos add` and `vaultos edit` read the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password. Both refuse a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. `add` and `import` create the project if it does not exist, and keys a human adds need no approval before injection.
 
 `vaultos start` runs `vaultosd` in the background and sends its messages (never values) to `vaultosd.log` (mode 0600) in the data directory. `vaultos status`, `lock` and `stop` talk to it. `vaultosd --idle-lock-minutes N` locks after N minutes without a request.
 

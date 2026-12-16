@@ -1,8 +1,14 @@
 //! `vaultos`: the human's command line. It creates and
 //! upgrades vaults, drives `vaultosd` (start, unlock, lock, stop), and runs recovery and
-//! admin commands directly on the vault file while it holds the vault's owner lock. Values
+//! admin commands through the running owner or under the owner lock offline. Values
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
+
+#[path = "vaultos/health.rs"]
+mod health;
+#[cfg(target_os = "linux")]
+#[path = "vaultos/server.rs"]
+mod server;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -11,9 +17,13 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
-use vaultos_cli::{emit, read_stdin, say, Fail, Result};
+use vaultos_cli::{
+    emit, list, prepare_private_file, read_stdin, say, unsaved_token, write_token, Access, Enroll,
+    Fail, Result,
+};
 use vaultos_client::Client;
-use vaultos_core::agents::Wildcards;
+use vaultos_core::admin::{Admin, Request as AdminRequest};
+use vaultos_core::agents::Selection;
 use vaultos_core::fs_safe::{self, LockFile};
 use vaultos_core::model::HUMAN;
 use vaultos_core::refs::{self, SecretRef};
@@ -22,7 +32,7 @@ use vaultos_core::{Error, Fields, KdfParams, SecretKey, SecretString, Store};
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -35,7 +45,7 @@ const MAX_VALUE: usize = 65536;
     name = "vaultos",
     version,
     about = "VaultOS for the human: create, unlock and manage the vault, and give secrets to your own commands.",
-    after_help = "Set VAULTOS_DATA_DIR to use a non-default data directory. Commands that read or \
+    after_help = "Set VAULTOS_DATA_DIR to use a non-default data directory. Project, item, agent and pending commands can use an unlocked owner. Commands that \
 change the vault directly need it to themselves: quit the desktop app, or pass --stop-backend \
 to stop vaultosd first."
 )]
@@ -70,7 +80,21 @@ enum Command {
         new_secret_key_file: Option<PathBuf>,
     },
     /// Is vaultosd running and unlocked?
-    Status,
+    Status {
+        /// Stable machine-readable summary instead of the detailed local report
+        #[arg(long)]
+        json: bool,
+        /// Exit 0 healthy, 3 stopped, 4 locked, 6 sync failing. Silent unless --json
+        #[arg(long)]
+        check: bool,
+        /// Notify VAULTOS_ALERT_URL on state changes only (for the health timer)
+        #[arg(long, requires = "check")]
+        alert: bool,
+    },
+    /// Configure the headless Linux user service
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Server(server::Command),
     /// Start vaultosd in the background (it starts locked)
     Start,
     /// Unlock the running vaultosd
@@ -83,19 +107,18 @@ enum Command {
     Projects,
     /// List a project's key names and metadata
     Keys { project: String },
+    /// Show one item's metadata without revealing its value
+    Show { project: String, key: String },
+    /// Show, create, rename or delete a project
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Store a key, creating its project if needed. The value is read from stdin (after the
     /// password's line with --password-stdin), or at a hidden prompt; never an argument
-    Add {
-        project: String,
-        key: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        /// Caught so that a value passed by mistake is refused, never echoed.
-        #[arg(hide = true, num_args = 0.., allow_hyphen_values = true)]
-        extra: Vec<String>,
-    },
+    Add(SetItem),
+    /// Replace an existing key's value, using the same input as add
+    Edit(SetItem),
+    /// Move a key to the Trash
+    Remove { project: String, key: String },
     /// Store every KEY=VALUE from an absolute env file, creating the project if needed
     Import { project: String, file: PathBuf },
     /// Write a project's keys into an absolute file, replacing it
@@ -209,6 +232,40 @@ enum Command {
     Browser(BrowserCommand),
 }
 
+#[derive(Debug, clap::Args)]
+struct SetItem {
+    project: String,
+    key: String,
+    #[arg(long)]
+    note: Option<String>,
+    #[arg(long)]
+    provider: Option<String>,
+    /// Caught so that a value passed by mistake is refused, never echoed.
+    #[arg(hide = true, num_args = 0.., allow_hyphen_values = true)]
+    extra: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    Show {
+        project: String,
+    },
+    Create {
+        name: String,
+    },
+    Rename {
+        project: String,
+        name: String,
+    },
+    /// Delete a project and all its items
+    Delete {
+        project: String,
+        /// Confirm deletion of the project and its items
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum BrowserCommand {
     /// Register the helper in this user's browsers and show the extension's folder to load
@@ -256,10 +313,15 @@ enum SyncCommand {
     /// Trust another device's identity file (its machines/<id>.json, or `sync identity`
     /// output) once its fingerprint matches what that device shows
     Trust { file: PathBuf },
+    /// Show or change which devices can read and write a project
+    #[command(subcommand)]
+    Scope(ScopeCommand),
+    /// Upgrade a verified sync format 2 repository after updating all devices
+    Migrate,
     /// The devices this vault trusts, with their ids, and the ones removed from sync
     Devices,
     /// Remove a device from sync (a lost or retired one), or confirm a removal another
-    /// device made: it stops being a recipient and every record is encrypted again
+    /// device made. Remove it from explicit project lists first
     Untrust {
         /// The device's id, from `sync devices`
         id: String,
@@ -287,37 +349,25 @@ enum SyncCommand {
     },
 }
 
-#[derive(Debug, clap::Args)]
-struct Access {
-    /// Projects to grant (names or ids, comma-separated or repeated)
-    #[arg(long, value_name = "A,B")]
-    projects: Vec<String>,
-    /// Grant every project, including future ones
-    #[arg(long)]
-    all_projects: bool,
-    /// Folders the agent may read and write files in (absolute)
-    #[arg(long, value_name = "DIR,DIR")]
-    roots: Vec<String>,
-    /// Allow files in any folder
-    #[arg(long)]
-    any_root: bool,
+#[derive(Debug, Subcommand)]
+enum ScopeCommand {
+    /// Show the project's policy in this checkout
+    Show { project: String },
+    /// Re-encrypt this project's synced files and push the new policy
+    Set {
+        project: String,
+        /// Comma-separated paired device ids or labels (include this device), or all
+        #[arg(long, value_delimiter = ',', required = true)]
+        devices: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum AgentsCommand {
     List,
-    /// Enroll an agent (or reissue its token) and write the token to a private file
+    /// Enroll an agent or reissue its token. A running desktop asks for approval.
     #[command(alias = "enrol")]
-    Enroll {
-        name: String,
-        #[arg(long, value_name = "PATH", required = true)]
-        token_file: PathBuf,
-        /// Scopes, comma-separated (default read,inject)
-        #[arg(long, value_name = "A,B")]
-        scopes: Option<String>,
-        #[command(flatten)]
-        access: Access,
-    },
+    Enroll(Enroll),
     /// Change an agent's scopes or grants
     Grant {
         name: String,
@@ -398,6 +448,15 @@ struct Ctx {
     stop_backend: bool,
 }
 
+enum AdminOwner {
+    Direct(LockFile),
+    Running {
+        client: Client,
+        secret_key: bool,
+        desktop_enrollment: bool,
+    },
+}
+
 /// A vault this process has to itself, unlocked.
 struct Open {
     store: Store,
@@ -416,50 +475,6 @@ fn prompt(label: &str) -> Result<SecretString> {
     rpassword::prompt_password(label)
         .map(SecretString::new)
         .map_err(|_| Fail::new("cannot read the password from the terminal"))
-}
-
-fn list(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-/// `admin.js` `prepareTokenFile`: an absolute path whose parent is a writable directory
-/// (created 0700 if missing) and which, if it exists, is a regular file.
-fn prepare_private_file(file: &Path, flag: &str) -> Result<()> {
-    if !file.is_absolute() {
-        return Err(Fail::usage(format!("{flag} must be an absolute path")));
-    }
-    let dir = file
-        .parent()
-        .ok_or_else(|| Fail::usage(format!("{flag} must name a file")))?;
-    if !dir.exists() {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder
-            .create(dir)
-            .map_err(|_| Fail::new("cannot create the file's folder"))?;
-    }
-    if !dir.is_dir() {
-        return Err(Fail::new("The file's parent must be a directory"));
-    }
-    if std::fs::symlink_metadata(file).is_ok_and(|m| !m.is_file()) {
-        return Err(Fail::new("The file path must be a regular file"));
-    }
-    Ok(())
-}
-
-fn write_token(file: &Path, token: &SecretString) -> Result<()> {
-    let mut line = zeroize::Zeroizing::new(token.expose().as_bytes().to_vec());
-    line.push(b'\n');
-    fs_safe::atomic_write(file, &line)?;
-    Ok(())
 }
 
 /// Writes a new Secret Key to a file that must not exist yet, so a key belonging to another
@@ -614,14 +629,21 @@ impl Ctx {
 
     /// The vault's Secret Key, from `--secret-key-file` or a prompt, when it has one.
     fn secret_key(&self, store: &Store) -> Result<Option<SecretKey>> {
+        // A v3 vault has no Secret Key; unlocking it asks for the upgrade.
+        let required = self.secret_key_file.is_none()
+            && store.file_version()? >= 4
+            && store.secret_key_id()?.is_some();
+        self.read_secret_key(required)
+    }
+
+    fn read_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
         if let Some(file) = &self.secret_key_file {
             let bytes = zeroize::Zeroizing::new(fs_safe::read_regular(file, 256)?);
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| Fail::new("The Secret Key file is not text"))?;
             return Ok(Some(SecretKey::parse(text.trim())?));
         }
-        // A v3 vault has no Secret Key; unlocking it asks for the upgrade.
-        if store.file_version()? < 4 || store.secret_key_id()?.is_none() {
+        if !required {
             return Ok(None);
         }
         if self.password_stdin {
@@ -671,13 +693,110 @@ impl Ctx {
     }
 
     fn open(&self) -> Result<Open> {
-        self.open_with(None)
+        let store = self.store()?;
+        let owner = self.own()?;
+        self.unlock_owned(store, owner, None)
     }
 
-    /// Opens the vault with `password`, or the one `passwords` reads.
-    fn open_with(&self, password: Option<SecretString>) -> Result<Open> {
-        let mut store = self.store()?;
-        let owner = self.own()?;
+    /// Decide once, before sending any credentials or changes. Never replay a
+    /// request locally if the owner disconnects or refuses it.
+    fn admin_owner(&self) -> Result<AdminOwner> {
+        fs_safe::private_dir(&self.data_dir)?;
+        if self.stop_backend {
+            return Ok(AdminOwner::Direct(self.own()?));
+        }
+        match fs_safe::claim(&self.data_dir, "owner.lock") {
+            Ok(lock) => Ok(AdminOwner::Direct(lock)),
+            Err(Error::Busy) => {
+                let client = self.owner_client();
+                let info = client.owner("GET", "/human/admin", None)?;
+                Ok(AdminOwner::Running {
+                    client,
+                    secret_key: info["secretKeyRequired"] == true,
+                    desktop_enrollment: info["desktopEnrollment"] == true,
+                })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn admin(&self, command: Admin) -> Result<()> {
+        emit(&self.execute(self.admin_owner()?, None, || Ok(command))?)
+    }
+
+    fn execute(
+        &self,
+        owner: AdminOwner,
+        password: Option<SecretString>,
+        build: impl FnOnce() -> Result<Admin>,
+    ) -> Result<Value> {
+        match owner {
+            AdminOwner::Direct(lock) => {
+                let mut open = self.unlock_owned(self.store()?, lock, password)?;
+                Ok(build()?.execute(&mut open.store)?)
+            }
+            AdminOwner::Running {
+                client, secret_key, ..
+            } => {
+                let password = match password {
+                    Some(p) => p,
+                    None => self.passwords(1, false)?.remove(0),
+                };
+                let request = AdminRequest {
+                    password,
+                    secret_key: self
+                        .read_secret_key(secret_key)?
+                        .map(|k| k.display())
+                        .unwrap_or_default(),
+                    command: build()?,
+                };
+                let mut body = json!(request);
+                let reply = client.owner("POST", "/human/admin", Some(&body));
+                vaultos_core::secret::scrub_json(&mut body);
+                Ok(reply?)
+            }
+        }
+    }
+
+    fn set_item(&self, item: SetItem, edit: bool) -> Result<()> {
+        let SetItem {
+            project,
+            key,
+            note,
+            provider,
+            extra,
+        } = item;
+        if !extra.is_empty() {
+            return Err(Fail::usage(
+                "The value is read from stdin or a hidden prompt; never pass it as an argument",
+            ));
+        }
+        let (password, value) = self.add_input()?;
+        emit(&self.execute(self.admin_owner()?, password, || {
+            let value = match value {
+                Some(v) => v,
+                None => prompt("Value: ")?,
+            };
+            if value.is_empty() {
+                return Err(Fail::usage("No value was received"));
+            }
+            Ok(Admin::Set {
+                project,
+                key,
+                value,
+                note,
+                provider,
+                edit,
+            })
+        })?)
+    }
+
+    fn unlock_owned(
+        &self,
+        mut store: Store,
+        owner: LockFile,
+        password: Option<SecretString>,
+    ) -> Result<Open> {
         let password = match password {
             Some(p) => p,
             None => self.passwords(1, false)?.remove(0),
@@ -924,119 +1043,20 @@ impl Ctx {
     }
 }
 
-/// `admin.js` `accessChange`: which grants the flags give, keeping the current ones a flag
-/// does not mention.
-fn access_change(
-    a: &Access,
-    no_projects: bool,
-    no_roots: bool,
-    current: Option<&vaultos_core::agents::Agent>,
-) -> Result<(bool, Vec<String>, Vec<String>, Wildcards)> {
-    if a.all_projects && (!a.projects.is_empty() || no_projects) {
-        return Err(Fail::usage(
-            "Use either --all-projects or --projects/--no-projects",
-        ));
+/// An omitted dimension keeps the current grant. Resolve it only under the store lock.
+fn selection(values: &[String], all: bool, none: bool, usage: &str) -> Result<Option<Selection>> {
+    match (all, !values.is_empty() || none) {
+        (true, true) => Err(Fail::usage(usage)),
+        (true, false) => Ok(Some(Selection::All)),
+        (false, true) => Ok(Some(Selection::Only(list(values)))),
+        (false, false) => Ok(None),
     }
-    if a.any_root && (!a.roots.is_empty() || no_roots) {
-        return Err(Fail::usage("Use either --any-root or --roots/--no-roots"));
-    }
-    let projects_given = a.all_projects || !a.projects.is_empty() || no_projects;
-    let roots_given = a.any_root || !a.roots.is_empty() || no_roots;
-    let projects = if projects_given {
-        list(&a.projects)
-    } else {
-        current.map(|c| c.projects.clone()).unwrap_or_default()
-    };
-    let roots = if roots_given {
-        list(&a.roots)
-    } else {
-        current.map(|c| c.roots.clone()).unwrap_or_default()
-    };
-    let wildcards = Wildcards {
-        all_projects: if projects_given {
-            a.all_projects
-        } else {
-            current.is_some_and(|c| c.all_projects)
-        },
-        any_root: if roots_given {
-            a.any_root
-        } else {
-            current.is_some_and(|c| c.any_root)
-        },
-    };
-    Ok((projects_given || roots_given, projects, roots, wildcards))
-}
-
-fn summary(store: &Store, id: &str) -> Result<Value> {
-    let s = store
-        .list_agents()?
-        .into_iter()
-        .find(|a| a.id == id)
-        .ok_or_else(|| Fail::new("Agent not found"))?;
-    serde_json::to_value(s).map_err(|_| Fail::new("The result could not be encoded"))
-}
-
-fn agent(store: &Store, name: &str) -> Result<vaultos_core::agents::Agent> {
-    store
-        .find_agent(name)?
-        .ok_or_else(|| Fail::new("Agent not found"))
 }
 
 fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
-    if let AgentsCommand::Enroll { token_file, .. } = &cmd {
-        prepare_private_file(token_file, "--token-file")?;
-    }
-    let mut open = ctx.open()?;
-    let store = &mut open.store;
     match cmd {
-        AgentsCommand::List => emit(&store.list_agents()?),
-        AgentsCommand::Enroll {
-            name,
-            token_file,
-            scopes,
-            access,
-        } => {
-            let scopes = scopes.map(|s| list(&[s]));
-            let existing = store
-                .agent_records()?
-                .into_iter()
-                .find(|a| a.name.to_lowercase() == name.trim().to_lowercase());
-            let reissued = existing.is_some();
-            let action = if reissued {
-                "reissue_agent"
-            } else {
-                "enrol_agent"
-            };
-            // The audit entry is written before the save, so no change goes unaudited. The token
-            // file only after it: a token the vault never saved would replace a working one.
-            let issued = store.batch(|s| {
-                let issued = match &existing {
-                    None => {
-                        let (_, projects, roots, wildcards) =
-                            access_change(&access, false, false, None).map_err(to_core)?;
-                        s.enrol_agent(&name, scopes.as_deref(), &projects, &roots, wildcards)?
-                    }
-                    Some(current) => {
-                        let (changed, projects, roots, wildcards) =
-                            access_change(&access, false, false, Some(current)).map_err(to_core)?;
-                        if changed {
-                            s.set_agent_access(&current.id, &projects, &roots, wildcards)?;
-                        }
-                        if let Some(scopes) = &scopes {
-                            s.set_agent_scopes(&current.id, scopes)?;
-                        }
-                        s.reissue_agent(&current.id)?
-                    }
-                };
-                s.audit(action, &format!("{} via {VIA}", issued.name), HUMAN)?;
-                Ok(issued)
-            })?;
-            write_token(&token_file, &issued.token).map_err(unsaved_token)?;
-            let mut out = summary(store, &issued.id)?;
-            out["tokenFile"] = json!(token_file);
-            out["reissued"] = json!(reissued);
-            emit(&out)
-        }
+        AgentsCommand::List => ctx.admin(Admin::Agents),
+        AgentsCommand::Enroll(enroll) => enroll_agent(ctx, enroll),
         AgentsCommand::Grant {
             name,
             scopes,
@@ -1046,78 +1066,75 @@ fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
             run_commands,
             no_run_commands,
         } => {
-            let a = agent(store, &name)?;
             let scopes = scopes.map(|s| list(&[s]));
-            let (changed, projects, roots, wildcards) =
-                access_change(&access, no_projects, no_roots, Some(&a))?;
+            let projects = selection(
+                &access.projects,
+                access.all_projects,
+                no_projects,
+                "Use either --all-projects or --projects/--no-projects",
+            )?;
+            let roots = selection(
+                &access.roots,
+                access.any_root,
+                no_roots,
+                "Use either --any-root or --roots/--no-roots",
+            )?;
             let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
-            if !changed && scopes.is_none() && commands.is_none() {
+            if projects.is_none() && roots.is_none() && scopes.is_none() && commands.is_none() {
                 return Err(Fail::usage(
                     "Specify --scopes, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
                 ));
             }
-            store.batch(|s| {
-                if changed {
-                    s.set_agent_access(&a.id, &projects, &roots, wildcards)?;
-                }
-                if let Some(scopes) = &scopes {
-                    s.set_agent_scopes(&a.id, scopes)?;
-                }
-                if let Some(commands) = &commands {
-                    s.set_agent_run_commands(&a.id, commands)?;
-                }
-                Ok(())
-            })?;
-            store.audit("grant_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
-            emit(&summary(store, &a.id)?)
+            ctx.admin(Admin::Grant {
+                name,
+                scopes,
+                projects,
+                roots,
+                commands,
+            })
         }
-        AgentsCommand::Revoke { name } => {
-            let a = agent(store, &name)?;
-            store.revoke_agent(&a.id)?;
-            store.audit("revoke_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
-            emit(&summary(store, &a.id)?)
-        }
+        AgentsCommand::Revoke { name } => ctx.admin(Admin::Revoke { name }),
     }
 }
 
-/// Carries a usage problem found inside a batch out through the core's error type.
-fn to_core(f: Fail) -> Error {
-    Error::Invalid(f.message)
-}
-
-/// A token the vault saved but that could not be written: the old one no longer works.
-fn unsaved_token(f: Fail) -> Fail {
-    Fail::new(format!(
-        "The new token is in effect but could not be written ({}); the previous token no longer works. Run the command again to issue another.",
-        f.message
-    ))
+fn enroll_agent(ctx: &Ctx, enroll: Enroll) -> Result<()> {
+    let (request, file) = enroll.prepare(&ctx.data_dir)?;
+    let owner = ctx.admin_owner()?;
+    if let AdminOwner::Running {
+        client,
+        desktop_enrollment: true,
+        ..
+    } = &owner
+    {
+        return vaultos_cli::enroll_live(client, &request, &file);
+    }
+    let reply = ctx.execute(owner, None, || Ok(Admin::Enroll(request)))?;
+    let (token, mut out) = Client::take_enrollment(reply)?;
+    write_token(&file, &token).map_err(unsaved_token)?;
+    let reissued = out
+        .as_object_mut()
+        .and_then(|obj| obj.shift_remove("reissued"))
+        .ok_or_else(|| Fail::new("The enrollment summary is incomplete"))?;
+    out["tokenFile"] = json!(file);
+    out["reissued"] = reissued;
+    emit(&out)
 }
 
 fn pending(ctx: &Ctx, cmd: PendingCommand) -> Result<()> {
     let usage = "usage: vaultos pending approve PROJECT KEY | --all [--project P]";
-    if let PendingCommand::Approve {
-        all: false,
-        key: None,
-        ..
-    } = &cmd
-    {
-        return Err(Fail::usage(usage));
-    }
-    let mut open = ctx.open()?;
-    let store = &mut open.store;
-    match cmd {
-        PendingCommand::List => emit(&store.pending_approvals()?),
+    ctx.admin(match cmd {
+        PendingCommand::List => Admin::Pending,
         PendingCommand::Approve {
             all: true, only, ..
-        } => emit(&store.approve_all_pending(VIA, only.as_deref())?),
+        } => Admin::ApproveAll { project: only },
         PendingCommand::Approve {
-            project_name: Some(p),
-            key: Some(k),
+            project_name: Some(project),
+            key: Some(key),
             ..
-        } => emit(&store.approve_pending(&p, &k, VIA)?),
-        PendingCommand::Approve { .. } => Err(Fail::usage(usage)),
-        PendingCommand::Deny { project, key } => emit(&store.deny_pending(&project, &key, VIA)?),
-    }
+        } => Admin::Approve { project, key },
+        PendingCommand::Approve { .. } => return Err(Fail::usage(usage)),
+        PendingCommand::Deny { project, key } => Admin::Deny { project, key },
+    })
 }
 
 fn approver(ctx: &Ctx, cmd: ApproverCommand) -> Result<()> {
@@ -1230,6 +1247,19 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             let _ = store.audit("sync_trust", &detail, HUMAN);
             emit(&trusted)
         }
+        SyncCommand::Scope(ScopeCommand::Show { project }) => {
+            emit(&engine.scope_show(store, &project)?)
+        }
+        SyncCommand::Scope(ScopeCommand::Set { project, devices }) => {
+            let pushed = engine.scope_set(store, &project, &devices)?;
+            emit(&pushed)?;
+            exit(pushed["delivered"] == json!(true))
+        }
+        SyncCommand::Migrate => {
+            let pushed = engine.migrate(store)?;
+            emit(&pushed)?;
+            exit(pushed["delivered"] == json!(true))
+        }
         SyncCommand::Devices => emit(&engine.devices(store)?),
         SyncCommand::Untrust { id } => {
             let removed = engine.untrust_remote(store, &id)?;
@@ -1285,52 +1315,35 @@ fn run(cli: Cli) -> Result<()> {
         Command::Upgrade {
             new_secret_key_file,
         } => ctx.upgrade(new_secret_key_file.as_deref()),
-        Command::Status => ctx.status(),
+        Command::Status {
+            json: false,
+            check: false,
+            ..
+        } => ctx.status(),
+        Command::Status { json, check, alert } => health::run(&ctx, json, check, alert),
+        #[cfg(target_os = "linux")]
+        Command::Server(command) => server::run(&ctx, command),
         Command::Start => ctx.start(),
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),
         Command::Stop => ctx.stop(),
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
-        Command::Projects => emit(&ctx.open()?.store.list_projects()?),
-        Command::Keys { project } => emit(&ctx.open()?.store.list_items(&project)?),
-        Command::Add {
-            project,
-            key,
-            note,
-            provider,
-            extra,
-        } => {
-            if !extra.is_empty() {
-                return Err(Fail::usage(
-                    "The value is read from stdin or a hidden prompt; never pass it as an argument",
-                ));
-            }
-            let (password, value) = ctx.add_input()?;
-            let mut open = ctx.open_with(password)?;
-            let value = match value {
-                Some(v) => v,
-                None => prompt("Value: ")?,
-            };
-            if value.expose().is_empty() {
-                return Err(Fail::usage("No value was received"));
-            }
-            let fields = Fields {
-                key,
-                value: Some(value),
-                note,
-                provider,
-                ..Default::default()
-            };
-            let (created, saved) = open.store.batch(|s| {
-                let created = s.find_project(&project)?.is_none();
-                if created {
-                    s.create_project(&project, HUMAN)?;
-                }
-                Ok((created, s.set_item(&project, &fields, HUMAN)?))
-            })?;
-            emit(&json!({ "project": project, "stored": saved.key, "createdProject": created }))
-        }
+        Command::Projects => ctx.admin(Admin::Projects),
+        Command::Project(command) => ctx.admin(match command {
+            ProjectCommand::Show { project } => Admin::Project { project },
+            ProjectCommand::Create { name } => Admin::CreateProject { name },
+            ProjectCommand::Rename { project, name } => Admin::RenameProject { project, name },
+            ProjectCommand::Delete { project, yes } => Admin::DeleteProject {
+                project,
+                confirmed: yes,
+            },
+        }),
+        Command::Keys { project } => ctx.admin(Admin::Keys { project }),
+        Command::Show { project, key } => ctx.admin(Admin::Show { project, key }),
+        Command::Add(item) => ctx.set_item(item, false),
+        Command::Edit(item) => ctx.set_item(item, true),
+        Command::Remove { project, key } => ctx.admin(Admin::Remove { project, key }),
         Command::Import { project, file } => {
             if !file.is_absolute() {
                 return Err(Fail::usage("Specify an absolute file path"));

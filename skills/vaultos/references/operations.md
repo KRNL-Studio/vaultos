@@ -37,9 +37,10 @@ locks. Do not ask repeatedly or for more scopes or time than the task needs.
 
 Existing projects must be approved for this agent. `edit:delegated` additionally
 requires explicit record delegation; scope alone does not grant ownership.
-Agent-created records need human approval before injection. Enrollment, scope and
-folder changes, approval, delegation, adoption, revocation, settings, and history
-undo are desktop operations; there are no MCP tools to self-approve them.
+Agent-created records need human approval before injection. The human can
+enroll agents, change grants, approve pending records and revoke access in the
+desktop or through the human CLI. Delegation, adoption, settings and history
+undo remain human operations. MCP tools cannot self-approve access.
 
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
@@ -55,14 +56,27 @@ and one-time code custom fields are never sent to agents.
 
 Agents without MCP can run `vaultos-agent`, which ships next to `vaultos-mcp` in
 the app, with the same token configuration: `status`, `whoami`,
-`projects`, `keys`, `search`, `inject PROJECT FILE [--keys A,B] [--format F]
-[--replace]`, `add PROJECT KEY` (value on stdin only), `import PROJECT FILE
+`projects`, `keys`, `search`, `exec PROJECT [--keys A,B] [--file KEY[=VAR]] --
+COMMAND` (inject scope; the values are only in COMMAND's environment and its
+output is masked; `--file` gives one key as a 0600 file, path in VAR, removed when
+COMMAND ends), `inject PROJECT --temp [--keys A,B] [--ttl-minutes N]` (a file in
+the VaultOS secrets folder that the owner removes after N minutes), `inject PROJECT
+FILE [--keys A,B] [--format F] [--replace]`, `add PROJECT KEY` (value on stdin only), `import PROJECT FILE
 [--create-project]`, `pending`, `run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` (run scope; the owner runs
 it and prints masked output when it ends) and `request-access --project P --scope S --reason R [--minutes N]`. Output never contains values. Never
 pass a value as an argument. Exit code 3 means not running and 4 means locked;
-report either to the human instead of retrying in a loop.
+report either to the human instead of retrying in a loop. Before it has a token,
+the client can use `request-enroll NAME --scopes S --projects P --roots DIR`
+with the desktop open and unlocked. The human reviews and confirms in VaultOS.
+The CLI saves the token to a private file and reports its path.
 
 ## Injection details
+
+- To run a build, deploy, upload or test that needs secrets, use `vaultos-agent
+  exec PROJECT -- COMMAND` (or `--file KEY=VAR` for a tool that wants a key file),
+  not `inject` followed by `source`: no file is left for anyone to print. Use
+  `inject --temp` when another program must read a file; never `cat`, `head` or
+  `grep` it. Write an `inject PROJECT FILE` file only when it must stay.
 
 - Use absolute target paths within granted existing folders and select the keys
   needed for the application. Omitted `keys` requests all eligible records;
@@ -82,7 +96,7 @@ report either to the human instead of retrying in a loop.
 ## Access and locking
 
 Use `whoami` to diagnose missing access. Have the human change only the necessary
-grant in Settings → Agents when the requested task requires it. `allProjects` and
+grant in Settings → Agents or with `vaultos agents grant`. `allProjects` and
 `anyRoot` in `whoami` are human-granted all-access options; do not ask for them
 when a specific project or folder grant would do. Reissuing a token
 requires updating its private file and reconnecting the bridge. Revocation stops
@@ -102,10 +116,18 @@ not monitor screen lock**, and a full lock blocks it until a human unlocks. Do n
 enable password remembering or install the service to work around an
 unavailable or locked vault.
 
-For a headless vault, `vaultosd` starts locked and only a human `vaultos unlock`
-opens it. `vaultos lock` and `vaultos stop` are the human's;
-`--idle-lock-minutes` is its only automatic lock, and it does not observe screen
-lock or sleep.
+Headless `vaultosd` starts locked by default. On a server with unattended
+unlock configured, `vaultos lock` persists across restarts until a human runs
+`vaultos unlock`. Only the human should lock, stop or configure startup access.
+The daemon has no screen or sleep lock. Idle lock requires `--idle-lock-minutes`.
+
+For Linux server diagnostics, `vaultos server auto-unlock status` shows the
+configured method. `vaultos status --json` includes private sync diagnostics.
+`vaultos status --check` exits 0 healthy, 3 unreachable, 4 locked or 6 sync
+failing. The opt-in `vaultos-health.timer` can send state changes to a human's
+`VAULTOS_ALERT_URL`. Never configure external alerts without authorization.
+For requested removal, the headless package's `./install.sh --uninstall`
+removes its tools, units and managed passwords and preserves the vault.
 
 The **soft lock** policy (screen lock, sleep and idle lock only the window while
 agents keep working; Lock stays a full lock) also weakens this boundary and is the
@@ -125,7 +147,7 @@ window, not agent tokens or the API.
 | Enroll/configure-token error | Check private token file existence/mode and configured path without reading it; ask the human to enroll/reissue if needed, then reconnect. |
 | Locked | The vault is running but locked. Ask the human to unlock the correct preview app (or run `vaultos unlock` for a headless vault). |
 | Not running | Nothing owns the vault: the app is closed and no background service is serving. Match data directories; ask the human to open and unlock the app. |
-| No projects / permission denied | Inspect `whoami`; check scopes, project IDs, and canonical folder grants in the desktop. Do not switch to privileged CLI access. |
+| No projects / permission denied | Inspect `whoami`; check scopes, project IDs, and canonical folder grants with the human. Do not switch to privileged CLI access. |
 | Keys held for approval | Use `list_pending`; human approval is needed before injection. |
 | Output path refused | Choose an ordinary file inside an approved folder, spelled as `whoami` shows the folder (symbolic links resolved, such as `/private/var` rather than `/var` on macOS). Do not weaken path validation or target the vault directory. |
 | Another process owns the vault / stale writer | Identify the exact preview process and data directory; close it normally and unlock again. Never kill unrelated apps or delete live lock files. |
@@ -163,10 +185,12 @@ rewrite fails; retain both until outcomes are verified. External backups do not
 rotate automatically. The human uses the CLI's hidden local password prompt;
 do not put real passwords into chat, tool arguments, or shell pipelines.
 
-The CLI's `agents`, `pending`, `approver` and `rotate-password` commands are the
-human's headless equivalents of desktop grants and approvals (see the connection
-guide). They need the master password, which only the human types. Never run them
-to grant your own access or approve your own records.
+With an unlocked headless owner, the human can use `projects`, `project`,
+`keys`, `show`, `add`, `edit`, `remove`, `agents` and `pending` without stopping service.
+Each command requires the master password and any Secret Key, which only the
+human supplies. Never use these commands to grant your own access or approve
+your own records. Configuring the approval relay with `approver` and rotating
+the password with `rotate-password` still require exclusive access.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.
 In particular, CLI `inject` replaces the destination (`merge: false`), unlike the
@@ -177,7 +201,9 @@ MCP default. Do not use it for routine enrolled-agent injection.
 Sync is a separate opt-in task. Read
 [the sync guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/SYNC.md) first.
 It needs Git, a dedicated private sync repository, and verified peer signing
-identities. Whole peers are trusted; sync is not per-project agent access control.
+identities. Project device lists default to all paired devices, including future ones.
+The human should restrict private projects (including Logins) before pairing
+a server. Device membership and local agent grants are independent.
 The sync index (replay state) needs encrypted backup. Do not automatically trust
 peers, push data, or accept conflicts while installing or connecting MCP.
 
@@ -186,10 +212,14 @@ pure read. `sync plan` previews the local checkout. A successful push means Git
 received data, not that another machine applied it. Resolve the guide's trust and
 conflict checks before describing devices as synchronized.
 
-VaultOS 0.3 uses sync format 2 (in Settings → Sync, or `vaultos sync
+This build uses sync format 3 (in Settings → Sync, or `vaultos sync
 init|identity|trust|devices|untrust|status|push|pull|plan|accept-conflicts|auto|now`),
 which keeps the device's sync keys inside the vault and needs no `age` binary. It
-refuses an 0.2 (format 1) repository; moving means a new, empty repository.
+refuses format 1 repositories. For format 2, the human pauses sync on all
+devices, updates them all and runs `vaultos sync migrate` once. The human uses
+`vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS`.
+Only the first policy signer can change a project's list. Past access cannot
+be undone. Never change membership or migrate as part of agent setup.
 
 Removing a device (`vaultos sync untrust DEVICE_ID`, ids from `vaultos sync
 devices`) is the human's decision. Each other device stops syncing until the human

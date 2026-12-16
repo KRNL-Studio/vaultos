@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod admin;
 pub mod agents;
 pub mod approvals;
 pub mod audit;
@@ -33,6 +34,7 @@ pub mod native_host;
 pub mod paths;
 pub mod providers;
 pub mod refs;
+pub mod scratch;
 pub mod secret;
 pub mod secret_key;
 pub mod session;

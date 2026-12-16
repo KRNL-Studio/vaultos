@@ -16,6 +16,15 @@ pub fn default_data_dir() -> Result<PathBuf> {
     )
 }
 
+/// Where the vault lives when `VAULTOS_DATA_DIR` is not set.
+pub fn standard_data_dir(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+    macos: bool,
+) -> Result<PathBuf> {
+    data_dir_from(None, xdg, home, macos)
+}
+
 fn data_dir_from(
     explicit: Option<PathBuf>,
     xdg: Option<PathBuf>,

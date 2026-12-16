@@ -22,6 +22,7 @@
     "check": "node scripts/check.mjs && npm test",
     "dist:mac": "node scripts/package-mac.mjs",
     "dist:linux": "node scripts/package-linux.mjs",
+    "dist:linux-headless": "node scripts/package-linux.mjs --headless",
     "update-feed": "node scripts/update-feed.mjs"
   },
   "devDependencies": {

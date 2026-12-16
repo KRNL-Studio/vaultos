@@ -17,13 +17,13 @@ export function version() {
     return found[1];
 }
 
-export function build(triple) {
-    const args = [ "build", "--release", "--locked", ...PACKAGES.flatMap(p => [ "-p", p ]) ];
+export function build(triple, packages = PACKAGES) {
+    const args = [ "build", "--release", "--locked", ...packages.flatMap(p => [ "-p", p ]) ];
     if (triple) args.push("--target", triple);
     execFileSync("cargo", args, {
         stdio: "inherit"
     });
-    return path.resolve("target", ...triple ? [ triple ] : [], "release");
+    return path.resolve(process.env.CARGO_TARGET_DIR || "target", ...triple ? [ triple ] : [], "release");
 }
 
 export function checksum(file) {
@@ -46,14 +46,14 @@ export function budget(label, p, limitMiB) {
 
 // Every crate compiled into the shipped programs for this target: normal and build
 // dependencies reachable from PACKAGES, without dev-dependencies.
-export function sbom(triple, file) {
+export function sbom(triple, file, packages = PACKAGES) {
     const meta = JSON.parse(execFileSync("cargo", [ "metadata", "--format-version", "1", "--locked", "--filter-platform", triple ], {
         encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024
     }));
     const byId = new Map(meta.packages.map(p => [ p.id, p ]));
     const nodes = new Map(meta.resolve.nodes.map(n => [ n.id, n ]));
-    const roots = meta.packages.filter(p => PACKAGES.includes(p.name) && meta.workspace_members.includes(p.id));
+    const roots = meta.packages.filter(p => packages.includes(p.name) && meta.workspace_members.includes(p.id));
     const seen = new Set();
     const queue = roots.map(p => p.id);
     while (queue.length) {

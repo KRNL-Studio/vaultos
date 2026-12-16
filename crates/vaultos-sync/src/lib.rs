@@ -1,18 +1,14 @@
-//! End-to-end encrypted sync over Git, sync format 2 (vault format 4).
+//! End-to-end encrypted Git sync, repository format 3 (vault format 4).
 //!
-//! Each device encrypts every record and tombstone with age to every trusted device's X25519
-//! key, writes it under an opaque name, and signs a manifest of every file's digest with its
-//! Ed25519 key. A pull refuses the repository unless every file is signed by a trusted
-//! device and no manifest went backwards, then merges three ways against what this device last
-//! knew the repository held. Private keys live inside the vault, sealed like everything else.
-//! The repository holds ciphertext, opaque names, public keys, counters and timestamps only.
-//!
-//! The merge rules and refusals are those of the JavaScript preview's `sync.js`; the file
-//! format is new. A repository made by that preview (marker version 1) is refused.
+//! Every device signs a snapshot, including opaque files belonging to other projects.
+//! Only the originating writer can authorize a new ciphertext. See `scope` for the
+//! membership rules, scope rotations and the explicit upgrade from repository format 2.
 
 mod git;
+mod scope;
 
 pub use git::GitRepo;
+use scope::{project_tag, scope_error, Scopes, Transition};
 
 use age::secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -35,7 +31,7 @@ use zeroize::Zeroizing;
 
 const APP: &str = "VaultOS-Preview";
 const MARKER: &str = "vaultos-sync.json";
-const MARKER_VERSION: u64 = 2;
+const MARKER_VERSION: u64 = 3;
 const FORMAT: u64 = 4;
 const DIRS: [&str; 6] = [
     "records",
@@ -48,7 +44,8 @@ const DIRS: [&str; 6] = [
 const MAX_SYNC_FILE: u64 = 4 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_SMALL: u64 = 64 * 1024;
-const MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest\0";
+const LEGACY_MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest\0";
+const MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/3\0";
 const HEARTBEAT_CONTEXT: &[u8] = b"vaultos/v4/sync-heartbeat\0";
 const REVOCATION_CONTEXT: &[u8] = b"vaultos/v4/sync-revocation\0";
 /// The local sync index, in the data folder.
@@ -233,10 +230,6 @@ fn later(a: Option<i128>, b: Option<i128>) -> bool {
     matches!((a, b), (Some(a), Some(b)) if a > b)
 }
 
-fn first_line(s: &str) -> String {
-    s.lines().next().unwrap_or("").chars().take(500).collect()
-}
-
 fn quoted(files: &[String]) -> String {
     files
         .iter()
@@ -378,6 +371,16 @@ impl Keys {
     }
 }
 
+// A format 2 client must reject a scoped manifest even if the remote
+// downgrades the unsigned repository marker.
+fn manifest_context(m: &Value) -> &'static [u8] {
+    if m.get("syncVersion").is_none() {
+        LEGACY_MANIFEST_CONTEXT
+    } else {
+        MANIFEST_CONTEXT
+    }
+}
+
 fn verify_signed(public_b64: &str, context: &[u8], v: &Value, sig_b64: &str) -> bool {
     let Ok(public) = unb64_array::<32>(public_b64, "key") else {
         return false;
@@ -408,6 +411,8 @@ struct Seen {
 /// that ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
+    project: String,
+    epoch: u64,
     digest: String,
     by: String,
     counter: u64,
@@ -415,7 +420,7 @@ struct Entry {
 
 impl Entry {
     fn to_json(&self) -> Value {
-        json!({ "digest": self.digest, "by": self.by, "counter": self.counter })
+        json!({ "digest": self.digest, "by": self.by, "counter": self.counter, "project": self.project, "epoch": self.epoch })
     }
 }
 
@@ -423,6 +428,9 @@ impl Entry {
 /// it had accepted when it was made, and its files.
 #[derive(Debug)]
 struct Accepted {
+    legacy: bool,
+    scopes: Scopes,
+    frozen: BTreeMap<String, String>,
     id: String,
     counter: u64,
     hash: String,
@@ -446,7 +454,24 @@ impl Accepted {
         let push = |by: &str, c: Option<u64>| {
             c.filter(|c| *c >= 1 && is_hex(by, 16) && (by != id || *c <= counter))
         };
+        let legacy = match m.get("syncVersion") {
+            None => true,
+            Some(n) if n.as_u64() == Some(MARKER_VERSION) => false,
+            _ => return Err("Unsupported sync manifest version"),
+        };
         let mut a = Accepted {
+            legacy,
+            scopes: if legacy {
+                Scopes::default()
+            } else {
+                serde_json::from_value(m["scopes"].clone()).map_err(|_| "Invalid project scopes")?
+            },
+            frozen: if legacy {
+                BTreeMap::new()
+            } else {
+                serde_json::from_value(m["frozen"].clone())
+                    .map_err(|_| "Invalid migration snapshot")?
+            },
             id: id.to_owned(),
             counter,
             hash: sha256_hex(canonical_json(m).as_bytes()),
@@ -470,6 +495,20 @@ impl Accepted {
                     a.files.insert(
                         name.clone(),
                         Entry {
+                            project: if legacy {
+                                String::new()
+                            } else {
+                                e["project"]
+                                    .as_str()
+                                    .filter(|v| is_hex(v, 64))
+                                    .ok_or("Invalid project tag")?
+                                    .to_owned()
+                            },
+                            epoch: if legacy {
+                                0
+                            } else {
+                                e["epoch"].as_u64().ok_or("Invalid scope epoch")?
+                            },
                             digest: digest.to_owned(),
                             by: by.to_owned(),
                             counter,
@@ -496,11 +535,50 @@ impl Accepted {
 /// and each device's newest accepted counter.
 #[derive(Debug, Default)]
 struct Checked {
+    scopes: Scopes,
+    frozen: BTreeMap<String, String>,
+    /// Verified entry for each actual file, including files we cannot open.
+    files: BTreeMap<String, Entry>,
     problems: Vec<String>,
-    valid: BTreeMap<String, Vec<Entry>>,
     latest: BTreeMap<String, u64>,
     /// Devices removed from sync, with the last push of each that its remover had accepted.
     retired: BTreeMap<String, u64>,
+}
+
+impl Checked {
+    fn sign(
+        &self,
+        keys: &Keys,
+        counter: u64,
+        files: Map<String, Value>,
+        record_count: usize,
+    ) -> Value {
+        // A removed device's last push stays seen, so what it wrote stays superseded.
+        let seen: Map<String, Value> = self
+            .retired
+            .iter()
+            .filter(|(_, c)| **c >= 1)
+            .chain(self.latest.iter())
+            .filter(|(d, _)| **d != keys.machine_id)
+            .map(|(d, c)| (d.clone(), json!(c)))
+            .collect();
+        let pushed_at = now_iso();
+        let mut frozen = self.frozen.clone();
+        frozen.remove(&keys.machine_id);
+        let manifest = json!({
+            "syncVersion": MARKER_VERSION,
+            "scopes": self.scopes,
+            "frozen": frozen,
+            "format": FORMAT,
+            "machineId": keys.machine_id,
+            "counter": counter,
+            "pushedAt": pushed_at,
+            "recordCount": record_count,
+            "seen": seen,
+            "files": files,
+        });
+        json!({ "manifest": manifest, "signature": keys.sign(MANIFEST_CONTEXT, &manifest) })
+    }
 }
 
 /// A device's removal from sync, signed by a device this one trusts.
@@ -526,6 +604,12 @@ struct Journal {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sync_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Scopes::is_empty")]
+    scopes: Scopes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transition: Option<Transition>,
     format: u64,
     records: BTreeMap<String, String>,
     tombstones: BTreeMap<String, String>,
@@ -763,9 +847,13 @@ impl Sync {
 
     /// Creates the repository layout in a new, empty checkout, or checks an existing one.
     pub fn ensure_dirs(&self) -> Result<()> {
+        self.ensure_version(MARKER_VERSION)
+    }
+
+    fn ensure_version(&self, version: u64) -> Result<()> {
         let marker = self.dir(MARKER);
         if regular_file(&marker, true, 1024)?.is_none() {
-            if list_dir(&self.repo).iter().any(|n| n != ".git") {
+            if version != MARKER_VERSION || list_dir(&self.repo).iter().any(|n| n != ".git") {
                 return Err(SyncError::plain("Use a new, empty repository for sync"));
             }
             private_mkdir(&self.repo)?;
@@ -779,7 +867,20 @@ impl Sync {
             return Err(SyncError::plain("Not a VaultOS sync repository"));
         }
         match m.get("version").and_then(Value::as_u64) {
-            Some(MARKER_VERSION) => {}
+            Some(v) if v == version => {}
+            Some(2) => {
+                return Err(SyncError::new(
+                    "UNSUPPORTED_REPOSITORY",
+                    "Sync format 2 requires an explicit upgrade. Pause and update all devices, \
+                     then run `vaultos sync migrate` on one fully synced device. See docs/SYNC.md",
+                ))
+            }
+            Some(MARKER_VERSION) => {
+                return Err(SyncError::new(
+                    "UNSUPPORTED_REPOSITORY",
+                    "This repository already uses sync format 3",
+                ))
+            }
             Some(1) => {
                 return Err(SyncError::new(
                     "UNSUPPORTED_REPOSITORY",
@@ -959,7 +1060,11 @@ impl Sync {
         let label = str_of(identity, "label");
         let age_key = str_of(identity, "agePublicKey");
         let signing = str_of(identity, "signingPublicKey");
-        if !is_hex(id, 16) || age_key.parse::<age::x25519::Recipient>().is_err() {
+        if !is_hex(id, 16)
+            || !age_key
+                .parse::<age::x25519::Recipient>()
+                .is_ok_and(|k| k.to_string() == age_key)
+        {
             return Err(invalid());
         }
         validate::text(label, "machine label", 100, false)?;
@@ -970,6 +1075,13 @@ impl Sync {
             return Err(SyncError::plain("Expected an Ed25519 signing key"));
         }
         let mut trusted = store.sync_trust()?;
+        if trusted.iter().any(|(other, v)| {
+            other != id
+                && (str_of(v, "agePublicKey") == age_key
+                    || str_of(v, "signingPublicKey") == signing)
+        }) {
+            return Err(SyncError::plain("Another device already uses this key"));
+        }
         if let Some(current) = trusted.get(id) {
             if str_of(current, "signingPublicKey") != signing
                 || str_of(current, "agePublicKey") != age_key
@@ -1090,8 +1202,8 @@ impl Sync {
 
     /// Removes a device from sync: it is trusted no more, it is no longer a recipient, its
     /// manifest, identity and heartbeat leave the repository, and a signed removal tells the
-    /// other devices, which each confirm it the same way. The next push encrypts every
-    /// record again for the devices that remain. Local only; [`Sync::untrust_remote`] sends it.
+    /// other devices, which each confirm it the same way. The next push refreshes
+    /// eligible records for the devices that remain. Local only; [`Sync::untrust_remote`] sends it.
     ///
     /// What the removed device could already decrypt, in its own copy or in the repository's
     /// history, it still can: change any secret that matters after removing a lost device.
@@ -1121,6 +1233,8 @@ impl Sync {
         };
         let label = str_of(&peer, "label").to_owned();
         let mut idx = self.read_index(&keys)?;
+        let checked = self.check(store, false, &BTreeSet::new())?;
+        checked.scopes.check_removal(id, &idx.scopes)?;
         // The newest push of the device that this one can vouch for: later manifests carry
         // it, so everything that device wrote stays superseded once it is rewritten.
         let in_repository = read_json(
@@ -1132,7 +1246,7 @@ impl Sync {
             let m = signed.get("manifest").cloned().unwrap_or(Value::Null);
             verify_signed(
                 str_of(&peer, "signingPublicKey"),
-                MANIFEST_CONTEXT,
+                manifest_context(&m),
                 &m,
                 str_of(&signed, "signature"),
             )
@@ -1266,19 +1380,19 @@ impl Sync {
         let _ = std::fs::remove_file(self.journal_path());
     }
 
-    /// Every recipient, all trusted: a recipient someone slipped into `recipients.txt` would
-    /// otherwise receive every secret.
-    fn recipients(&self, store: &Store) -> Result<Vec<age::x25519::Recipient>> {
+    /// Match the public list to the private trust pins before selecting project recipients.
+    fn recipients(&self, store: &Store) -> Result<scope::Recipients> {
         let path = self.dir("recipients.txt");
         if regular_file(&path, true, MAX_SMALL)?.is_none() {
             return Err(SyncError::plain(
                 "no recipients.txt. Run: vaultos sync init <machine-label>",
             ));
         }
-        let approved: BTreeSet<String> = store
-            .sync_trust()?
-            .values()
-            .map(|v| str_of(v, "agePublicKey").to_owned())
+        let trusted = store.sync_trust()?;
+        let count = trusted.len();
+        let approved: BTreeMap<String, String> = trusted
+            .into_iter()
+            .map(|(id, v)| (str_of(&v, "agePublicKey").to_owned(), id))
             .collect();
         let text = String::from_utf8_lossy(&read_regular(&path, MAX_SMALL)?).into_owned();
         let lines: Vec<&str> = text
@@ -1288,37 +1402,53 @@ impl Sync {
             .collect();
         let unapproved =
             || SyncError::plain("Unapproved encryption recipient; verify and trust the peer first");
-        if lines.is_empty() || lines.iter().any(|l| !approved.contains(*l)) {
+        if approved.len() != count || lines.iter().any(|l| !approved.contains_key(*l)) {
             return Err(unapproved());
+        }
+        if !lines.contains(&self.keys(store)?.age_public().as_str()) {
+            return Err(scope_error("This device is missing from recipients.txt"));
         }
         lines
             .iter()
             .map(|l| {
                 l.parse::<age::x25519::Recipient>()
+                    .map(|r| (approved[*l].clone(), r))
                     .map_err(|_| unapproved())
             })
             .collect()
     }
 
-    fn encrypt(recipients: &[age::x25519::Recipient], v: &Value) -> Result<Vec<u8>> {
-        let plain = Zeroizing::new(canonical_json(v));
+    fn encrypt(recipients: &[&age::x25519::Recipient], plain: &[u8]) -> Result<Vec<u8>> {
         let fail = |e: &dyn std::fmt::Display| SyncError::plain(format!("cannot encrypt: {e}"));
         let enc =
-            age::Encryptor::with_recipients(recipients.iter().map(|r| r as &dyn age::Recipient))
+            age::Encryptor::with_recipients(recipients.iter().map(|r| *r as &dyn age::Recipient))
                 .map_err(|e| fail(&e))?;
         let mut out = Vec::new();
         let mut w = enc.wrap_output(&mut out).map_err(|e| fail(&e))?;
-        w.write_all(plain.as_bytes()).map_err(|e| fail(&e))?;
+        w.write_all(plain).map_err(|e| fail(&e))?;
         w.finish().map_err(|e| fail(&e))?;
+        if out.len() as u64 > MAX_SYNC_FILE {
+            return Err(SyncError::plain("Encrypted sync file too large"));
+        }
         Ok(out)
     }
 
-    fn decrypt(keys: &Keys, file: &Path) -> std::result::Result<Value, String> {
-        let bytes = read_regular(file, MAX_SYNC_FILE).map_err(|e| first_line(&e.to_string()))?;
-        let plain = Zeroizing::new(
-            age::decrypt(&keys.age, &bytes).map_err(|e| first_line(&e.to_string()))?,
-        );
-        serde_json::from_slice(&plain).map_err(|_| "not a sync payload".to_owned())
+    fn decrypt(keys: &Keys, file: &Path, entry: &Entry) -> Result<Option<Value>> {
+        let bytes = read_regular(file, MAX_SYNC_FILE)?;
+        if sha256_hex(&bytes) != entry.digest {
+            return Err(SyncError::refusal(&["Modified ciphertext".into()]));
+        }
+        match age::decrypt(&keys.age, &bytes) {
+            Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
+                .map(Some)
+                .map_err(|_| SyncError::plain("Invalid sync payload")),
+            // A device awaiting the next re-encryption has no stanza yet.
+            Err(age::DecryptError::NoMatchingKeys) => Ok(None),
+            Err(_) => Err(SyncError::new(
+                "UNREADABLE_RECORDS",
+                "Invalid age ciphertext",
+            )),
+        }
     }
 
     // ── Verification ────────────────────────────────────────────────────────────────────
@@ -1327,15 +1457,36 @@ impl Sync {
     /// file is one a trusted device wrote and no later push replaced or removed. With
     /// `remember`, a clean result records the manifests seen, so none can go back later.
     pub fn verify_manifests(&self, store: &Store, remember: bool) -> Result<Vec<String>> {
+        self.ensure_dirs()?;
         Ok(self.check(store, remember, &BTreeSet::new())?.problems)
     }
 
     /// `excused` names the files an unfinished push of this device left: the push that
     /// finishes it rewrites or removes each, so they are neither checked nor read.
     fn check(&self, store: &Store, remember: bool, excused: &BTreeSet<String>) -> Result<Checked> {
+        self.check_version(store, remember, excused, false)
+    }
+
+    fn check_version(
+        &self,
+        store: &Store,
+        remember: bool,
+        excused: &BTreeSet<String>,
+        migrating: bool,
+    ) -> Result<Checked> {
         let keys = self.keys(store)?;
         let mut idx = self.read_index(&keys)?;
         let trusted = store.sync_trust()?;
+        if idx.transition.is_some() {
+            return Err(scope_error(
+                "Interrupted sync update. Finish with vaultos sync push",
+            ));
+        }
+        if migrating && idx.sync_version.is_some() {
+            return Err(scope_error(
+                "ROLLBACK: this device already accepted sync format 3",
+            ));
+        }
         // A removal a trusted device signed stops sync here until a human confirms it on this
         // device too: one device must not be able to end another's trust on its own.
         let revoked = self.revocations(&trusted);
@@ -1357,17 +1508,11 @@ impl Sync {
                 }
             })
             .collect();
-        if !notices.is_empty() {
-            return Ok(Checked {
-                problems: notices,
-                ..Checked::default()
-            });
-        }
         let retired: BTreeMap<String, u64> = revoked
             .iter()
             .map(|(id, r)| (id.clone(), r.last_counter))
             .collect();
-        let mut problems: Vec<String> = Vec::new();
+        let mut problems = notices;
         let mut accepted: Vec<Accepted> = Vec::new();
         let mut present = BTreeSet::new();
         // Sync never reads a file under a name it does not write. If only this checkout has
@@ -1428,7 +1573,7 @@ impl Sync {
             };
             if !verify_signed(
                 str_of(peer, "signingPublicKey"),
-                MANIFEST_CONTEXT,
+                manifest_context(&m),
                 &m,
                 str_of(&signed, "signature"),
             ) {
@@ -1477,6 +1622,12 @@ impl Sync {
                 }
             }
         }
+        let scopes = scope::verify(&accepted, &idx, migrating, &mut problem);
+        let frozen = accepted
+            .iter()
+            .filter(|a| a.legacy)
+            .map(|a| (a.id.clone(), a.hash.clone()))
+            .collect();
         // A file's entry is current unless a manifest that saw the push which wrote it lists
         // the file differently or not at all: that later push replaced or removed it. So an
         // older ciphertext put back from history is refused, even though a manifest made
@@ -1485,9 +1636,13 @@ impl Sync {
         let mut superseded: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
         for a in &accepted {
             for (name, e) in &a.files {
-                let replaced = accepted
-                    .iter()
-                    .any(|b| b.saw(&e.by, e.counter) && b.files.get(name) != Some(e));
+                // An observer may carry an entry forward. It cannot supersede one
+                // by omission, even by claiming to have seen its writer's push.
+                let replaced = accepted.iter().any(|b| {
+                    b.saw(&e.by, e.counter)
+                        && b.files.get(name) != Some(e)
+                        && (migrating || scopes.allows(&e.project, &b.id))
+                });
                 let list = if replaced {
                     &mut superseded
                 } else {
@@ -1503,6 +1658,7 @@ impl Sync {
         let listed = |m: &BTreeMap<String, Vec<Entry>>, rel: &str, h: &str| {
             m.get(rel).is_some_and(|v| v.iter().any(|e| e.digest == h))
         };
+        let mut files = BTreeMap::new();
         for dir in ["records", "tombstones"] {
             for file in list_dir(&self.dir(dir)) {
                 let rel = format!("{dir}/{file}");
@@ -1519,7 +1675,30 @@ impl Sync {
                     continue;
                 }
                 match file_digest(&self.rel(&rel)) {
-                    Ok(h) if listed(&valid, &rel, &h) => {}
+                    Ok(h) if listed(&valid, &rel, &h) => {
+                        let mut matches = valid[&rel].iter().filter(|e| e.digest == h);
+                        if let Some(e) = matches.next() {
+                            // Continuing a retired writer's entry needs a live
+                            // member's signed copy and the signed retirement bound.
+                            let vouched = accepted.iter().any(|a| {
+                                a.files.get(&rel) == Some(e)
+                                    && (a.id == e.by
+                                        || (scopes.allows(&e.project, &a.id)
+                                            && retired
+                                                .get(&e.by)
+                                                .is_some_and(|last| e.counter <= *last)))
+                            });
+                            if !migrating
+                                && (matches.next().is_some()
+                                    || e.project.is_empty()
+                                    || !scopes.authorized(e)
+                                    || !vouched)
+                            {
+                                problem("Unauthorized sync writer or stale project scope".into());
+                            }
+                            files.insert(rel, e.clone());
+                        }
+                    }
                     Ok(h) if listed(&superseded, &rel, &h) => problem(
                         "ROLLBACK: ciphertext that a later push replaced or removed is back".into(),
                     ),
@@ -1530,12 +1709,35 @@ impl Sync {
         }
         // A push that removes a file lists it no more, which supersedes its entry; a file
         // with a current entry was never removed by a device, so it must be here.
-        for name in valid.keys() {
+        for (name, entries) in &valid {
+            if excused.contains(name)
+                && entries
+                    .iter()
+                    .any(|e| !scopes.allows(&e.project, &keys.machine_id))
+            {
+                problem("Interrupted push overlaps an excluded project".into());
+            }
+            if entries.len() > 1 && entries.iter().any(|e| e.epoch != 0) {
+                problem("Conflicting entries for a restricted project".into());
+            }
+            for e in entries {
+                if e.epoch != 0
+                    && accepted.iter().any(|a| {
+                        a.saw(&e.by, e.counter)
+                            && a.files.get(name) != Some(e)
+                            && !scopes.allows(&e.project, &a.id)
+                    })
+                {
+                    problem("Unauthorized omission of project ciphertext".into());
+                }
+            }
             if !excused.contains(name) && !self.rel(name).exists() {
                 problem("Signed ciphertext is missing".into());
             }
         }
         if problems.is_empty() && remember {
+            idx.sync_version = Some(MARKER_VERSION);
+            idx.scopes = scopes.clone();
             for a in &accepted {
                 idx.seen_manifests.insert(
                     a.id.clone(),
@@ -1550,7 +1752,9 @@ impl Sync {
         }
         Ok(Checked {
             problems,
-            valid,
+            files,
+            scopes,
+            frozen,
             latest,
             retired,
         })
@@ -1565,11 +1769,12 @@ impl Sync {
             .collect()
     }
 
-    /// Encrypts every record and tombstone that changed since the last push, removes the
-    /// files of records deleted here, and signs a new manifest. Local only.
+    /// Writes changes and deletions in this device's projects, carries opaque
+    /// entries forward unchanged and signs the snapshot. Local only.
     pub fn push_local(&self, store: &Store) -> Result<Wrote> {
-        self.ensure_dirs()?;
         let keys = self.keys(store)?;
+        self.finish_transition(&keys)?;
+        self.ensure_dirs()?;
         // What a push that stopped half way was writing: this device's own output, never
         // signed. This push writes each of those again, or removes it.
         let leftover = self.read_journal(&keys);
@@ -1583,14 +1788,12 @@ impl Sync {
         let mut idx = self.read_index(&keys)?;
         // A counter never goes back, even when the index was restored from an older backup
         // or lost: the manifest already in the repository says where this device got to.
-        let counter = idx
-            .last_push
-            .as_ref()
-            .map_or(0, |p| p.counter)
-            .max(checked.latest.get(&keys.machine_id).copied().unwrap_or(0))
-            + 1;
-        let mut fresh = BTreeSet::new();
-        let local = store.sync_records()?;
+        let counter = checked.next_counter(&keys, &idx)?;
+        let mut fresh = BTreeMap::new();
+        let scopes = &checked.scopes;
+        let allowed = |tag: &str| scopes.allows(tag, &keys.machine_id);
+        let mut local = store.sync_records()?;
+        local.retain(|r| allowed(&project_tag(&r.project_id)));
         let recipients = self.recipients(store)?;
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let changed = idx.recipients_hash.is_some() && idx.recipients_hash != recipients_hash;
@@ -1607,7 +1810,12 @@ impl Sync {
         };
         // Every file this push will write or remove is named in the journal before the
         // first of them changes, and the journal goes once the manifest signs them.
-        let tombstones = store.tombstones()?;
+        let mut tombstones = Vec::new();
+        for t in store.tombstones()? {
+            if allowed(&scope::tomb_tag(&t.reference)?) {
+                tombstones.push(t);
+            }
+        }
         let record_rel = |name: &str| format!("records/{name}.age");
         let tomb_rel = |name: &str| format!("tombstones/{name}.age");
         let record_kept = |idx: &Index, name: &str, keyed: &str| {
@@ -1634,7 +1842,15 @@ impl Sync {
         let gone: BTreeSet<String> = had
             .into_iter()
             .chain(leftover.iter().filter_map(|rel| stem(rel, "records/")))
-            .filter(|n| !names.contains(n))
+            // The index also remembers items held before this device lost
+            // access. Never treat an excluded item as a local deletion.
+            .filter(|n| {
+                !names.contains(n)
+                    && checked
+                        .files
+                        .get(&record_rel(n))
+                        .is_none_or(|e| allowed(&e.project))
+            })
             .collect();
         let gone_tombs: BTreeSet<String> = leftover
             .iter()
@@ -1648,7 +1864,7 @@ impl Sync {
                 pending.insert(record_rel(&name));
             }
         }
-        for t in tombstones {
+        for t in &tombstones {
             let name = opaque(&t.reference);
             if !tomb_kept(&idx, &name, &t.deleted_at) {
                 pending.insert(tomb_rel(&name));
@@ -1656,6 +1872,19 @@ impl Sync {
         }
         pending.extend(gone.iter().map(|n| record_rel(n)));
         pending.extend(gone_tombs.iter().map(|n| tomb_rel(n)));
+        // Even a device inside the default audience can be waiting for a
+        // recipient refresh. Never replace an opaque file from a stale vault.
+        let mut opaque_files = BTreeSet::new();
+        for rel in &pending {
+            if let Some(entry) = checked.files.get(rel) {
+                if !allowed(&entry.project)
+                    || Self::decrypt(&keys, &self.rel(rel), entry)?.is_none()
+                {
+                    opaque_files.insert(rel.clone());
+                }
+            }
+        }
+        pending.retain(|rel| !opaque_files.contains(rel));
         if !pending.is_empty() {
             self.write_journal(&keys, &pending)?;
         }
@@ -1664,7 +1893,7 @@ impl Sync {
             let name = opaque(&reference);
             let file = self.dir("records").join(format!("{name}.age"));
             let keyed = keys.keyed(&r.hash);
-            if record_kept(&idx, &name, &keyed) {
+            if !pending.contains(&record_rel(&name)) {
                 wrote.unchanged += 1;
                 continue;
             }
@@ -1678,12 +1907,20 @@ impl Sync {
                 "pushedBy": keys.machine_id,
                 "pushedAt": now_iso(),
             });
-            atomic_write(&file, &Self::encrypt(&recipients, &payload)?)?;
-            fresh.insert(format!("records/{name}.age"));
+            let tag = project_tag(&r.project_id);
+            let plain = Zeroizing::new(canonical_json(&payload));
+            atomic_write(
+                &file,
+                &Self::encrypt(&scopes.recipients(&tag, &recipients)?, plain.as_bytes())?,
+            )?;
+            fresh.insert(format!("records/{name}.age"), tag);
             idx.records.insert(name, keyed);
             wrote.written += 1;
         }
         for name in gone {
+            if !pending.contains(&record_rel(&name)) {
+                continue;
+            }
             let _ = std::fs::remove_file(self.dir("records").join(format!("{name}.age")));
             idx.records.remove(&name);
             wrote.removed += 1;
@@ -1695,12 +1932,17 @@ impl Sync {
         for t in tombstones {
             let name = opaque(&t.reference);
             let file = self.dir("tombstones").join(format!("{name}.age"));
-            if tomb_kept(&idx, &name, &t.deleted_at) {
+            if !pending.contains(&tomb_rel(&name)) {
                 continue;
             }
             let payload = json!({ "format": FORMAT, "ref": t.reference, "deletedAt": t.deleted_at, "by": t.by });
-            atomic_write(&file, &Self::encrypt(&recipients, &payload)?)?;
-            fresh.insert(format!("tombstones/{name}.age"));
+            let tag = scope::tomb_tag(&t.reference)?;
+            let plain = Zeroizing::new(canonical_json(&payload));
+            atomic_write(
+                &file,
+                &Self::encrypt(&scopes.recipients(&tag, &recipients)?, plain.as_bytes())?,
+            )?;
+            fresh.insert(format!("tombstones/{name}.age"), tag);
             idx.tombstones.insert(name, t.deleted_at.clone());
         }
         // Each file names the push that wrote it: this one, or the earlier push whose
@@ -1710,17 +1952,19 @@ impl Sync {
             for f in self.sync_files(dir) {
                 let rel = format!("{dir}/{f}");
                 let digest = file_digest(&self.rel(&rel))?;
-                let entry = if fresh.contains(&rel) {
+                let entry = if let Some(tag) = fresh.get(&rel) {
                     Entry {
+                        project: tag.clone(),
+                        epoch: scopes.epoch(tag),
                         digest,
                         by: keys.machine_id.clone(),
                         counter,
                     }
                 } else {
                     checked
-                        .valid
+                        .files
                         .get(&rel)
-                        .and_then(|v| v.iter().find(|e| e.digest == digest))
+                        .filter(|e| e.digest == digest)
                         .cloned()
                         .ok_or_else(|| {
                             SyncError::new("SIGNATURE_INVALID", "Unsigned or modified ciphertext")
@@ -1729,33 +1973,25 @@ impl Sync {
                 files.insert(rel, entry.to_json());
             }
         }
-        // A removed device's last push stays seen, so what it wrote stays superseded.
-        let seen: Map<String, Value> = checked
-            .retired
-            .iter()
-            .filter(|(_, c)| **c >= 1)
-            .chain(checked.latest.iter())
-            .filter(|(d, _)| **d != keys.machine_id)
-            .map(|(d, c)| (d.clone(), json!(c)))
-            .collect();
-        let pushed_at = now_iso();
-        let manifest = json!({
-            "format": FORMAT,
-            "machineId": keys.machine_id,
-            "counter": counter,
-            "pushedAt": pushed_at,
-            "recordCount": local.len(),
-            "seen": seen,
-            "files": files,
-        });
-        let signed =
-            json!({ "manifest": manifest, "signature": keys.sign(MANIFEST_CONTEXT, &manifest) });
+        let signed = checked.sign(&keys, counter, files, local.len());
+        let pushed_at = str_of(&signed["manifest"], "pushedAt").to_owned();
+        if serde_json::to_vec_pretty(&signed).map_or(true, |v| v.len() as u64 >= MAX_MANIFEST) {
+            return Err(SyncError::plain("Sync manifest too large"));
+        }
         write_json(
             &self
                 .dir("manifests")
                 .join(format!("{}.json", keys.machine_id)),
             &signed,
         )?;
+        idx.seen_manifests.insert(
+            keys.machine_id.clone(),
+            Seen {
+                counter,
+                at: pushed_at.clone(),
+                hash: sha256_hex(canonical_json(&signed["manifest"]).as_bytes()),
+            },
+        );
         idx.last_push = Some(LastPush {
             counter,
             at: pushed_at,
@@ -1795,6 +2031,10 @@ impl Sync {
     /// heartbeat. Local only; [`Sync::deliver`] sends it.
     pub fn stage_push(&self, store: &Store, message: Option<&str>) -> Result<Staged> {
         let wrote = self.push_local(store)?;
+        self.commit_push(store, message, wrote)
+    }
+
+    fn commit_push(&self, store: &Store, message: Option<&str>, wrote: Wrote) -> Result<Staged> {
         let keys = self.keys(store)?;
         let mut staged = Staged {
             fingerprint: store.content_fingerprint()?,
@@ -1972,6 +2212,20 @@ impl Sync {
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
     pub fn push_remote(&self, store: &Store, message: Option<&str>) -> Result<Value> {
         let _held = self.hold();
+        // A manual push must not stage new files for a stale audience.
+        // Autosync already fetches and verifies immediately before staging.
+        if self.git.is_repo() && self.git.remote_head().is_some() {
+            let fetched = self.git.fetch();
+            if !fetched.ok {
+                return Err(SyncError::new("REMOTE_UNREACHABLE", fetched.error));
+            }
+            if !self.git.divergence().is_ok_and(|d| d.behind == 0) {
+                return Err(SyncError::new(
+                    "BEHIND_REMOTE",
+                    "Pull and verify the latest sync state before pushing",
+                ));
+            }
+        }
         let staged = self.stage_push(store, message)?;
         Ok(self.deliver(&staged))
     }
@@ -1983,12 +2237,18 @@ impl Sync {
     /// until they are committed. They are this device's own output, so the next round commits
     /// them before it fetches, if they verify and nothing else changed.
     pub fn commit_leftovers(&self, store: &Store) -> Result<()> {
+        // Only the authenticated index can hold a pending migration or rotation.
+        // A fresh checkout must be able to fetch before it needs device keys.
+        if regular_file(&self.index_path(), true, MAX_VAULT_BYTES)?.is_some() {
+            self.finish_transition(&self.keys(store)?)?;
+        }
         // A push that stopped between its first file and its manifest left files no manifest
         // signs. Finishing it here, before anything verifies the repository, keeps a crash
         // from reading as tampering.
-        if self
-            .keys(store)
-            .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
+        if self.journal_path().exists()
+            && self
+                .keys(store)
+                .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
         {
             self.push_local(store)?;
         }
@@ -2007,7 +2267,8 @@ impl Sync {
         // a device leaves (the recipient list, the signed removal, and the files of a device
         // that is no longer trusted, deleted).
         let own = |f: &str| {
-            f == format!("manifests/{id}.json")
+            f == MARKER
+                || f == format!("manifests/{id}.json")
                 || f == format!("peers/{id}.json")
                 || f == "recipients.txt"
                 || f.split_once('/').is_some_and(|(d, n)| match d {
@@ -2063,17 +2324,24 @@ impl Sync {
         Ok(ff.changed)
     }
 
-    fn decode(&self, keys: &Keys) -> Result<Decoded> {
+    fn decode(&self, keys: &Keys, checked: &Checked) -> Result<Decoded> {
         let mut remote = BTreeMap::new();
         let mut tombs = BTreeMap::new();
         let mut unreadable = Vec::new();
-        for f in self.sync_files("records") {
-            let p = match Self::decrypt(keys, &self.dir("records").join(&f)) {
-                Ok(p) => p,
-                Err(error) => {
-                    unreadable.push(json!({ "file": format!("records/{f}"), "error": error }));
-                    continue;
+        for (rel, entry) in &checked.files {
+            let Some(f) = rel.strip_prefix("records/") else {
+                continue;
+            };
+            if !checked.scopes.allows(&entry.project, &keys.machine_id) {
+                continue;
+            }
+            let Some(p) = Self::decrypt(keys, &self.rel(rel), entry)? else {
+                if entry.project.is_empty() {
+                    unreadable.push(
+                        json!({"file": rel, "error": "No matching recipient during migration"}),
+                    );
                 }
+                continue;
             };
             let binding = || SyncError::plain("Invalid record binding");
             let record: Record = p
@@ -2086,6 +2354,9 @@ impl Sync {
             if p.get("format").and_then(Value::as_u64) != Some(FORMAT)
                 || f != format!("{}.age", opaque(&reference))
                 || reference != format!("{project_id}:{}", record.id)
+                || project_id == "project"
+                || vaultos_core::format::check_id(&project_id).is_err()
+                || (!entry.project.is_empty() && entry.project != project_tag(&project_id))
                 || record_hash(&record) != str_of(&p, "hash")
             {
                 return Err(binding());
@@ -2104,19 +2375,27 @@ impl Sync {
                 },
             );
         }
-        for f in self.sync_files("tombstones") {
-            let p = match Self::decrypt(keys, &self.dir("tombstones").join(&f)) {
-                Ok(p) => p,
-                Err(error) => {
-                    unreadable.push(json!({ "file": format!("tombstones/{f}"), "error": error }));
-                    continue;
+        for (rel, entry) in &checked.files {
+            let Some(f) = rel.strip_prefix("tombstones/") else {
+                continue;
+            };
+            if !checked.scopes.allows(&entry.project, &keys.machine_id) {
+                continue;
+            }
+            let Some(p) = Self::decrypt(keys, &self.rel(rel), entry)? else {
+                if entry.project.is_empty() {
+                    unreadable.push(
+                        json!({"file": rel, "error": "No matching recipient during migration"}),
+                    );
                 }
+                continue;
             };
             let reference = str_of(&p, "ref").to_owned();
             let by = str_of(&p, "by");
             if p.get("format").and_then(Value::as_u64) != Some(FORMAT)
                 || f != format!("{}.age", opaque(&reference))
                 || !valid_reference(&reference)
+                || (!entry.project.is_empty() && entry.project != scope::tomb_tag(&reference)?)
                 || ms(str_of(&p, "deletedAt")).is_none()
                 || validate::text(by, "tombstone author", 256, true).is_err()
             {
@@ -2138,12 +2417,12 @@ impl Sync {
     /// backed up before anything changes, in one save.
     pub fn pull(&self, store: &mut Store, apply: bool, accept_conflicts: bool) -> Result<Plan> {
         self.ensure_dirs()?;
-        let problems = self.verify_manifests(store, true)?;
-        if !problems.is_empty() {
-            return Err(SyncError::refusal(&problems));
+        let checked = self.check(store, true, &BTreeSet::new())?;
+        if !checked.problems.is_empty() {
+            return Err(SyncError::refusal(&checked.problems));
         }
         let keys = self.keys(store)?;
-        let (remote, remote_tombs, unreadable) = self.decode(&keys)?;
+        let (remote, remote_tombs, unreadable) = self.decode(&keys, &checked)?;
         let local: BTreeMap<String, SyncRecord> = store
             .sync_records()?
             .into_iter()
@@ -2521,18 +2800,21 @@ impl Sync {
     pub fn status(&self, store: &mut Store) -> Result<Value> {
         let keys = self.keys(store)?;
         let local = store.sync_records()?;
-        let idx = self.read_index(&keys)?;
         let (plan, error) = match self.pull(store, false, false) {
             Ok(p) => (Some(p), None),
             Err(e) => (None, Some(e.message)),
         };
+        let idx = self.read_index(&keys)?;
         let outgoing = plan.as_ref().map(|_| {
             local
                 .iter()
                 .filter(|r| {
-                    idx.records
-                        .get(&opaque(&format!("{}:{}", r.project_id, r.record.id)))
-                        != Some(&keys.keyed(&r.hash))
+                    idx.scopes
+                        .allows(&project_tag(&r.project_id), &keys.machine_id)
+                        && idx
+                            .records
+                            .get(&opaque(&format!("{}:{}", r.project_id, r.record.id)))
+                            != Some(&keys.keyed(&r.hash))
                 })
                 .count()
         });
@@ -2855,5 +3137,356 @@ mod tests {
         // 20 newest kept; of the other 5 (40..48 days old) all are past 30 days.
         assert_eq!(left.len(), 21, "{left:?}");
         assert!(left.contains(&"notes.txt".to_owned()));
+    }
+    fn signed_by(sync: &Sync, keys: &Keys, m: &Value) {
+        let file = sync
+            .dir("manifests")
+            .join(format!("{}.json", keys.machine_id));
+        let signed = json!({"manifest":m, "signature":keys.sign(manifest_context(m), m)});
+        write_json(&file, &signed).expect("write manifest");
+    }
+
+    fn manifest(sync: &Sync, keys: &Keys) -> Value {
+        let file = sync
+            .dir("manifests")
+            .join(format!("{}.json", keys.machine_id));
+        read_json(&file, MAX_MANIFEST).expect("manifest")["manifest"].take()
+    }
+
+    #[test]
+    fn pull_finishes_a_pending_migration_before_verifying_leftovers() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let remote = root.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main"])
+            .arg(&remote)
+            .status()
+            .expect("git init")
+            .success());
+        git::prepare(&repo, remote.to_str().expect("path")).expect("checkout");
+        let (mut store, sync, _) = device(root.path(), "a", &repo, "A");
+        let keys = sync.keys(&store).expect("keys");
+        let marker = repo.join(MARKER);
+        write_json(&marker, &json!({"app":APP,"version":2})).expect("v2 marker");
+        let paths = sync.git.changed_paths().expect("paths");
+        assert!(sync.git.commit_paths(&paths, "Format 2", &[]).ok);
+        assert!(sync.git.push().ok);
+
+        // The migration saved its signed snapshot in the index and stopped
+        // after writing the manifest, with the old marker still in the checkout.
+        let signed = Checked::default().sign(&keys, 1, Map::new(), 0);
+        let mut idx = sync.read_index(&keys).expect("index");
+        idx.transition = Some(
+            serde_json::from_value(json!({
+                "signed": signed, "previous": null, "old": {},
+                "marker": {"app": APP, "version": MARKER_VERSION}
+            }))
+            .expect("transition"),
+        );
+        sync.write_index(&keys, &mut idx)
+            .expect("pending migration");
+        let manifest = sync
+            .dir("manifests")
+            .join(format!("{}.json", keys.machine_id));
+        write_json(&manifest, &signed).expect("new manifest");
+
+        sync.pull_remote(&mut store, false)
+            .expect("recover and pull");
+        assert_eq!(
+            read_json(&marker, 1024).expect("marker")["version"],
+            MARKER_VERSION
+        );
+        assert!(sync.read_index(&keys).expect("index").transition.is_none());
+        assert!(sync.git.changed_paths().expect("committed").is_empty());
+    }
+
+    #[test]
+    fn migrates_verified_v2_once_and_refuses_mixed_versions() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
+        let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
+        sa.trust(&mut a, &ib).expect("trust");
+        sb.trust(&mut b, &ia).expect("trust");
+        let ka = sa.keys(&a).expect("a");
+        let kb = sb.keys(&b).expect("b");
+        set(&mut a, "KEPT", "synthetic-kept");
+        set(&mut a, "GONE", "synthetic-gone");
+        a.delete_item("Example", "GONE", "human").expect("trash");
+        a.purge_item("Example", "GONE", "human").expect("purge");
+        sa.push_local(&a).expect("initial push");
+        sb.pull(&mut b, true, false).expect("initial pull");
+        sb.push_local(&b).expect("initial push");
+        // Same v4 vault, payloads, counters, keys and MAC as the old binary.
+        // Reconstruct its exact manifest schema and index without v3 fields.
+        for keys in [&ka, &kb] {
+            let mut m = manifest(&sa, keys);
+            let obj = m.as_object_mut().expect("manifest");
+            for k in ["scopes", "frozen", "syncVersion"] {
+                obj.remove(k);
+            }
+            for entry in obj["files"].as_object_mut().expect("files").values_mut() {
+                let e = entry.as_object_mut().expect("entry");
+                e.remove("epoch");
+                e.remove("project");
+            }
+            signed_by(&sa, keys, &m);
+        }
+        for (sync, keys) in [(&sa, &ka), (&sb, &kb)] {
+            let mut idx = sync.read_index(keys).expect("index");
+            idx.sync_version = None;
+            for (id, seen) in &mut idx.seen_manifests {
+                let k = if id == &ka.machine_id { &ka } else { &kb };
+                seen.hash = sha256_hex(canonical_json(&manifest(sync, k)).as_bytes());
+            }
+            sync.write_index(keys, &mut idx).expect("index");
+        }
+        let marker = repo.join(MARKER);
+        write_json(&marker, &json!({"app":APP,"version":2})).expect("marker");
+        let e = sa.push_local(&a).expect_err("v2 push");
+        assert!(e.message.contains("sync migrate"));
+        assert_eq!(
+            sb.pull(&mut b, true, false).expect_err("v2 pull").code,
+            "UNSUPPORTED_REPOSITORY"
+        );
+        let old_b = manifest(&sb, &kb);
+        let file = sa.dir("records").join(&sa.sync_files("records")[0]);
+        let before = std::fs::read(&file).expect("read");
+        std::fs::write(&file, b"modified").expect("tamper");
+        assert!(sa.migrate(&mut a).is_err());
+        assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 2);
+        std::fs::write(&file, &before).expect("restore");
+        sa.migrate(&mut a).expect("verified migration");
+        assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 3);
+        let upgraded = read_json(
+            &sa.dir("manifests").join(format!("{}.json", ka.machine_id)),
+            MAX_MANIFEST,
+        )
+        .expect("manifest");
+        assert!(!verify_signed(
+            &ka.signing_public(),
+            LEGACY_MANIFEST_CONTEXT,
+            &upgraded["manifest"],
+            str_of(&upgraded, "signature")
+        ));
+        assert_eq!(std::fs::read(&file).expect("read"), before);
+        assert!(sa.migrate(&mut a).is_err());
+        sb.pull(&mut b, true, false).expect("read migrated files");
+        let mut changed = old_b.clone();
+        changed["counter"] = json!(2);
+        signed_by(&sb, &kb, &changed);
+        assert!(sa
+            .pull(&mut a, true, false)
+            .expect_err("new old-format push")
+            .message
+            .contains("Mixed sync formats"));
+        signed_by(&sb, &kb, &old_b);
+        assert_eq!(sb.push_local(&b).expect("upgraded peer").counter, 2);
+        set(&mut b, "NEW", "synthetic-new");
+        sb.push_local(&b).expect("push");
+        assert_eq!(sa.pull(&mut a, true, false).expect("pull").added.len(), 1);
+        assert_eq!(
+            a.content_fingerprint().expect("a"),
+            b.content_fingerprint().expect("b")
+        );
+        write_json(&marker, &json!({"app":APP,"version":2})).expect("marker");
+        assert!(sa
+            .migrate(&mut a)
+            .expect_err("downgrade")
+            .message
+            .contains("ROLLBACK"));
+    }
+
+    #[test]
+    fn rotation_covers_remote_only_tombs_and_stale_local_edits_cannot_replace_opaque_files() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
+        let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
+        sa.trust(&mut a, &ib).expect("trust");
+        sb.trust(&mut b, &ia).expect("trust");
+        set(&mut a, "KEPT", "synthetic-original");
+        sa.push_local(&a).expect("push");
+        sb.pull(&mut b, true, false).expect("pull");
+        set(&mut b, "GONE", "synthetic-gone");
+        b.delete_item("Example", "GONE", "human").expect("trash");
+        b.purge_item("Example", "GONE", "human").expect("purge");
+        sb.push_local(&b).expect("push");
+        let kb = sb.keys(&b).expect("b");
+        let ka = sa.keys(&a).expect("a");
+        let record = sa.dir("records").join(&sa.sync_files("records")[0]);
+        let tomb = sa.dir("tombstones").join(&sa.sync_files("tombstones")[0]);
+        let read = |path: &Path| std::fs::read(path).expect("file");
+        let old = read(&record);
+        assert!(age::decrypt(&kb.age, &read(&tomb)).is_ok());
+        assert!(a.tombstones().expect("tombs").is_empty());
+        sa.scope_set(&mut a, "Example", &["A".into()])
+            .expect("narrow");
+        let current = [read(&record), read(&tomb)];
+        assert_ne!(current[0], old);
+        for file in &current {
+            assert!(age::decrypt(&ka.age, file).is_ok());
+            assert!(age::decrypt(&kb.age, file).is_err());
+        }
+        b.delete_project("Example", "human")
+            .expect("stale deletion");
+        sb.push_local(&b).expect("opaque push");
+        assert_eq!([read(&record), read(&tomb)], current);
+        assert_eq!(sb.sync_files("tombstones").len(), 1);
+        assert!(!sb.pull(&mut b, true, false).expect("opaque pull").changes());
+        assert!(!sa.pull(&mut a, true, false).expect("unchanged").changes());
+        assert!(age::decrypt(&kb.age, &old).is_ok());
+        sa.scope_set(&mut a, "Example", &["all".into()])
+            .expect("widen");
+        assert!(age::decrypt(&kb.age, &read(&record)).is_ok());
+    }
+
+    #[test]
+    fn valid_peer_signature_cannot_widen_forge_writes_or_hide_deletions() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
+        let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
+        sa.trust(&mut a, &ib).expect("trust");
+        sb.trust(&mut b, &ia).expect("trust");
+        set(&mut a, "ONE", "synthetic");
+        sa.push_local(&a).expect("push");
+        sb.pull(&mut b, true, false).expect("pull");
+        sa.scope_set(&mut a, "Example", &["A".into(), "B".into()])
+            .expect("explicit");
+        assert!(sb.scope_set(&mut b, "Example", &["all".into()]).is_err());
+        sa.scope_set(&mut a, "Example", &["A".into()])
+            .expect("narrow");
+        assert!(sb.scope_set(&mut b, "Example", &["B".into()]).is_err());
+        sb.push_local(&b).expect("witness");
+        let kb = sb.keys(&b).expect("b");
+        let ka = sa.keys(&a).expect("a");
+        let original = manifest(&sb, &kb);
+        let tag = project_tag(
+            &a.find_project("Example")
+                .expect("project")
+                .expect("exists")
+                .0,
+        );
+        let rel = format!("records/{}", sa.sync_files("records")[0]);
+        let mut forged = original.clone();
+        forged["counter"] = json!(2);
+        let refuse = |a: &mut Store, m: &Value| {
+            signed_by(&sb, &kb, m);
+            let e = sa.pull(a, true, true).expect_err("unauthorized change");
+            assert_eq!(e.code, "SIGNATURE_INVALID");
+            assert!(!e.message.contains("BAD SIGNATURE"));
+        };
+        let mut m = forged.clone();
+        m["scopes"][&tag]["devices"] = json!("all");
+        refuse(&mut a, &m);
+        m["scopes"][&tag]["controller"] = json!(kb.machine_id);
+        m["scopes"][&tag]["epoch"] = json!(2);
+        refuse(&mut a, &m);
+        let mut m = forged.clone();
+        m["files"][&rel]["by"] = json!(kb.machine_id);
+        m["files"][&rel]["counter"] = json!(2);
+        refuse(&mut a, &m);
+        m["files"].as_object_mut().expect("files").clear();
+        let original_bytes = std::fs::read(sa.rel(&rel)).expect("record");
+        std::fs::remove_file(sa.rel(&rel)).expect("omit");
+        refuse(&mut a, &m);
+        std::fs::write(sa.rel(&rel), original_bytes).expect("restore");
+
+        // The attacker knows the old project id and can encrypt a well-formed
+        // project deletion to A. Neither a forged by field nor mislabelling it
+        // as an unrestricted project may get it applied.
+        let pid = a
+            .find_project("Example")
+            .expect("project")
+            .expect("exists")
+            .0;
+        let tomb = format!("tombstones/{tag}.age");
+        let payload = json!({"format":FORMAT,"ref":format!("project:{pid}"),"by":"human","deletedAt":now_iso()});
+        let bytes = Sync::encrypt(&[&ka.age.to_public()], canonical_json(&payload).as_bytes())
+            .expect("encrypt");
+        std::fs::write(sa.rel(&tomb), &bytes).expect("write tomb");
+        let mut m = forged.clone();
+        m["files"][&tomb] = json!({"by":kb.machine_id,"counter":2,"digest":sha256_hex(&bytes),
+            "project":tag,"epoch":m["scopes"][&tag]["epoch"]});
+        refuse(&mut a, &m);
+        m["files"][&tomb]["by"] = json!(ka.machine_id);
+        m["files"][&tomb]["counter"] = m["seen"][&ka.machine_id].clone();
+        refuse(&mut a, &m);
+        m["files"][&tomb]["by"] = json!(kb.machine_id);
+        m["files"][&tomb]["counter"] = json!(2);
+        m["files"][&tomb]["project"] = json!(opaque("bogus"));
+        m["files"][&tomb]["epoch"] = json!(0);
+        signed_by(&sb, &kb, &m);
+        assert!(sa
+            .pull(&mut a, true, true)
+            .expect_err("binding")
+            .message
+            .contains("binding"));
+        assert_eq!(a.sync_records().expect("intact").len(), 1);
+    }
+
+    #[test]
+    fn interrupted_rotation_resumes_only_from_authenticated_ciphertexts() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
+        let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
+        sa.trust(&mut a, &ib).expect("trust");
+        sb.trust(&mut b, &ia).expect("trust");
+        set(&mut a, "ONE", "synthetic");
+        sa.push_local(&a).expect("push");
+        let ka = sa.keys(&a).expect("device");
+        let kb = sb.keys(&b).expect("peer");
+        let mut idx = sa.read_index(&ka).expect("index");
+        let rel = format!("records/{}", sa.sync_files("records")[0]);
+        let own = sa.dir("manifests").join(format!("{}.json", ka.machine_id));
+        let before = std::fs::read(sa.rel(&rel)).expect("before");
+        let prior = std::fs::read(&own).expect("manifest");
+        let marker = read_json(&sa.dir(MARKER), 1024).expect("marker");
+        sa.scope_set(&mut a, "Example", &["A".into()])
+            .expect("rotate");
+        let after = std::fs::read(sa.rel(&rel)).expect("after");
+        let staged = sa.data_dir.join("sync-rotation").join(sha256_hex(&after));
+        let transition = json!({
+            "signed":read_json(&own,MAX_MANIFEST).expect("manifest"),
+            "previous":sha256_hex(&prior),
+            "marker":read_json(&sa.dir(MARKER),1024).expect("marker"),
+            "old":{&rel:sha256_hex(&before)},
+        });
+        idx.transition = Some(serde_json::from_value(transition).expect("transition"));
+        sa.write_index(&ka, &mut idx).expect("pending");
+        std::fs::write(&own, prior).expect("old manifest");
+        write_json(&sa.dir(MARKER), &marker).expect("restore marker");
+        std::fs::write(sa.rel(&rel), &before).expect("before");
+        std::fs::write(&staged, &before).expect("wrong staged bytes");
+        assert!(sa.push_local(&a).is_err());
+        assert_eq!(std::fs::read(sa.rel(&rel)).expect("intact"), before);
+        std::fs::write(&staged, &after).expect("restore stage");
+        sa.commit_leftovers(&a).expect("resume");
+        assert_eq!(std::fs::read(sa.rel(&rel)).expect("rotated"), after);
+        assert!(age::decrypt(&kb.age, &after).is_err());
+        assert!(sa.verify_manifests(&a, true).expect("verify").is_empty());
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn a_new_peer_preserves_files_while_waiting_for_its_first_recipient_refresh() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
+        set(&mut a, "ONE", "synthetic");
+        sa.push_local(&a).expect("push");
+        let file = sa.dir("records").join(&sa.sync_files("records")[0]);
+        let before = std::fs::read(&file).expect("file");
+        let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
+        sb.trust(&mut b, &ia).expect("trust");
+        sa.trust(&mut a, &ib).expect("trust");
+        assert!(!sb.pull(&mut b, true, false).expect("opaque pull").changes());
+        sb.push_local(&b).expect("opaque push");
+        assert_eq!(std::fs::read(&file).expect("same ciphertext"), before);
+        sa.push_local(&a).expect("refresh");
+        assert_eq!(sb.pull(&mut b, true, false).expect("pull").added.len(), 1);
     }
 }
