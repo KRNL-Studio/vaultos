@@ -132,7 +132,8 @@ fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)
     // before exec. The parent keeps its terminal and session unchanged.
     unsafe {
         command.pre_exec(move || {
-            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0 {
+            // Darwin's TIOCSCTTY is u32, but ioctl takes c_ulong there and c_int on musl.
+            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
