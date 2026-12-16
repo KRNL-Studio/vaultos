@@ -2,8 +2,13 @@
 # CI runs `cargo deny check`; see CONTRIBUTING.md.
 
 [advisories]
-# Unmaintained, with no known vulnerability. Revisit when the crates that pull them in update.
 ignore = [
+    # RUSTSEC-2026-0620 affects AVX-512 Edwards/Ristretto multiplication. Only age's
+    # x25519-dalek still needs 4.1.3. RustSec excludes X25519's x-only multiplication,
+    # and 4.1.3's AVX-512 backend requires nightly. Revisit by 2027-03-01.
+    { id = "RUSTSEC-2026-0620", reason = "Only X25519 via age uses the old curve backend (enforced by bans below)" },
+
+    # Unmaintained, with no known vulnerability. Revisit when the crates that pull them in update.
     # Compile-time macros behind age's localized error messages (age -> i18n-embed-fl).
     { id = "RUSTSEC-2026-0374", reason = "basic-toml: build-time only, via age's i18n macros" },
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2: build-time only, via age's i18n macros" },
@@ -29,6 +34,10 @@ exceptions = [
 ]
 
 [bans]
+# Keep the RUSTSEC-2026-0620 exception out of Ed25519 and all other consumers.
+deny = [
+    { crate = "curve25519-dalek:<5.1.0", wrappers = ["x25519-dalek"] },
+]
 multiple-versions = "warn"
 wildcards = "deny"
 # The workspace's own crates depend on each other by path; none is published.

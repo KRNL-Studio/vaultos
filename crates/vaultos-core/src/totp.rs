@@ -2,7 +2,7 @@
 //! secret, as authenticator apps and sites' QR codes give them.
 
 use crate::error::{Error, Result};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +168,7 @@ fn hmac(algorithm: Algorithm, key: &[u8], msg: &[u8]) -> Vec<u8> {
     // HMAC takes a key of any length.
     macro_rules! run {
         ($d:ty) => {{
-            let mut m = <Hmac<$d> as Mac>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
+            let mut m = Hmac::<$d>::new_from_slice(key).unwrap_or_else(|_| unreachable!());
             m.update(msg);
             m.finalize().into_bytes().to_vec()
         }};

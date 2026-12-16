@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -152,8 +152,7 @@ pub fn hmac_sha256(key: &Key32, data: &[u8]) -> [u8; 32] {
 
 /// The HMAC of the concatenation of `parts`, without building it.
 pub fn hmac_sha256_parts(key: &Key32, parts: &[&[u8]]) -> [u8; 32] {
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key.expose()).unwrap_or_else(|_| unreachable!());
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.expose()).unwrap_or_else(|_| unreachable!());
     for part in parts {
         mac.update(part);
     }
@@ -161,8 +160,7 @@ pub fn hmac_sha256_parts(key: &Key32, parts: &[&[u8]]) -> [u8; 32] {
 }
 
 pub fn hmac_verify(key: &Key32, data: &[u8], tag: &[u8]) -> bool {
-    let mut mac =
-        <Hmac<Sha256> as Mac>::new_from_slice(key.expose()).unwrap_or_else(|_| unreachable!());
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.expose()).unwrap_or_else(|_| unreachable!());
     mac.update(data);
     mac.verify_slice(tag).is_ok()
 }
