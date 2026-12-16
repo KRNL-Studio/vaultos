@@ -11,6 +11,7 @@ use crate::browser;
 use crate::enrollment::{self, Review};
 use crate::human;
 use crate::ssh_agent::{self, SshAgent};
+use crate::unlock::{self, Source};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -73,6 +74,7 @@ impl std::fmt::Debug for Confirm {
 pub(crate) struct Shared {
     store: Mutex<Store>,
     pub(crate) unlocked: AtomicBool,
+    auto_unlock: bool,
     token: String,
     session: Session,
     pub(crate) data_dir: PathBuf,
@@ -254,17 +256,27 @@ impl Handle {
 /// Runs until `/shutdown`, SIGTERM or SIGINT. Returns once the socket and session file are
 /// removed and the vault is released.
 pub async fn run(cfg: Config) -> Result<(), Error> {
-    serve(cfg, true, |_| {}).await
+    run_with_unlock(cfg, None).await
+}
+
+/// Like [`run`], optionally unlocking after claiming ownership, before publishing the session.
+pub async fn run_with_unlock(cfg: Config, unlock: Option<Source>) -> Result<(), Error> {
+    serve(cfg, true, unlock, |_| {}).await
 }
 
 /// For an app that owns the vault: serves agents like `run`, and hands `ready` a [`Handle`]
 /// once the vault is claimed and the socket is listening. Signals are left to the app; the
 /// server stops at `/shutdown` or [`Handle::shutdown`].
 pub async fn run_embedded(cfg: Config, ready: impl FnOnce(Handle) + Send) -> Result<(), Error> {
-    serve(cfg, false, ready).await
+    serve(cfg, false, None, ready).await
 }
 
-async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) -> Result<(), Error> {
+async fn serve(
+    cfg: Config,
+    signals: bool,
+    unlock: Option<Source>,
+    ready: impl FnOnce(Handle) + Send,
+) -> Result<(), Error> {
     vaultos_core::fs_safe::private_dir(&cfg.data_dir)?;
     let sync_repo = match cfg.sync_repo.clone() {
         Some(r) => r,
@@ -272,7 +284,10 @@ async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) ->
     };
     let socket = socket_path(&cfg.data_dir)?;
     let owner_lock = claim_owner(&cfg).await?;
-    let store = Store::new(&cfg.data_dir)?;
+    let mut store = Store::new(&cfg.data_dir)?;
+    if let Some(source) = &unlock {
+        source.unlock(&mut store)?;
+    }
     prepare_socket_dir(&socket, &cfg.data_dir)?;
     remove_stale_socket(&socket)?;
     let listener = UnixListener::bind(&socket).map_err(Error::io("cannot listen on the socket"))?;
@@ -285,8 +300,9 @@ async fn serve(cfg: Config, signals: bool, ready: impl FnOnce(Handle) + Send) ->
     let session = Session::new(socket.clone(), token.clone());
     session.write(&cfg.data_dir)?;
     let shared = Arc::new(Shared {
+        auto_unlock: unlock.is_some(),
+        unlocked: AtomicBool::new(store.is_unlocked()),
         store: Mutex::new(store),
-        unlocked: AtomicBool::new(false),
         token,
         session,
         data_dir: cfg.data_dir.clone(),
@@ -564,7 +580,15 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         let mut request = request;
         s.with_store(|store| {
             request.grants = s.access.live(store.lock_count());
-            let reply = api::owner(store, &request).unwrap_or_else(|| api::handle(store, &request));
+            let Some(reply) = api::owner(store, &request) else {
+                return api::handle(store, &request);
+            };
+            if s.auto_unlock && reply.status == 200
+                && unlock::manual_lock(&s.data_dir, !store.is_unlocked()).is_err()
+            {
+                store.lock();
+                return Reply::error(500, "Locked, but could not persist the lock state. Disable unattended unlock before restarting.");
+            }
             if request.target == "/unlock" && reply.status == 401 {
                 // Held with the store, so guesses are one a second however many clients try.
                 std::thread::sleep(FAILED_UNLOCK_DELAY);

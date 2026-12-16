@@ -341,6 +341,8 @@ fn the_daemon_serves_the_agent_cli() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    let check = || env.human(&["status", "--check"], "").code;
+    assert_eq!(check(), 4);
     let status = env.human(&["status"], "").json();
     assert_eq!(
         (
@@ -361,6 +363,14 @@ fn the_daemon_serves_the_agent_cli() {
     assert!(busy.stderr.contains("--stop-backend"), "{}", busy.stderr);
     assert_eq!(env.agent(&["whoami"], "", &token).code, 4, "locked");
     assert_eq!(env.admin(&["unlock"]).json()["locked"], false);
+    assert_eq!(check(), 0);
+    let summary = |running| {
+        json!({
+            "running": running, "unlocked": running, "autoSyncEnabled": false,
+            "lastSyncAt": null, "lastSyncError": null, "version": env!("CARGO_PKG_VERSION"),
+        })
+    };
+    assert_eq!(env.human(&["status", "--json"], "").json(), summary(true));
 
     assert_eq!(
         env.agent(&["whoami"], "", &token).json()["name"],
@@ -460,6 +470,8 @@ fn the_daemon_serves_the_agent_cli() {
     assert_eq!(approved.json()["key"], "AGENT_KEY");
     daemon.join().unwrap().unwrap();
 
+    assert_eq!(check(), 3);
+    assert_eq!(env.human(&["status", "--json"], "").json(), summary(false));
     let down = env.agent(&["status"], "", &token).json();
     assert_eq!(down["running"], false);
     assert_eq!(env.agent(&["whoami"], "", &token).code, 3);
@@ -1397,4 +1409,86 @@ fn the_agent_execs_with_values_only_in_its_environment() {
     assert_eq!(env.human(&["lock"], "").json()["locked"], true);
     assert_eq!(env.admin(&["--stop-backend", "projects"]).code, 0);
     daemon.join().unwrap().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unattended_unlock_is_explicit_and_manual_lock_survives_a_restart() {
+    use vaultos_daemon::{server::run_with_unlock, unlock::Source};
+    let env = Env::with_vault();
+    let units = env.root.join("systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::write(units.join("vaultosd.service"), format!(
+        "# VaultOS headless: /bin\n[Service]\nEnvironment=\"VAULTOS_DATA_DIR={}\"\nExecStart=\"/bin/vaultosd\"\n",
+        env.data.display()
+    )).unwrap();
+    let config = env.path("");
+    let setup = |args: &[&str], password| {
+        let mut cmd = vec!["server", "auto-unlock"];
+        cmd.extend_from_slice(args);
+        env.run(
+            env!("CARGO_BIN_EXE_vaultos"),
+            &cmd,
+            password,
+            &[("XDG_CONFIG_HOME", &config), ("PATH", &config)],
+        )
+    };
+    let password = env.root.join("vaultos-headless/vaultos-password");
+    let drop_in = units.join("vaultosd.service.d/50-vaultos-auto-unlock.conf");
+    assert_eq!(setup(&["status"], "").stdout.trim(), "disabled");
+    assert_ne!(setup(&["enable"], PW).code, 0, "missing systemd-creds");
+    assert_ne!(setup(&["enable", "--plaintext-file"], "wrong").code, 0);
+    assert!(!drop_in.exists() && !password.exists());
+    let enabled = setup(&["enable", "--plaintext-file"], PW);
+    assert_eq!(enabled.code, 0);
+    assert!(!enabled.stdout.contains(PW) && !enabled.stderr.contains(PW));
+    assert_eq!(mode(&password), 0o600);
+    assert!(std::fs::read_to_string(&drop_in)
+        .unwrap()
+        .contains("--unlock-password-file"));
+    assert!(setup(&["status"], "").stdout.contains("plaintext"));
+
+    let owner = Client::with_token(env.data.clone(), None);
+    let serve = |expected, action: &str| {
+        let cfg = Config {
+            data_dir: env.data.clone(),
+            idle_lock: None,
+            wait_for_owner: false,
+            sync_repo: Some(env.work.clone()),
+            confirm: None,
+        };
+        let source = Source::PasswordFile(password.clone());
+        let daemon = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_with_unlock(cfg, Some(source)))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let check = env.human(&["status", "--json", "--check"], "");
+            if check.code == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && !daemon.is_finished(),
+                "expected {expected}, got {}",
+                check.code
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !action.is_empty() {
+            assert_eq!(env.admin(&[action]).code, 0);
+        }
+        owner.owner("POST", "/shutdown", None).unwrap();
+        daemon.join().unwrap().unwrap();
+    };
+    serve(0, "lock");
+    serve(4, "unlock");
+    env.admin(&["sync", "auto", "on"]).json();
+    serve(6, ""); // Enabled but unconfigured.
+    assert_eq!(setup(&["disable"], "").code, 0);
+    assert!(!drop_in.exists() && !password.exists());
 }

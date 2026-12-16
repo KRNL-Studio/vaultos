@@ -1,4 +1,4 @@
-//! `vaultosd`: serves the agent API for one vault over a Unix socket. It starts locked;
+//! `vaultosd`: serves the agent API for one vault over a Unix socket. It starts locked by default;
 //! `vaultos unlock` (or the app) unlocks it. See `docs/AGENTS.md`.
 
 use clap::Parser;
@@ -22,6 +22,12 @@ struct Args {
     /// If the app owns the vault, wait for it to quit and take over (for a login service).
     #[arg(long)]
     wait: bool,
+    /// Unlock once at startup using NAME in systemd's CREDENTIALS_DIRECTORY.
+    #[arg(long, value_name = "NAME", conflicts_with = "unlock_password_file")]
+    unlock_credential: Option<String>,
+    /// Unlock once using a private, user-owned plaintext file (absolute path, mode 0600).
+    #[arg(long, value_name = "PATH")]
+    unlock_password_file: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -60,7 +66,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(vaultos_daemon::server::run(cfg)) {
+    use vaultos_daemon::unlock::Source;
+    let unlock = args
+        .unlock_credential
+        .map(Source::Credential)
+        .or_else(|| args.unlock_password_file.map(Source::PasswordFile));
+    match runtime.block_on(vaultos_daemon::server::run_with_unlock(cfg, unlock)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("vaultosd: {e}");

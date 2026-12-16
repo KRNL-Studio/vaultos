@@ -4,6 +4,12 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
+#[path = "vaultos/health.rs"]
+mod health;
+#[cfg(target_os = "linux")]
+#[path = "vaultos/server.rs"]
+mod server;
+
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
@@ -73,7 +79,21 @@ enum Command {
         new_secret_key_file: Option<PathBuf>,
     },
     /// Is vaultosd running and unlocked?
-    Status,
+    Status {
+        /// Stable machine-readable summary instead of the detailed local report
+        #[arg(long)]
+        json: bool,
+        /// Exit 0 healthy, 3 stopped, 4 locked, 6 sync failing. Silent unless --json
+        #[arg(long)]
+        check: bool,
+        /// Notify VAULTOS_ALERT_URL on state changes only (for the health timer)
+        #[arg(long, requires = "check")]
+        alert: bool,
+    },
+    /// Configure the headless Linux user service
+    #[cfg(target_os = "linux")]
+    #[command(subcommand)]
+    Server(server::Command),
     /// Start vaultosd in the background (it starts locked)
     Start,
     /// Unlock the running vaultosd
@@ -1193,7 +1213,14 @@ fn run(cli: Cli) -> Result<()> {
         Command::Upgrade {
             new_secret_key_file,
         } => ctx.upgrade(new_secret_key_file.as_deref()),
-        Command::Status => ctx.status(),
+        Command::Status {
+            json: false,
+            check: false,
+            ..
+        } => ctx.status(),
+        Command::Status { json, check, alert } => health::run(&ctx, json, check, alert),
+        #[cfg(target_os = "linux")]
+        Command::Server(command) => server::run(&ctx, command),
         Command::Start => ctx.start(),
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),

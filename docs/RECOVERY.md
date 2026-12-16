@@ -41,6 +41,10 @@ The one-time import from the earlier `vault-os` fork (`import-legacy`) is not pa
 
 ## Password rotation
 
+For the [headless Linux service](LINUX-SERVER.md#lock-rotate-or-remove), stop
+the unit before rotating. Reconfigure any unattended unlock credential with
+the new password before restarting.
+
 Settings → Change master password (or `vaultos rotate-password`) verifies the current password and re-encrypts the live vault. It then attempts to update optional Keychain storage and each decryptable file in the local `backups` directory. Review the returned outcomes. Keep both old and new passwords until you have verified every file: failure partway through can leave files using different passwords. External backups and sync history do not change. Rotate leaked credentials at their issuing services as well.
 
 There is no password reset, escrow key, or server recovery. Losing your password (or the Secret Key of a vault that has one) and any accessible remembered Keychain item means losing access to that encrypted vault.
@@ -50,6 +54,9 @@ There is no password reset, escrow key, or server recovery. Losing your password
 A process ownership lock prevents the app, the background service, `vaultosd` and the CLI from owning the vault at once. A check of the file before each save prevents stale writers from overwriting a changed vault. Close the other **preview** process and unlock again. Dead-process locks recover automatically; an invalid or empty lock may require inspection and manual removal after confirming no preview process is running. Do not remove locks just to force a concurrent write. On I/O failure, preserve the directory and check disk space and permissions before retrying.
 
 ## Uninstall
+
+For a headless Linux installation, run the package's `./install.sh --uninstall`
+with the same prefix. See [what is preserved](LINUX-SERVER.md#lock-rotate-or-remove).
 
 Quit **VaultOS** (menu bar → **Quit VaultOS**; closing the window leaves it in the menu bar), remove its MCP client entry, and delete the app. Preserve an encrypted backup if needed. To forget background access, turn it off in Settings or click Lock before quitting. Its Keychain service begins with `org.vaultos.preview.`; delete only the matching preview entry if manual cleanup is necessary. If you installed the background service, run `scripts/install-service-macos.sh --uninstall` from a source checkout (or `launchctl bootout gui/$(id -u)/org.vaultos.preview.backend` and remove `~/Library/LaunchAgents/org.vaultos.preview.backend.plist`). Then remove only the preview data directory and your preview agent token file. The app creates a login item only if you turned on **Open at login**: turn it off in Settings first, or remove `~/Library/LaunchAgents/org.vaultos.preview.desktop.plist` (Linux: `~/.config/autostart/org.vaultos.preview.desktop.desktop`). It creates no automatic updater.
 

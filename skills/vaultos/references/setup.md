@@ -91,11 +91,17 @@ unlocked keyring such as GNOME Keyring.
 
 ## Headless (no window)
 
-On a server or terminal-only machine, the tools from the app (or
-`cargo build --release --locked` in a checkout, which puts them in
-`target/release/`) run a vault without the desktop. Keep `vaultosd` next to
-`vaultos` or on `PATH`. The human then runs, typing the password at the hidden
-prompts:
+For a Linux server use `npm run dist:linux-headless` in a checkout on the target
+architecture. In `dist`, verify the matching `.tar.gz.sha256` with `sha256sum -c`,
+extract `vaultos-headless-<version>-linux-<arch>.tar.gz` and run its
+`./install.sh`. Tools default to `~/.local/bin` (`--prefix` for another absolute
+binary directory). Use the installed absolute `vaultos-mcp` path. The user
+units are initially inactive. Keep the same absolute test data override for
+the installer and clients. The human creates the vault and enrolls agents
+while the owner is stopped, using hidden prompts.
+
+The tools from the desktop package can also run independently. Keep
+`vaultosd` next to `vaultos` or on `PATH`. For manual startup:
 
 ```sh
 vaultos init
@@ -112,8 +118,17 @@ every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
 key, to a new 0600 file. Commands that
 change the vault directly need it to themselves (`--stop-backend`, then `start` and
-`unlock` again). `vaultosd` starts locked, and no agent client starts it. Its log
-is `vaultosd.log` in the data directory.
+`unlock` again). A manual `vaultos start` logs to `vaultosd.log` in the data directory.
+
+For a requested systemd service, use `./install.sh --enable-service` in place
+of `vaultos start`. Use `--enable-linger` only if requested for operation without
+a login. The owner starts locked by default. On Linux with user-scoped systemd
+credentials, the human can explicitly opt in to startup unlock on a stopped,
+password-only vault with `vaultos server auto-unlock enable`. Then reload the
+user manager and start the service. Never enable this or its plaintext
+`--plaintext-file` alternative as a workaround. Without a TPM, root and the
+hosting provider can unlock an unattended vault. Keep only agent-project
+secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
 
 ## Enroll and configure
 

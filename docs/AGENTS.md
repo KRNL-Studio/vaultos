@@ -160,6 +160,14 @@ With a running desktop owner, `agents enroll` uses [desktop approval](#request-e
 
 ### Without the desktop
 
+On Linux, the [server package](LINUX-SERVER.md) installs
+`vaultos-agent` and `vaultos-mcp` in `~/.local/bin` by default. Use the absolute
+bridge path and the same token selectors as above. With systemd, enroll
+while the owner is stopped and use `systemctl --user start vaultosd.service`
+in place of `vaultos start`. The service starts locked unless the human opts
+in to unattended unlock. Use `vaultos status --json` for the owner's summary
+and [`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
+
 The same tools run a vault with no window, for a server or a terminal-only setup. The human runs these; each password prompt is hidden.
 
 ```sh

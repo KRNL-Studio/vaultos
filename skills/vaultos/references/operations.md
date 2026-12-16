@@ -115,10 +115,18 @@ not monitor screen lock**, and a full lock blocks it until a human unlocks. Do n
 enable password remembering or install the service to work around an
 unavailable or locked vault.
 
-For a headless vault, `vaultosd` starts locked and only a human `vaultos unlock`
-opens it. `vaultos lock` and `vaultos stop` are the human's;
-`--idle-lock-minutes` is its only automatic lock, and it does not observe screen
-lock or sleep.
+Headless `vaultosd` starts locked by default. On a server with unattended
+unlock configured, `vaultos lock` persists across restarts until a human runs
+`vaultos unlock`. Only the human should lock, stop or configure startup access.
+The daemon has no screen or sleep lock. Idle lock requires `--idle-lock-minutes`.
+
+For Linux server diagnostics, `vaultos server auto-unlock status` shows the
+configured method. `vaultos status --json` includes private sync diagnostics.
+`vaultos status --check` exits 0 healthy, 3 unreachable, 4 locked or 6 sync
+failing. The opt-in `vaultos-health.timer` can send state changes to a human's
+`VAULTOS_ALERT_URL`. Never configure external alerts without authorization.
+For requested removal, the headless package's `./install.sh --uninstall`
+removes its tools, units and managed passwords and preserves the vault.
 
 The **soft lock** policy (screen lock, sleep and idle lock only the window while
 agents keep working; Lock stays a full lock) also weakens this boundary and is the

@@ -104,3 +104,59 @@ test("Linux installer writes and enables the background unit only with --enable-
     assert(!/@[A-Z]+@/.test(unit));
     assert.equal(fs.readFileSync(path.join(log, "systemctl"), "utf8"), "--user daemon-reload\n--user enable --now vaultos-preview-backend.service\n");
 });
+
+function headless(t) {
+    const { dir, log, env, build } = fixture(t);
+    const installer = path.join(build, "install.sh");
+    fs.copyFileSync(path.resolve(__dirname, "../scripts/install-linux-headless.sh"), installer);
+    fs.writeFileSync(path.join(dir, "shims/loginctl"), `#!/bin/sh\necho "$*" >> "${log}/loginctl"\n`, { mode: 0o700 });
+    const run = (...args) => spawnSync("bash", [ installer, ...args ], { env, encoding: "utf8" });
+    return { dir, log, env, run, units: path.join(env.XDG_CONFIG_HOME, "systemd/user") };
+}
+
+test("headless install, opt-in user services and uninstall are repeatable", t => {
+    const { dir, log, env, run, units } = headless(t);
+    const prefix = path.join(dir, "custom bin");
+    env.VAULTOS_DATA_DIR = path.join(dir, "test vault");
+    const install = (...args) => {
+        const result = run("--prefix", prefix, ...args);
+        assert.equal(result.status, 0, result.stderr);
+    };
+    install();
+    install();
+    assert.deepEqual(fs.readdirSync(prefix).sort(), PROGRAMS.slice(1).sort());
+    const unit = name => fs.readFileSync(path.join(units, name), "utf8");
+    assert(unit("vaultosd.service").includes(`ExecStart="${prefix}/vaultosd"\n`));
+    assert(!unit("vaultosd.service").includes("unlock"));
+    assert(unit("vaultos-health.service").includes(`Environment="VAULTOS_DATA_DIR=${env.VAULTOS_DATA_DIR}"`));
+    assert(unit("vaultos-health.service").includes("status --check --alert"));
+    assert(unit("vaultos-health.timer").includes("OnUnitActiveSec=5min"));
+    assert.deepEqual(fs.readdirSync(log), []);
+    install("--enable-service", "--enable-health", "--enable-linger");
+    const actions = fs.readFileSync(path.join(log, "systemctl"), "utf8");
+    assert.match(actions, /--user enable --now vaultosd.service/);
+    assert.match(actions, /--user enable --now vaultos-health.timer/);
+    assert.match(fs.readFileSync(path.join(log, "loginctl"), "utf8"), /^enable-linger /);
+    fs.writeFileSync(path.join(prefix, "keep"), "other program");
+    fs.mkdirSync(env.VAULTOS_DATA_DIR);
+    assert.notEqual(run("--uninstall").status, 0, "wrong prefix");
+    install("--uninstall");
+    install("--uninstall");
+    assert.deepEqual(fs.readdirSync(prefix), ["keep"]);
+    assert.deepEqual(fs.readdirSync(units), []);
+    assert(fs.existsSync(env.VAULTOS_DATA_DIR));
+    assert(!fs.existsSync(path.join(log, "sudo")));
+});
+
+test("headless installer refuses unsafe paths and existing unrelated tools", t => {
+    const { env, run, units } = headless(t);
+    for (const prefix of ["relative", env.HOME + "/bad%h", env.HOME + "/bad\nname", env.HOME + "/bad$path"]) {
+        assert.notEqual(run("--prefix", prefix).status, 0);
+    }
+    const bin = path.join(env.HOME, ".local/bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "vaultos"), "other");
+    assert.notEqual(run().status, 0);
+    assert(!fs.existsSync(units));
+    assert.equal(fs.readFileSync(path.join(bin, "vaultos"), "utf8"), "other");
+});

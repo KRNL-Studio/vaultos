@@ -1,0 +1,192 @@
+# Run VaultOS on a Linux server
+
+Use a dedicated, unprivileged account with a systemd user manager. The owner and its
+agents run as that same user and communicate over a private Unix socket. No desktop,
+Secret Service, TPM or listening network port is required. Only the build needs Rust
+and Node.js. Git is optional for [sync](SYNC.md), and alerts use curl.
+
+**Keep only agent-project secrets here.** With unattended unlock and no TPM,
+anyone with root access, including the hosting provider, can unlock this vault.
+Software running as the service user can also use the credential. A sync peer
+receives the whole sync group. Read the [security model](../SECURITY.md#linux-server-unlock)
+before opting in.
+
+## Install and enroll
+
+Build on the target architecture (x64 or arm64) using the pinned Rust toolchain
+and Node.js 22+. In a checkout, run the following commands.
+
+```sh
+npm run dist:linux-headless
+cd dist
+pkg="vaultos-headless-$(node -p "require('../package.json').version")-linux-$(node -p process.arch)"
+sha256sum -c "$pkg.tar.gz.sha256"
+tar -xzf "$pkg.tar.gz"
+cd "$pkg"
+./install.sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+The unsigned archive contains six tools, the installer and license notices.
+The checksum detects corruption. Install from a trusted build. The installer
+puts the tools in `~/.local/bin` (or the absolute binary directory given to
+`--prefix`) and writes units to `$XDG_CONFIG_HOME/systemd/user` (normally
+`~/.config/systemd/user`). No service, timer or lingering starts by default.
+If using a new absolute `VAULTOS_DATA_DIR`, export it **before** installing and
+keep it set for all clients. The installer records that path in both services.
+Use the same config home as the user manager. Avoid running the desktop service
+and this unit against the same vault.
+
+For a new vault, the human runs these commands before starting the service.
+The prompts hide the password and test value. Enrollment saves a private token.
+Use explicit project grants. Add a folder grant only if the agent needs to write
+to a project folder.
+
+```sh
+vaultos init
+vaultos add "Example App" EXAMPLE_API_KEY
+vaultos agents enroll worker --projects "Example App" --scopes read,inject
+```
+
+## Choose how to unlock
+
+For a manual unlock on each boot, run `./install.sh --enable-service`, then
+`vaultos unlock` once the owner has started. To use the second factor of a vault
+that requires a Secret Key, supply `--secret-key-file` as in [CLI setup](AGENTS.md#without-the-desktop).
+
+For an unattended **password-only** vault, opt in while the owner is stopped.
+Use `systemctl --user stop vaultosd.service` first if already installed and running.
+
+```sh
+vaultos server auto-unlock enable
+vaultos server auto-unlock status
+./install.sh --enable-service --enable-linger
+```
+
+The helper verifies the password at a hidden prompt (or takes one line on piped
+stdin) and pipes it to `systemd-creds encrypt --user`. The user-scoped option
+requires [systemd 256 or later](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html#--user)
+and working credential encryption on the host. The encrypted file is
+`$XDG_CONFIG_HOME/vaultos-headless/vaultos-password.cred`. The managed
+`vaultosd.service.d/50-vaultos-auto-unlock.conf` drop-in uses
+`LoadCredentialEncrypted=` and runs `vaultosd --unlock-credential vaultos-password`.
+The daemon reads that name from `$CREDENTIALS_DIRECTORY` once at startup. It
+performs the normal authenticated unlock before advertising the session. A bad
+source or password fails startup. Check `journalctl --user -u vaultosd.service`
+locally, fix the configuration and use `systemctl --user reset-failed vaultosd.service`
+if the start limit was reached.
+
+`--enable-service` enables and starts the unit. `--enable-linger` separately calls
+`loginctl enable-linger` for your account so the manager starts at boot and stays
+up after logout. Host policy may require administrator approval. Neither option
+remembers a password.
+
+Once startup completes, verify the owner and the agent without printing a value.
+
+```sh
+vaultos status --json
+vaultos status --check
+export VAULTOS_AGENT=worker
+vaultos-agent whoami
+vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAMPLE_API_KEY"'
+```
+
+For MCP, configure the absolute path to `~/.local/bin/vaultos-mcp` and set
+`VAULTOS_AGENT=worker` in its environment. Follow [agent setup](AGENTS.md)
+for custom tokens, grants and the temporary file used by `exec`.
+
+### Alternatives when user credentials are unavailable
+
+- Keep manual unlock, or ask an administrator to provision a **system** service
+  under the vault account with `User=`, explicit home and data paths, and a
+  root-managed unit and executable. The administrator can pipe
+  `systemd-ask-password -n` into `systemd-creds encrypt --name=vaultos-password - /etc/credstore.encrypted/vaultos-password`
+  and set `LoadCredentialEncrypted=vaultos-password:/etc/credstore.encrypted/vaultos-password`
+  and `ExecStart=/usr/local/bin/vaultosd --unlock-credential vaultos-password`.
+  Use the system manager for that credential and leave the user unit disabled.
+  The installer only manages user services.
+- If you explicitly accept a plaintext master password on disk, run
+  `vaultos server auto-unlock enable --plaintext-file` while stopped. It writes
+  `$XDG_CONFIG_HOME/vaultos-headless/vaultos-password` in a private folder.
+  The daemon's `--unlock-password-file /absolute/path` requires a regular file
+  owned by the service user with exactly mode 0600 and refuses symbolic and hard
+  links. Both sources take a single UTF-8 line, at most 8192 bytes including
+  any newline. There is no automatic fallback.
+
+## Lock, rotate or remove
+
+With unattended unlock configured, `vaultos lock` blocks future startup unlocks
+until the human runs `vaultos unlock` against the running service. A desktop
+lock marker is also respected and only the desktop clears it. The headless
+owner has no screen lock or default idle timeout. Stop the unit for exclusive
+CLI operations such as enrollment changes and `vaultos rotate-password`.
+After rotation, rerun the chosen enable command with the new password.
+
+`auto-unlock status` describes the files on disk. Apply changes with
+`systemctl --user daemon-reload` and a service restart. To remove the saved
+credential and return to a locked service, run all three commands.
+
+```sh
+vaultos server auto-unlock disable
+systemctl --user daemon-reload
+systemctl --user restart vaultosd.service
+```
+
+For updates rerun the new installer with the same prefix and data directory,
+reload the manager and restart the service. To uninstall, run
+`./install.sh --uninstall` with the original `--prefix` if customized. This
+stops and disables the units and removes the tools and managed credentials.
+It leaves vault data, agent tokens, your alert configuration, custom drop-ins
+and account-wide lingering intact. Disable lingering separately only if no
+other service needs it.
+
+## Health and alerts
+
+Plain `vaultos status` retains the detailed local report. `vaultos status --json`
+always emits the following fields. The version is the owner's, or the CLI's
+when unreachable. Sync times and errors come from the current owner session.
+`autoSyncEnabled` is false when the setting is unavailable. Treat error text
+as private diagnostic information.
+
+```json
+{
+  "running": true,
+  "unlocked": true,
+  "autoSyncEnabled": false,
+  "lastSyncAt": null,
+  "lastSyncError": null,
+  "version": "0.3.0-preview.5"
+}
+```
+
+`vaultos status --check` is silent unless combined with `--json`. The first
+matching condition wins.
+
+| Exit | Condition |
+| --- | --- |
+| 3 | Owner stopped or unreachable |
+| 4 | Owner running but locked |
+| 6 | Sync halted or the last sync reported an error, including a retryable failure |
+| 0 | Unlocked and no reported sync failure, including when sync is off |
+
+The optional timer runs `vaultos status --check --alert` every five minutes.
+For notifications, set `VAULTOS_ALERT_URL` in the health service's environment
+or add a single `VAULTOS_ALERT_URL=https://notify.example.org/private-topic`
+line to `~/.config/vaultos-headless/health.env` (use your XDG config home).
+Use a private directory and a mode-0600 file. Avoid entering sensitive URLs
+in shell history. Configure a trusted HTTPS endpoint that accepts plain-text
+POSTs. Shell exports alone do not configure systemd.
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now vaultos-health.timer
+systemctl --user list-timers vaultos-health.timer
+```
+
+The installer also accepts `--enable-health`. Without a URL no request is made.
+The first observation with a URL establishes a silent baseline in
+`health-state` in the data directory. Only changes, including recovery, send
+a fixed message. A failed delivery exits 1 and retries next check if the
+change still applies. The endpoint receives no item names, error details,
+hostnames or credentials in the body. Disable checks with
+`systemctl --user disable --now vaultos-health.timer`.

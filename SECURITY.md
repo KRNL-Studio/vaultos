@@ -40,7 +40,35 @@ VaultOS 0.3 is written in Rust: the desktop app (a Tauri shell around the same p
 - The optional approval relay (`POST /pending/decide`) is off until a human stores the SHA-256 of a random relay secret with `vaultos approver set`. It requires the session token plus that secret (compared in constant time), never accepts agent tokens, and can only approve or remove records awaiting approval. Anyone holding the relay secret and able to reach the socket can approve agent-created keys, so keep its token file private to the relay.
 - `vaultos` admin commands require the master password and claim exclusive ownership of the vault; they never print agent or relay tokens and write them only to mode-0600 files.
 - File exports use private permissions, bounded serialization and atomic replacement. Agent paths must stay within approved canonical folders and cannot traverse observed symlinks. Shell export quotes values as data; dotenv output must be parsed as dotenv, not sourced as shell.
-- Passwords are not put in command-line arguments. Optional remembering uses the macOS Keychain through the Security framework, or libsecret's `secret-tool` over stdin on Linux, and never falls back to a plaintext password file. Both use the preview's separate service namespace. Without a usable Secret Service, Linux background access is unavailable.
+- Passwords are not put in command-line arguments. Optional desktop remembering uses the macOS Keychain through the Security framework, or libsecret's `secret-tool` over stdin on Linux, and never falls back to a plaintext password file. Both use the preview's separate service namespace. Linux desktop background access requires a usable Secret Service. The headless service has a [separate opt-in policy](#linux-server-unlock).
+
+## Linux server unlock
+
+The [headless Linux unit](docs/LINUX-SERVER.md) runs `vaultosd` as the vault
+user. It starts locked unless the human explicitly configures unattended
+unlock. The helper supports password-only vaults. It verifies the password
+and passes it to `systemd-creds` on stdin. VaultOS zeroes its password buffers
+after use. Systemd keeps the decrypted credential available to the service
+for its lifetime. Software running as the same user can also decrypt a
+user-scoped credential. A manual `vaultos lock` on the unattended service
+blocks startup unlock until an explicit password unlock. It leaves the
+credential configured. To remove it, disable auto-unlock, reload systemd and
+restart the service.
+
+**Without a TPM, anyone with root access on the host, including the hosting
+provider, can unlock the vault.** A host image can include both the vault and
+the material needed to decrypt the [systemd credential](https://systemd.io/CREDENTIALS/).
+The explicit `--plaintext-file` option stores the master password unencrypted
+in a user-owned 0600 file. Anyone who obtains that file or its backup can use
+it. Failed credential encryption never selects this option automatically.
+Removing a credential does not erase earlier snapshots or backups.
+
+Keep only agent-project secrets on a server, in a dedicated vault. Every
+trusted sync peer gets every synced record. Never connect a personal sync
+group if the server should only have a subset. The headless service does
+not monitor screen lock or sleep. Lingering lets it run with no login.
+Optional alerts reveal service availability and timing to the configured
+endpoint. Their fixed messages omit secret values, item names and sync errors.
 
 ## Boundaries and limitations
 
