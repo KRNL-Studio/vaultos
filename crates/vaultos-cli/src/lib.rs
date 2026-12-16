@@ -96,7 +96,7 @@ pub fn read_stdin(max: usize, too_large: &str) -> Result<Zeroizing<String>> {
 
 #[derive(Debug, clap::Args)]
 pub struct Access {
-    /// Projects to grant (names or IDs, comma-separated or repeated)
+    /// Replace the entire project list (names or IDs, comma-separated or repeated)
     #[arg(long, value_name = "A,B")]
     pub projects: Vec<String>,
     /// Grant every project, including future ones

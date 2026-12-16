@@ -130,7 +130,13 @@ of `vaultos start`. Use `--enable-linger` only if requested for operation withou
 a login. The owner starts locked by default. On Linux with user-scoped systemd
 credentials, the human can explicitly opt in to startup unlock on a stopped,
 password-only vault with `vaultos server auto-unlock enable`. Then reload the
-user manager and start the service. Never enable this or its plaintext
+user manager and start the service. After setup, `vaultos status --check` exits
+5 for an unlocked owner with sync off and no failure. A halt or sync error
+exits 6 even with automatic sync off. Leave sync off unless the human opts in.
+For password rotation, stop the unit and have the human run `vaultos rotate-password`
+with the same vault and config home. It refreshes the managed credential using
+the existing method. Check the result before restarting the unit.
+Never enable unattended unlock or its plaintext
 `--plaintext-file` alternative as a workaround. Without a TPM, root and the
 hosting provider can unlock an unattended vault. Keep only agent-project
 secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
@@ -154,6 +160,11 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
    CLI saves it directly to `<data dir>/agents/NAME.token` (0600) or an
    absolute `--token-file PATH`. Configure the client for that file and
    skip the manual token save in step 2.
+
+   To update existing access the human can run `vaultos agents grant NAME
+   --add-project "Example App"` or `--remove-project "Example App"`. Repeat
+   these flags to edit more entries. `--projects` replaces the entire list.
+   Review `projectNames` and `allProjects` in the result.
 2. The token appears once. Have the human save it with an editor into a private
    file outside source control, with parent mode `0700` and file mode `0600`.
    Never put it in chat, shell command arguments/history, or client inline JSON.

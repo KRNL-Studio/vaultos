@@ -4,6 +4,8 @@
 //! `daemon.json`. Browsers cannot reach a Unix socket; requests carrying browser headers are
 //! refused anyway.
 
+mod exec;
+
 use crate::access::{self, Access, Grant};
 use crate::api::{self, Reply, Request, MAX_BODY};
 use crate::autosync::AutoSync;
@@ -446,7 +448,7 @@ impl AsRef<[u8]> for Wiped {
 }
 
 /// The reply as JSON, in a buffer sized up front so growing it leaves no copies behind.
-fn encode(v: &Value) -> Zeroizing<Vec<u8>> {
+fn encode(v: &impl serde::Serialize) -> Zeroizing<Vec<u8>> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -586,6 +588,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     }
     let method_changes = method != "GET";
     let run = method == "POST" && target == "/run";
+    let exec = method == "POST" && target == "/inject/exec";
     let request = Request {
         method,
         target,
@@ -597,6 +600,9 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     };
     if run {
         return run_command(shared, request).await;
+    }
+    if exec {
+        return exec::request(shared, request, pid).await;
     }
     let s = shared.clone();
     let reply = tokio::task::spawn_blocking(move || {

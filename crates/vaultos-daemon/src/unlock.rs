@@ -1,9 +1,8 @@
 //! Explicit, one-shot startup unlock for the standalone owner.
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use vaultos_core::{fs_safe, session::euid, Error, SecretString, Store};
+use vaultos_core::{fs_safe, Error, SecretString, Store};
 use zeroize::Zeroizing;
 
 const MAX_PASSWORD: usize = 8192;
@@ -68,31 +67,7 @@ fn read_credential(dir: &Path, name: &str) -> Result<SecretString, Error> {
 }
 
 fn read_password(path: &Path, credential: bool) -> Result<SecretString, Error> {
-    if !path.is_absolute() {
-        return Err(Error::Invalid(
-            "Unlock password path must be absolute".into(),
-        ));
-    }
-    // Check the descriptor we will read, not an earlier observation of the path.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(Error::io("cannot open the unlock password"))?;
-    let meta = file
-        .metadata()
-        .map_err(Error::io("cannot inspect the unlock password"))?;
-    let mode = meta.mode() & 0o7777;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.uid() != euid()
-        || !(mode == 0o600 || credential && mode == 0o400)
-    {
-        return Err(Error::Invalid(
-            "Expected a private, user-owned regular file (0600, or 0400 for a systemd credential)"
-                .into(),
-        ));
-    }
+    let file = fs_safe::open_unlock_file(path, credential)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_PASSWORD + 1));
     file.take(MAX_PASSWORD as u64 + 1)
         .read_to_end(&mut bytes)

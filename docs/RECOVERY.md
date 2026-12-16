@@ -59,8 +59,10 @@ The one-time import from the earlier `vault-os` fork (`import-legacy`) is not pa
 ## Password rotation
 
 For the [headless Linux service](LINUX-SERVER.md#lock-rotate-or-remove), stop
-the unit before rotating. Reconfigure any unattended unlock credential with
-the new password before restarting.
+the unit first. `vaultos rotate-password` updates the managed startup credential
+using the existing method. If interrupted between the two file replacements,
+[verify the working password and refresh that credential](LINUX-SERVER.md#lock-rotate-or-remove)
+before restarting. Refresh any separately managed credentials yourself.
 
 Settings → Change master password (or `vaultos rotate-password`) verifies the current password and re-encrypts the live vault. It then attempts to update optional Keychain storage and each decryptable file in the local `backups` directory. Review the returned outcomes. Keep both old and new passwords until you have verified every file: failure partway through can leave files using different passwords. External backups and sync history do not change. Rotate leaked credentials at their issuing services as well.
 

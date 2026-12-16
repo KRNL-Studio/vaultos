@@ -24,6 +24,7 @@ enum Health {
     Healthy = 0,
     Stopped = 3,
     Locked = 4,
+    SyncOff = 5,
     SyncFailed = 6,
 }
 
@@ -33,6 +34,7 @@ impl Health {
             Self::Healthy => "VaultOS is healthy",
             Self::Stopped => "VaultOS is not running",
             Self::Locked => "VaultOS is locked",
+            Self::SyncOff => "VaultOS sync is off",
             Self::SyncFailed => "VaultOS sync is failing",
         }
     }
@@ -56,6 +58,8 @@ fn summarize(owner: &Value) -> (Status<'_>, Health) {
         Health::Locked
     } else if sync["halted"] == true || status.last_sync_error.is_some() {
         Health::SyncFailed
+    } else if !status.auto_sync_enabled {
+        Health::SyncOff
     } else {
         Health::Healthy
     };
@@ -71,6 +75,8 @@ pub(super) fn run(ctx: &Ctx, json: bool, check: bool, alert: bool) -> Result<()>
     }
     if alert {
         alert_change(&ctx.data_dir, health)?;
+    } else if check && !json && health == Health::SyncOff {
+        eprintln!("{}", health.message());
     }
     if check && health != Health::Healthy {
         return Err(Fail::quiet(health as u8));
@@ -109,7 +115,7 @@ fn record_change(
 }
 
 // Keep the URL (possibly a private topic) out of argv and diagnostics. Only the
-// four constant messages can reach the network, never the owner's sync error.
+// fixed health messages can reach the network, never the owner's sync error.
 fn post(url: &str, message: &str) -> Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url.contains(['"', '\\'])
@@ -171,6 +177,12 @@ mod tests {
         })
         .expect("retry");
         observe(Health::Locked, silent).expect("repeat");
+        observe(Health::SyncOff, |message| {
+            assert_eq!(message, "VaultOS sync is off");
+            Ok(())
+        })
+        .expect("unlocked with sync off");
+        observe(Health::SyncOff, silent).expect("repeat");
         observe(Health::Healthy, |message| {
             assert_eq!(message, "VaultOS is healthy");
             Ok(())
@@ -195,9 +207,36 @@ mod tests {
             })
         );
         owner["sync"]["error"] = Value::Null;
+        assert_eq!(summarize(&owner).1 as u8, 0);
         owner["sync"]["halted"] = json!(true);
+        assert_eq!(summarize(&owner).1 as u8, 6);
+        owner["sync"]["enabled"] = json!(false);
         assert_eq!(summarize(&owner).1 as u8, 6);
         owner["locked"] = json!(true);
         assert_eq!(summarize(&owner).1 as u8, 4);
+    }
+
+    #[test]
+    fn a_manual_sync_halt_or_error_alerts_even_with_auto_sync_off() {
+        let home = tempfile::tempdir().expect("isolated alert state");
+        let mut owner = json!({"locked":false, "sync":{"enabled":false}});
+        let off = summarize(&owner).1;
+        assert_eq!(off as u8, 5);
+        record_change(home.path(), off, |_| panic!("first observation")).expect("baseline");
+        owner["sync"]["halted"] = json!(true);
+        let halted = summarize(&owner).1;
+        assert_eq!(halted as u8, 6);
+        let mut sent = None;
+        record_change(home.path(), halted, |message| {
+            sent = Some(message);
+            Ok(())
+        })
+        .expect("new alert");
+        assert_eq!(sent, Some("VaultOS sync is failing"));
+        owner["sync"]["halted"] = json!(false);
+        owner["sync"]["error"] = json!("private detail");
+        assert_eq!(summarize(&owner).1 as u8, 6);
+        owner["sync"]["error"] = Value::Null;
+        assert_eq!(summarize(&owner).1 as u8, 5);
     }
 }

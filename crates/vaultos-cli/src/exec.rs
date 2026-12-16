@@ -1,26 +1,17 @@
-//! `vaultos-agent exec`: run a command here with a project's approved values in its
-//! environment only.
-//!
-//! It uses the inject scope. The owner writes the values to a new private folder in the one
-//! VaultOS secrets folder ([`vaultos_core::scratch`]); this process reads them and removes the
-//! file at once, so nothing stays on disk. A key asked for with `--file KEY[=VAR]` is written
-//! back to a 0600 file in that folder for tools that only read keys from a file, with VAR set
-//! to its path; the folder is removed when the command ends, and the owner removes it if this
-//! process dies first. The command's output is masked, as `vaultos run` masks it.
+//! Run a command locally with approved values from a one-use, peer-checked
+//! socket. Only explicitly requested key files are written. Both ends of the
+//! connection watch their lifetime, including when the client dies on a signal.
 
 use crate::{Fail, Result};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
-use vaultos_client::run::{stream, Program};
+use std::io::Read;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+use vaultos_client::run::{stream_with_files, Program};
 use vaultos_client::Client;
-use vaultos_core::scratch;
+use vaultos_core::{scratch, session::Session};
 use zeroize::Zeroizing;
-
-/// How long the owner keeps the folder if this process never takes hold of it.
-const UNHELD_SECONDS: u64 = 60;
-
-/// The most this reads back from the owner's file.
-const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `KEY[=VAR]`: the key to give as a file and the variable that names it.
 fn file_spec(spec: &str) -> Result<(String, String)> {
@@ -42,15 +33,6 @@ fn file_spec(spec: &str) -> Result<(String, String)> {
     Ok((key, var))
 }
 
-/// Removes the use's folder when dropped, whatever happens to the command.
-struct Folder(PathBuf);
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        scratch::remove(&self.0);
-    }
-}
-
 pub fn run(
     client: &Client,
     project: &str,
@@ -70,36 +52,27 @@ pub fn run(
             }
         }
     }
-    let base = scratch::secrets_dir(client.data_dir());
-    scratch::sweep(&base);
-    let body = json!({
-        "project": project,
-        "temporary": true,
-        "ttl_seconds": UNHELD_SECONDS,
-        "format": "json",
-        "keys": keys,
-    });
+    let body = json!({ "project": project, "keys": keys, "files": !files.is_empty() });
     let r = client
-        .request("POST", "/inject", Some(&body))
+        .request("POST", "/inject/exec", Some(&body))
         .map_err(|e| match e.status {
-            // An owner from before temporary injects asks for a target path.
-            Some(400) if e.message.contains("absolute file path") => Fail::new(
-                "This VaultOS is too old for exec; update the app (nothing was written or run)",
-            ),
+            Some(404) if e.message == "Not found" => {
+                Fail::new("Update the VaultOS owner to use exec. Nothing was written or run.")
+            }
             _ => Fail::from(e),
         })?;
-    let file = r["target"]
-        .as_str()
-        .map(PathBuf::from)
-        .ok_or_else(|| Fail::new("The owner did not say where it wrote the values"))?;
-    let dir = scratch::use_dir_of(&base, &file).ok_or_else(|| {
-        Fail::new(
-            "The owner wrote the values outside the VaultOS secrets folder; refusing to use them",
-        )
-    })?;
-    let folder = Folder(dir);
-    scratch::hold(&folder.0, std::process::id())?;
-    let mut pairs = read_values(&file)?;
+    let folder = if files.is_empty() {
+        None
+    } else {
+        let dir = r["folder"]
+            .as_str()
+            .ok_or_else(|| Fail::new("Missing exec folder"))?;
+        Some(scratch::ExecDir::open(
+            &scratch::secrets_dir(client.data_dir()),
+            Path::new(dir),
+        )?)
+    };
+    let (mut pairs, connection) = read_values(client, &r)?;
     if let Some(held) = r["heldForApproval"].as_array().filter(|h| !h.is_empty()) {
         let names: Vec<&str> = held.iter().filter_map(Value::as_str).collect();
         eprintln!(
@@ -109,15 +82,29 @@ pub fn run(
     }
 
     let mut plain = Vec::new();
-    for (key, var) in &files {
-        let at = pairs.iter().position(|(k, _)| k == key).ok_or_else(|| {
-            Fail::new(format!(
-                "{key} is not an approved key with a value in {project}; nothing was run"
-            ))
-        })?;
-        let (_, value) = pairs.remove(at);
-        let path = scratch::write_new(&folder.0, key, value.as_bytes())?;
-        plain.push((var.clone(), path.to_string_lossy().into_owned()));
+    let mut file_values = Vec::new();
+    if let Some(dir) = &folder {
+        let missing: Vec<_> = files
+            .iter()
+            .filter(|(key, _)| !pairs.iter().any(|(k, _)| k == key))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if !missing.is_empty() {
+            return Err(Fail::new(format!(
+                "Missing or unapproved keys: {}. Nothing was written and nothing was run.",
+                missing.join(", ")
+            )));
+        }
+        for (key, var) in files {
+            let at = pairs
+                .iter()
+                .position(|(k, _)| k == &key)
+                .ok_or_else(|| Fail::usage(format!("Duplicate --file key {key}")))?;
+            let pair = pairs.remove(at);
+            let path = scratch::write_new(dir.path(), &key, pair.1.as_bytes())?;
+            plain.push((var, path.to_string_lossy().into_owned()));
+            file_values.push(pair);
+        }
     }
     let program = Program {
         argv: command.into_iter().map(Into::into).collect(),
@@ -125,7 +112,7 @@ pub fn run(
         env: pairs,
         plain,
     };
-    let code = stream(&program, true).map_err(|e| {
+    let code = stream_with_files(&program, true, &file_values).map_err(|e| {
         Fail::new(match e.kind() {
             std::io::ErrorKind::NotFound => "The command was not found".to_owned(),
             _ => format!("The command could not be started: {e}"),
@@ -133,29 +120,43 @@ pub fn run(
     })?;
     drop(program);
     drop(folder);
+    drop(connection);
     match code {
         0 => Ok(()),
         c => Err(Fail::quiet(u8::try_from(c).unwrap_or(1))),
     }
 }
 
-/// Reads the owner's JSON file and removes it straight away.
-fn read_values(file: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
-    let bytes = vaultos_core::fs_safe::read_regular(file, MAX_BYTES).map(Zeroizing::new);
-    let _ = std::fs::remove_file(file);
-    let bytes = bytes?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| Fail::new("The owner's values could not be read"))?;
-    let Value::Object(map) = value else {
-        return Err(Fail::new("The owner's values could not be read"));
-    };
-    let mut out = Vec::with_capacity(map.len());
-    for (k, v) in map {
-        if let Value::String(mut v) = v {
-            out.push((k, Zeroizing::new(std::mem::take(&mut v))));
-        }
-    }
-    Ok(out)
+type Pairs = Vec<(String, Zeroizing<String>)>;
+
+/// The HTTP reply contains metadata only. Connect beside the trusted owner
+/// socket and keep this descriptor open until any key files have been removed.
+fn read_values(client: &Client, reply: &Value) -> Result<(Pairs, UnixStream)> {
+    let failed = || Fail::new("Could not receive the approved keys. Nothing was run.");
+    let session = Session::read(client.data_dir()).ok_or_else(failed)?;
+    let name = reply["socket"]
+        .as_str()
+        .filter(|name| {
+            name.len() == 13 && name.starts_with('e') && name.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or_else(failed)?;
+    let len = reply["size"]
+        .as_u64()
+        .filter(|&n| n <= scratch::MAX_EXEC_BYTES as u64)
+        .ok_or_else(failed)?;
+    let mut connection =
+        UnixStream::connect(session.socket.with_file_name(name)).map_err(|_| failed())?;
+    connection
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| failed())?;
+    let mut bytes = Zeroizing::new(vec![0; len as usize]);
+    connection.read_exact(&mut bytes).map_err(|_| failed())?;
+    let values: Vec<(String, String)> = serde_json::from_slice(&bytes).map_err(|_| failed())?;
+    let pairs = values
+        .into_iter()
+        .map(|(k, v)| (k, Zeroizing::new(v)))
+        .collect();
+    Ok((pairs, connection))
 }
 
 #[cfg(test)]
