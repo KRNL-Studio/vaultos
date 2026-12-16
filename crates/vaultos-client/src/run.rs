@@ -221,7 +221,7 @@ pub struct Captured {
     /// The exit code, as a shell reports it; absent when the program was stopped.
     pub exit_code: Option<i32>,
     pub timed_out: bool,
-    /// `stop` returned true before the program finished.
+    /// The caller requested a stop or the watchdog exited unexpectedly.
     pub stopped: bool,
     /// Output past the limit was dropped.
     pub truncated: bool,
@@ -304,28 +304,43 @@ pub enum End {
     Stopped,
 }
 
-/// A job's group leader watches a pipe held only by the owner. Even a crash or SIGKILL
+/// The group leader watches a pipe held only by the owner. Even a crash or SIGKILL
 /// closes the pipe and the leader kills its own group. No command, arguments or values
 /// pass through this shell. The constant script uses only shell builtins.
 fn watchdog() -> std::io::Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
-    Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM HUP INT; read -r line || kill -KILL 0"])
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "read -r line || kill -KILL 0"])
         .env_clear()
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+        .process_group(0);
+    // Block every catchable group signal before exec, without a race between
+    // installing shell traps and starting the command. Only the watchdog inherits
+    // this mask. SIGKILL still tears down the whole group.
+    // SAFETY: after fork this uses only async-signal-safe functions on local data.
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut all = std::mem::zeroed();
+            if libc::sigfillset(&mut all) != 0
+                || libc::sigprocmask(libc::SIG_SETMASK, &all, std::ptr::null_mut()) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
 }
 
 /// A detached command. Dropping it, including on a setup or wait error, cleans up its group.
 #[derive(Debug)]
 pub struct Running {
     child: std::process::Child,
+    /// The group leader, taken once when the group is killed.
     watchdog: Option<std::process::Child>,
-    group: Option<libc::pid_t>,
     streams: Vec<Stream>,
     started: Instant,
 }
@@ -338,10 +353,9 @@ impl Running {
         let mut cmd = program.command(true)?;
         cmd.stdin(Stdio::null());
         let mut streams = Vec::new();
-        let mut guard = match mode {
+        match mode {
             RunMode::Once => {
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-                None
             }
             RunMode::Job => {
                 // Merge at the source so a single cursor preserves write order and even
@@ -350,28 +364,20 @@ impl Running {
                 streams.push(Stream::new(read.into(), program.masker())?);
                 cmd.stdout(OwnedFd::from(write.try_clone()?))
                     .stderr(OwnedFd::from(write));
-                Some(watchdog()?)
             }
-        };
-        let group = guard.as_ref().map_or(0, |c| c.id() as libc::pid_t);
-        let child = match cmd.process_group(group).spawn() {
+        }
+        let mut guard = watchdog()?;
+        let child = match cmd.process_group(guard.id() as libc::pid_t).spawn() {
             Ok(child) => child,
             Err(e) => {
-                if let Some(mut leader) = guard.take() {
-                    let _ = leader.kill();
-                    let _ = leader.wait();
-                }
+                let _ = guard.kill();
+                let _ = guard.wait();
                 return Err(e);
             }
         };
         let mut running = Self {
-            group: Some(if group == 0 {
-                child.id() as libc::pid_t
-            } else {
-                group
-            }),
             child,
-            watchdog: guard,
+            watchdog: Some(guard),
             streams,
             started: Instant::now(),
         };
@@ -388,18 +394,16 @@ impl Running {
     }
 
     fn signal(&self, signal: libc::c_int) {
-        if let Some(group) = self.group {
+        if let Some(guard) = &self.watchdog {
             // SAFETY: signal only the private group created by process_group(0).
-            unsafe { libc::kill(-group, signal) };
+            unsafe { libc::kill(-(guard.id() as libc::pid_t), signal) };
         }
     }
 
     fn kill_group(&mut self) {
         self.signal(libc::SIGKILL);
-        self.group = None;
         if let Some(mut guard) = self.watchdog.take() {
-            // The command is a member, not the leader, of a job's group. Even if
-            // it changed groups, never wait indefinitely for the direct child.
+            // Even if the direct child changed groups, never wait indefinitely for it.
             let _ = self.child.kill();
             let _ = guard.wait();
         }
@@ -423,6 +427,13 @@ impl Running {
                 s.read(&mut buf, |b| output(i, b));
             }
             let now = Instant::now();
+            // Never let a command run unsupervised, even during the TERM grace
+            // period. A try_wait error also tears down the group via Drop.
+            if let Some(guard) = &mut self.watchdog {
+                if guard.try_wait()?.is_some() {
+                    phase = Phase::Stopping(now);
+                }
+            }
             let mut open: Vec<libc::pollfd> = self
                 .streams
                 .iter()
@@ -545,6 +556,45 @@ mod tests {
             (c.exit_code, c.timed_out, c.truncated),
             (Some(3), false, false)
         );
+    }
+
+    #[test]
+    fn catchable_group_signals_leave_the_watchdog_running() -> std::io::Result<()> {
+        let p = sh(
+            "trap '' USR1 QUIT USR2; kill -USR1 0 && kill -QUIT 0 && kill -USR2 0 || exit 1; sleep 0.1; exit 7",
+            "synthetic-unused",
+        );
+        for mode in [RunMode::Once, RunMode::Job] {
+            let end =
+                Running::spawn(&p, mode)?.wait(Duration::from_secs(5), || false, |_, _| {})?;
+            assert_eq!(end, End::Exited(7));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn losing_the_watchdog_stops_a_running_command() -> std::io::Result<()> {
+        for mode in [RunMode::Once, RunMode::Job] {
+            let running = Running::spawn(&sh("exec sleep 30", "synthetic-unused"), mode)?;
+            let pid = running.watchdog.as_ref().expect("watchdog").id() as libc::pid_t;
+            let sent = std::cell::Cell::new(false);
+            let end = running.wait(
+                Duration::from_secs(5),
+                || {
+                    // Kill only this run's watchdog after the first liveness check.
+                    // The caller never requests a stop.
+                    if !sent.replace(true) {
+                        // SAFETY: the child is still owned and unreaped on this thread.
+                        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+                    }
+                    false
+                },
+                |_, _| {},
+            )?;
+            assert!(sent.get());
+            assert_eq!(end, End::Stopped);
+        }
+        Ok(())
     }
 
     #[test]

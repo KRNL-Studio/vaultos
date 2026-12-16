@@ -67,7 +67,11 @@ Both need the `run` scope, a project grant, an approved working folder and a com
 
 `run_with_secrets` takes `{project, command, cwd, keys?, timeout_seconds?}`. The shell equivalent is `vaultos-agent run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` in the current folder. Both default to 600 seconds and accept 1–600. The owner returns the exit code and up to 64 KiB each of masked stdout and stderr. Dropping the request stops the command. A vault lock stops it and withholds its output.
 
-The owner supplies approved values in a clean environment with no stdin. It resolves a bare program name on the caller's filtered `PATH`, excluding temporary, shared and agent folders. Allow an absolute path to pin a program. Omit `keys` to use all eligible values or select only those needed. Check `heldForApproval` and `tooShortToMask` for omitted keys. Values shorter than four bytes stay out of the command. The owner runs at most four commands at once across both modes.
+The owner supplies approved values in a clean environment with no stdin. It resolves a bare program name on the caller's filtered `PATH`, excluding temporary, shared and agent folders. Allow an absolute path to pin a program. Omit `keys` to use all eligible values or select only those needed. Check `heldForApproval` and `tooShortToMask` for omitted keys. Values shorter than four bytes stay out of the command.
+
+The owner has four slots for one-shot runs and four separate slots for supervised jobs. Each agent can run two jobs at once by default. To change that limit for every agent, set `VAULTOS_MAX_JOBS_PER_AGENT` to an integer from 1 to 4 in the owner's environment before startup. Missing or invalid settings use 2. The owner enforces the limit across MCP and CLI clients using the same agent identity.
+
+HTTP 429 identifies the limit reached. For jobs it lists the IDs occupying those slots, without agent names, projects or commands. An ID alone grants no access. Check `list_jobs` for your own work and wait for a slot before retrying.
 
 The allowed program can use the values. An interpreter or a script the agent can edit may let it disclose them. [Masking](../SECURITY.md#boundaries-and-limitations) catches exact values, including ones split across reads. Encoded, transformed or partial copies can escape it.
 
@@ -105,11 +109,13 @@ vaultos-agent job stop ID
 
 Start at offset 0. Pass `nextOffset` unchanged on the next read. It counts bytes in the masked stream. Drain pages while `hasMore` is true, then poll at intervals while `state` is `running` or `stopping`. After `exited`, `stopped`, `timed_out` or `failed`, drain any remaining output. Only `exited` has an exit code. A nonzero code means the command failed.
 
-The owner keeps the most recent 256 KiB per job in memory and returns up to 32 KiB per page. If you fall behind, `truncated` is true and `offset` gives the first available byte. The owner keeps up to 32 jobs, evicting finished jobs first. Finished jobs expire after one hour.
+The owner keeps the most recent 256 KiB per job in memory and returns up to 32 KiB per page. If you fall behind, `truncated` is true and `offset` gives the first available byte. Finished jobs expire after one hour. Agents share 32 records and can use spare space. When the registry fills, an agent at its share replaces its own oldest finished job first. An agent below its share can reclaim space from the largest history. A failed start never displaces a record.
 
-Only the starting agent with current access can see or stop its jobs. The human can use `vaultos job list`, `status ID`, `logs ID [--offset N]` or `stop ID` with the master password and any required Secret Key. Revoking access, reissuing the token or ending a required temporary grant stops the job and blocks the agent from its old output. The signed audit records starts, stops and exits with job IDs and metadata. It omits command arguments and output.
+Only the starting agent with current access can inspect or stop its jobs. The human can use `vaultos job list`, `status ID`, `logs ID [--offset N]` or `stop ID` with the master password and any required Secret Key. Revoking access, reissuing the token or ending a required temporary grant stops the job and blocks the agent from its old output.
 
-A full vault lock, owner shutdown or handover stops jobs and forgets their output. An owner crash also closes a watchdog pipe and kills the process group. Restarting never restores or replays a job. Check the effect of an interrupted deploy before starting another one. The job itself does not prevent idle lock.
+The signed audit records the allowed command prefix, working folder and resolved executable for both modes. It omits extra arguments, values and output. Job starts, stops and exits include the job ID. A stop records the requesting agent, `human` for an owner request, or `system` for automatic stops.
+
+A full vault lock, owner shutdown or handover stops jobs and forgets their output. A watchdog kills the process group if the owner crashes during a one-shot run or a job. If the watchdog exits unexpectedly, the owner kills the group. Restarting never restores or replays a job. Check the effect of an interrupted deploy before starting another one. The job itself does not prevent idle lock.
 
 ### Request enrollment in the running desktop
 

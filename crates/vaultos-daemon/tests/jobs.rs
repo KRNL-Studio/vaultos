@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use vaultos_client::{Client, ClientError};
 use vaultos_core::agents::Wildcards;
 use vaultos_core::crypto::{hex, random_array};
+use vaultos_core::model::{agent_ref, HUMAN};
 use vaultos_core::{Fields, KdfParams, SecretString, Store};
 use vaultos_daemon::server::{run_embedded, Config, Confirm, Handle};
 
@@ -101,9 +102,11 @@ impl Fixture {
     }
 
     fn start(&self, script: &str) -> Result<String> {
-        let r = self
-            .agent
-            .request("POST", "/jobs/start", Some(&self.body(script)))?;
+        self.start_as(&self.agent, script)
+    }
+
+    fn start_as(&self, agent: &Client, script: &str) -> Result<String> {
+        let r = agent.request("POST", "/jobs/start", Some(&self.body(script)))?;
         assert_eq!(r["tooShortToMask"], json!(["SHORT_KEY"]));
         Ok(r["jobId"].as_str().ok_or("missing job id")?.to_owned())
     }
@@ -118,6 +121,18 @@ impl Fixture {
             .filter(|e| e.detail.contains(id))
             .map(|e| e.action)
             .collect())
+    }
+
+    fn check_stop(&self, id: &str, reason: &str, actor: &str) -> Result {
+        let (_, entries) = self.handle.with_store(|s| s.verify_audit())?;
+        let detail = format!("{id}: {reason}");
+        let actors: Vec<_> = entries
+            .iter()
+            .filter(|e| e.action == "job-stop" && e.detail == detail)
+            .map(|e| e.actor.as_str())
+            .collect();
+        assert_eq!(actors, [actor]);
+        Ok(())
     }
 
     fn shutdown(&mut self) {
@@ -348,6 +363,39 @@ fn stopping_kills_the_process_group_and_is_idempotent() -> Result {
     query(&f.agent, "stop", &id)?;
     assert_gone(&ids);
     assert_eq!(f.audit(&id)?, ["job-start", "job-stop", "job-exit"]);
+    f.check_stop(&id, "agent", &agent_ref(&f.agent_id))?;
+    Ok(())
+}
+
+#[test]
+fn jobs_audit_command_resolution_like_one_shot_runs_and_attribute_owner_stops() -> Result {
+    let f = Fixture::new()?;
+    f.handle
+        .with_store(|s| s.set_agent_run_commands(&f.agent_id, &["sh -c".into()]))?;
+    let mut body = f.body("echo do-not-log");
+    body["command"][0] = json!("sh");
+    body["path"] = json!(format!("{}:/bin", f.work.display()));
+    f.agent.request("POST", "/run", Some(&body))?;
+    body["command"][2] = json!("echo do-not-log; exec sleep 30");
+    let job = f.agent.request("POST", "/jobs/start", Some(&body))?;
+    let id = job["jobId"].as_str().ok_or("id")?;
+    let stop = json!({"password":PW, "command":{"job":{"action":"stop","job_id":id}}});
+    f.owner.owner("POST", "/human/admin", Some(&stop))?;
+    assert_eq!(state(&f.agent, id, "stopped")["stopReason"], "owner");
+    f.check_stop(id, "owner", HUMAN)?;
+    let (_, entries) = f.handle.with_store(|s| s.verify_audit())?;
+    let program = std::fs::canonicalize("/bin")?.join("sh");
+    let purpose = format!("sh -c in {} (as {})", f.work.display(), program.display());
+    let actor = agent_ref(&f.agent_id);
+    let runs: Vec<_> = entries.iter().filter(|e| e.action == "run").collect();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .all(|e| e.actor == actor && e.detail.ends_with(&purpose)));
+    assert!(entries.iter().any(|e| e.action == "job-start"
+        && e.actor == actor
+        && e.detail.starts_with(&format!("{id}: {purpose},"))));
+    assert!(entries.iter().all(|e| !e.detail.contains("do-not-log")));
     Ok(())
 }
 
@@ -364,6 +412,7 @@ fn expiry_stops_the_group_without_a_polling_client() -> Result {
     eventually(|| f.audit(id).ok().filter(|a| a.len() == 3));
     assert_eq!(state(&f.agent, id, "timed_out")["stopReason"], "timeout");
     assert_eq!(f.audit(id)?, ["job-start", "job-stop", "job-exit"]);
+    f.check_stop(id, "timeout", "system")?;
     Ok(())
 }
 
@@ -385,6 +434,7 @@ fn revocation_kills_jobs_and_a_new_token_cannot_recover_them() -> Result {
         Some(404)
     );
     eventually(|| f.audit(&id).ok().filter(|a| a.len() == 3));
+    f.check_stop(&id, "revoked", "system")?;
     Ok(())
 }
 
@@ -451,6 +501,7 @@ fn ending_temporary_run_access_stops_the_job() -> Result {
     let ids = pids(&f);
     assert_eq!(f.handle.end_access(&f.agent_id, None), 1);
     assert_gone(&ids);
+    f.check_stop(&id, "revoked", "system")?;
     assert_eq!(
         query(&f.agent, "status", &id)
             .expect_err("access ended")
@@ -477,28 +528,32 @@ fn lock_then_immediate_unlock_stops_and_forgets_jobs_after_signing_the_exit() ->
         Some(404)
     );
     assert_eq!(f.audit(&id)?, ["job-start", "job-stop", "job-exit"]);
+    f.check_stop(&id, "lock", "system")?;
     let after = f.start("exit 0")?;
     state(&f.agent, &after, "exited");
     Ok(())
 }
 
 #[test]
-fn jobs_share_the_four_execution_slots_and_shutdown_stops_them_all() -> Result {
+fn each_agent_gets_two_jobs_and_a_full_job_pool_leaves_one_shot_runs_available() -> Result {
     let mut f = Fixture::new()?;
     let id = f.start(TREE)?;
     let ids = pids(&f);
-    for _ in 0..3 {
-        f.start("sleep 30")?;
-    }
-    for route in ["/jobs/start", "/run"] {
-        assert_eq!(
-            f.agent
-                .request("POST", route, Some(&f.body("true")))
-                .expect_err("busy")
-                .status,
-            Some(429)
-        );
-    }
+    let second = f.start("sleep 30")?;
+    f.start_as(&f.other, "sleep 30")?;
+    let busy = f
+        .agent
+        .request("POST", "/jobs/start", Some(&f.body("true")))
+        .expect_err("per-agent limit");
+    assert_eq!(busy.status, Some(429));
+    assert_eq!(
+        busy.message,
+        format!("Per-agent job limit (2) reached. Job slots are held by {id}, {second}.")
+    );
+    f.start_as(&f.other, "sleep 30")?;
+    let run = f.other.request("POST", "/run", Some(&f.body("echo ok")))?;
+    assert_eq!(run["exitCode"], 0);
+    assert_eq!(run["stdout"], "ok\n");
     f.shutdown();
     assert_gone(&ids);
     let mut s = Store::new(&f.data)?;
@@ -507,19 +562,56 @@ fn jobs_share_the_four_execution_slots_and_shutdown_stops_them_all() -> Result {
     for action in ["job-start", "job-stop", "job-exit"] {
         assert_eq!(entries.iter().filter(|e| e.action == action).count(), 4);
     }
+    // Four jobs and the one-shot. A rejected start never opened the values.
+    assert_eq!(entries.iter().filter(|e| e.action == "run").count(), 5);
     assert!(entries
         .iter()
-        .any(|e| e.detail.contains(&id) && e.detail.contains("shutdown")));
+        .filter(|e| e.action == "job-stop")
+        .all(|e| e.actor == "system" && e.detail.ends_with(": shutdown")));
     Ok(())
 }
 
 #[test]
-fn history_evicts_finished_jobs_only_after_a_successful_start() -> Result {
+fn four_busy_one_shot_runs_leave_the_job_pool_available() -> Result {
     let f = Fixture::new()?;
+    thread::scope(|scope| -> Result {
+        let mut calls = Vec::new();
+        for i in 0..4 {
+            let mut body = f.body(&format!(
+                ": > ready-{i}; while test ! -f done; do sleep 0.05; done"
+            ));
+            body["timeout_seconds"] = json!(20);
+            let agent = &f.agent;
+            calls.push(scope.spawn(move || agent.request("POST", "/run", Some(&body))));
+        }
+        eventually(|| {
+            (0..4)
+                .all(|i| f.work.join(format!("ready-{i}")).exists())
+                .then_some(())
+        });
+        let busy = f.other.request("POST", "/run", Some(&f.body("true")));
+        let job = f.start_as(&f.other, "exit 0");
+        std::fs::write(f.work.join("done"), [])?;
+        for call in calls {
+            assert_eq!(call.join().expect("one-shot run")?["exitCode"], 0);
+        }
+        let busy = busy.expect_err("all one-shot slots busy");
+        assert_eq!(busy.status, Some(429));
+        assert!(busy.message.contains("4 one-shot run slots"));
+        assert_eq!(state(&f.other, &job?, "exited")["exitCode"], 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_busy_agent_recycles_its_own_finished_history_only_after_a_successful_start() -> Result {
+    let f = Fixture::new()?;
+    let quiet = f.start_as(&f.other, "echo retained")?;
+    state(&f.other, &quiet, "exited");
     let running = f.start("sleep 60")?;
     let oldest = f.start("exit 0")?;
     state(&f.agent, &oldest, "exited");
-    for _ in 0..30 {
+    for _ in 0..29 {
         let next = f.start("exit 0")?;
         state(&f.agent, &next, "exited");
     }
@@ -536,7 +628,7 @@ fn history_evicts_finished_jobs_only_after_a_successful_start() -> Result {
     let list = f
         .agent
         .request("POST", "/jobs", Some(&json!({"action":"list"})))?;
-    assert_eq!(list.as_array().ok_or("list")?.len(), 32);
+    assert_eq!(list.as_array().ok_or("list")?.len(), 31);
     assert_eq!(query(&f.agent, "status", &running)?["state"], "running");
     assert_eq!(
         query(&f.agent, "status", &oldest)
@@ -545,6 +637,20 @@ fn history_evicts_finished_jobs_only_after_a_successful_start() -> Result {
         Some(404)
     );
     assert_eq!(f.audit(&last)?, ["job-start", "job-exit"]);
+    // The quieter agent can reclaim a full half of the registry. Once both
+    // agents reach their shares, another launch must leave that half untouched.
+    for _ in 0..15 {
+        let another = f.start_as(&f.other, "exit 0")?;
+        state(&f.other, &another, "exited");
+    }
+    let another = f.start("exit 0")?;
+    state(&f.agent, &another, "exited");
+    for client in [&f.agent, &f.other] {
+        let list = client.request("POST", "/jobs", Some(&json!({"action":"list"})))?;
+        assert_eq!(list.as_array().ok_or("list")?.len(), 16);
+    }
+    assert_eq!(query(&f.other, "output", &quiet)?["output"], "retained\n");
+    assert_eq!(query(&f.agent, "status", &running)?["state"], "running");
     Ok(())
 }
 
@@ -554,11 +660,16 @@ struct Daemon(std::process::Child);
 
 impl Daemon {
     fn start(f: &Fixture) -> Result<Self> {
+        Self::with_limit(f, "2")
+    }
+
+    fn with_limit(f: &Fixture, limit: &str) -> Result<Self> {
         let daemon = Self(
             Command::new(env!("CARGO_BIN_EXE_vaultosd"))
                 .arg("--data-dir")
                 .arg(&f.data)
                 .env("VAULTOS_DATA_DIR", &f.data)
+                .env("VAULTOS_MAX_JOBS_PER_AGENT", limit)
                 .env_remove("VAULTOS_SYNC_REPO")
                 .stdin(std::process::Stdio::null())
                 .spawn()?,
@@ -575,6 +686,46 @@ impl Drop for Daemon {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+#[test]
+fn the_owner_sets_the_agent_limit_and_only_authorized_starts_see_occupied_job_ids() -> Result {
+    let mut f = Fixture::new()?;
+    f.shutdown();
+    let mut daemon = Daemon::with_limit(&f, "3")?;
+    let ids = [
+        f.start("sleep 30")?,
+        f.start("sleep 30")?,
+        f.start("sleep 30")?,
+        f.start_as(&f.other, "sleep 30")?,
+    ];
+    let mut body = f.body("true");
+    let busy = f
+        .other
+        .request("POST", "/jobs/start", Some(&body))
+        .expect_err("all job slots busy");
+    assert_eq!(busy.status, Some(429));
+    assert_eq!(
+        busy.message,
+        format!(
+            "Owner-wide job limit (4) reached. Job slots are held by {}.",
+            ids.join(", ")
+        )
+    );
+    body["command"] = json!(["/bin/echo", "not allowed"]);
+    let denied = f
+        .other
+        .request("POST", "/jobs/start", Some(&body))
+        .expect_err("permission");
+    assert_eq!(denied.status, Some(403));
+    assert!(ids.iter().all(|id| !denied.message.contains(id)));
+    query(&f.agent, "stop", &ids[0])?;
+    state(&f.agent, &ids[0], "stopped");
+    let last = f.start_as(&f.other, "exit 0")?;
+    state(&f.other, &last, "exited");
+    f.owner.owner("POST", "/shutdown", None)?;
+    assert!(daemon.0.wait()?.success());
+    Ok(())
 }
 
 #[test]
@@ -595,5 +746,20 @@ fn an_abrupt_owner_exit_kills_the_group_and_restart_has_no_old_jobs() -> Result 
     );
     f.owner.owner("POST", "/shutdown", None)?;
     assert!(restarted.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn an_abrupt_owner_exit_also_kills_the_one_shot_process_group() -> Result {
+    let mut f = Fixture::new()?;
+    f.shutdown();
+    let daemon = Daemon::start(&f)?;
+    thread::scope(|scope| {
+        let call = scope.spawn(|| f.agent.request("POST", "/run", Some(&f.body(TREE))));
+        let ids = pids(&f);
+        drop(daemon);
+        assert_gone(&ids);
+        assert!(call.join().expect("run request").is_err());
+    });
     Ok(())
 }

@@ -222,7 +222,7 @@
   },
   {
     "name": "start_job",
-    "description": "Start a supervised build, deploy or test and return jobId immediately. Use for work that may exceed ten minutes or needs live output. Same run scope, allowed command, approved project and folder, environment and masking as run_with_secrets. The job survives client disconnects. It stops on timeout, loss of access, vault lock or owner shutdown. Use job_output, job_status and job_stop with job_id. Never put secret values in arguments.",
+    "description": "Start a supervised build, deploy or test and return jobId immediately. Use for work that may exceed ten minutes or needs live output. Same run scope, allowed command, approved project and folder, environment and masking as run_with_secrets. Jobs use four separate slots, with two per agent by default. If full, check list_jobs and wait for capacity. The job survives client disconnects. It stops on timeout, loss of access, vault lock, owner exit or watchdog failure. Use job_output, job_status and job_stop with job_id. Never put secret values in arguments.",
     "inputSchema": {
       "type": "object",
       "properties": {

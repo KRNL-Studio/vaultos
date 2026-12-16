@@ -81,7 +81,12 @@ The CLI saves the token to a private file and reports its path.
 Use `run_with_secrets` or `vaultos-agent run` for a single call of 1–600 seconds
 (default 600). For longer commands, live output or a client with a shorter
 timeout, use `start_job` or `vaultos-agent job start`. The lifetime is 1–86,400
-seconds (default 3,600). Both modes share four execution slots.
+seconds (default 3,600). The owner has four one-shot slots and four separate
+job slots. Each agent can run two jobs at once by default. The human can set
+`VAULTOS_MAX_JOBS_PER_AGENT` to 1–4 in the owner's environment before startup.
+On HTTP 429, check which limit was reached. For jobs the message gives the
+IDs holding those slots. Use `list_jobs` to identify your own jobs and wait
+for capacity before retrying. An ID grants no permission to inspect or stop a job.
 
 1. Pass the same project, command array, working folder and key selection to
    `start_job` that you would use for a one-shot run. Save the returned `jobId`.
@@ -111,8 +116,12 @@ A job survives a client disconnect. Only its starting agent with current access
 or the password-confirmed human can inspect or stop it. Losing the grant,
 including temporary access, stops the job. A full vault lock or owner restart
 stops all jobs and clears their logs. Jobs never resume automatically. Verify
-the effects of a deploy before repeating it. Finished jobs are available for
-up to an hour, with at most 32 records in memory.
+the effects of a deploy before repeating it. Both jobs and one-shot runs stop
+if the owner crashes or their watchdog exits. The signed audit records the
+allowed prefix, working folder and executable, and identifies the agent,
+human or system that stopped a job. Finished jobs are available for up to an
+hour. Agents share 32 records and can borrow unused space. At capacity, an
+agent at its share replaces its own oldest finished job first.
 
 ## Injection details
 

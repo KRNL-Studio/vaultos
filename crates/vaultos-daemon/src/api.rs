@@ -89,6 +89,12 @@ impl Reply {
     }
 }
 
+impl From<Error> for Reply {
+    fn from(e: Error) -> Self {
+        Self::from_error(&e)
+    }
+}
+
 type Result<T> = std::result::Result<T, Error>;
 
 pub(crate) fn invalid(msg: &str) -> Error {
@@ -573,6 +579,7 @@ pub struct RunPlan {
     pub program: Program,
     pub timeout: Duration,
     pub project: String,
+    pub(crate) purpose: String,
     pub held_for_approval: Vec<String>,
     /// Keys left out because their values are too short to mask in the output.
     pub too_short: Vec<String>,
@@ -614,9 +621,19 @@ pub fn run_plan(
     req: &Request,
     mode: RunMode,
 ) -> std::result::Result<RunPlan, Reply> {
+    run_plan_with_admission(store, req, mode, |_| Ok(()))
+}
+
+/// Check job capacity under the same store lock as authorization and startup.
+pub(crate) fn run_plan_with_admission(
+    store: &mut Store,
+    req: &Request,
+    mode: RunMode,
+    admit: impl FnOnce(&str) -> std::result::Result<(), Reply>,
+) -> std::result::Result<RunPlan, Reply> {
     ready(store)?;
     let agent = agent_of(store, req)?;
-    let body = parse_body(req)?;
+    let body = &parse_body(req)?;
     let cx = Ctx {
         agent: &agent,
         actor: agent_ref(&agent.id),
@@ -627,15 +644,6 @@ pub fn run_plan(
             .collect(),
         created: std::cell::RefCell::default(),
     };
-    plan(store, &cx, &body, mode).map_err(|e| Reply::from_error(&e))
-}
-
-fn plan(
-    store: &mut Store,
-    cx: &Ctx<'_>,
-    body: &Map<String, Value>,
-    mode: RunMode,
-) -> Result<RunPlan> {
     let (id, _) = cx.project_for(store, body.get("project").and_then(Value::as_str), "run")?;
     let argv: Vec<String> = body
         .get("command")
@@ -666,17 +674,14 @@ fn plan(
         {
             Some(p.clone())
         }
-        Some(_) => return Err(invalid("path must list absolute folders, separated by :")),
+        Some(_) => return Err(invalid("path must list absolute folders, separated by :").into()),
     };
     let dirs = search_path(path.as_deref(), &cwd, cx.agent, store.data_dir());
     let program = find_program(&argv[0], &dirs, &cwd)?;
-    let purpose = match mode {
-        RunMode::Once => format!("{entry} in {} (as {})", cwd.display(), program.display()),
-        RunMode::Job => format!(
-            "job {}",
-            program.file_name().unwrap_or_default().to_string_lossy()
-        ),
-    };
+    // Only authorized commands may learn which jobs are occupying slots. Refuse a
+    // busy start before opening values or writing a misleading run audit entry.
+    admit(&agent.id)?;
+    let purpose = format!("{entry} in {} (as {})", cwd.display(), program.display());
     let env = store.env_values(&id, keys.as_deref(), &purpose, &cx.actor)?;
     // A value this short would be masked wherever its characters happen to appear, so the
     // masker skips it; the command does not get it either.
@@ -712,6 +717,7 @@ fn plan(
         },
         timeout: Duration::from_secs(timeout),
         project: env.project,
+        purpose,
         held_for_approval: env.held_for_approval,
         too_short: short.into_iter().map(|(k, _)| k).collect(),
     })

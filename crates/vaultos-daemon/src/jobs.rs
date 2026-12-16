@@ -4,9 +4,9 @@
 
 use crate::access::Access;
 use crate::api::{self, Reply, Request, RunGrant, RunPlan};
-use crate::server::{RunSlot, Shared};
+use crate::server::Shared;
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -19,7 +19,10 @@ use vaultos_core::model::{agent_ref, now_iso, HUMAN};
 use vaultos_core::store::BeforeLock;
 use vaultos_core::Store;
 
+const MAX_JOBS: usize = 4;
+const DEFAULT_JOBS_PER_AGENT: usize = 2;
 const MAX_RECORDS: usize = 32;
+const SYSTEM: &str = "system";
 const RETENTION: Duration = Duration::from_secs(60 * 60);
 const LOG_BYTES: usize = 256 * 1024;
 const PAGE_BYTES: usize = 32 * 1024;
@@ -172,7 +175,10 @@ impl Job {
         self.end = worker.join().ok().and_then(Result::ok);
         let actor = agent_ref(&self.grant.agent_id);
         if self.end == Some(End::TimedOut) {
-            self.request_stop(store, "timeout", &actor);
+            self.request_stop(store, "timeout", SYSTEM);
+        } else if self.end == Some(End::Stopped) && self.stop_reason.is_none() {
+            // The worker can also stop on its own if it loses its watchdog.
+            self.request_stop(store, "watchdog", SYSTEM);
         }
         self.finished = Some(Instant::now());
         let result = match self.end {
@@ -196,9 +202,39 @@ fn audit(store: &mut Store, action: &str, detail: &str, actor: &str) {
     }
 }
 
-#[derive(Default)]
+/// Share the bounded registry between agents with records, including a new arrival.
+/// An agent at its share recycles its own oldest finished job first. Below its share
+/// it can reclaim space lent to the largest history. Live jobs are never candidates.
+fn eviction(entries: &VecDeque<Job>, agent: &str) -> Option<usize> {
+    if entries.len() < MAX_RECORDS {
+        return None;
+    }
+    let mut counts = HashMap::from([(agent, 0usize)]);
+    for job in entries {
+        *counts.entry(&job.grant.agent_id).or_default() += 1;
+    }
+    if counts[agent] >= MAX_RECORDS / counts.len() {
+        if let Some(i) = entries
+            .iter()
+            .position(|j| j.grant.agent_id == agent && j.done())
+        {
+            return Some(i);
+        }
+    }
+    // max_by_key returns the last tie, so scan newest to oldest. With only
+    // MAX_JOBS live workers a full registry always has finished records.
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, j)| j.done())
+        .max_by_key(|(_, j)| counts[j.grant.agent_id.as_str()])
+        .map(|(i, _)| i)
+}
+
 pub(crate) struct Jobs {
     entries: Mutex<VecDeque<Job>>,
+    per_agent: usize,
     closed: AtomicBool,
     changed: Arc<Notify>,
 }
@@ -215,14 +251,49 @@ pub(crate) enum Viewer<'a> {
 }
 
 impl Jobs {
+    pub(crate) fn new() -> Self {
+        let per_agent = std::env::var("VAULTOS_MAX_JOBS_PER_AGENT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| (1..=MAX_JOBS).contains(n))
+            .unwrap_or(DEFAULT_JOBS_PER_AGENT);
+        Self {
+            entries: Mutex::default(),
+            per_agent,
+            closed: AtomicBool::new(false),
+            changed: Arc::new(Notify::new()),
+        }
+    }
+
+    /// All starts hold the store lock through insertion. Workers can finish in
+    /// the meantime but no other start can take the same place.
+    fn admit(&self, agent: &str) -> Result<(), Reply> {
+        let entries = lock(&self.entries);
+        let active: Vec<_> = entries.iter().filter(|j| !j.done()).collect();
+        let own: Vec<_> = active
+            .iter()
+            .filter(|j| j.grant.agent_id == agent)
+            .map(|j| j.id.as_str())
+            .collect();
+        let (limit, ids) = if own.len() >= self.per_agent {
+            (format!("Per-agent job limit ({})", self.per_agent), own)
+        } else if active.len() >= MAX_JOBS {
+            (
+                format!("Owner-wide job limit ({MAX_JOBS})"),
+                active.iter().map(|j| j.id.as_str()).collect(),
+            )
+        } else {
+            return Ok(());
+        };
+        Err(Reply::error(
+            429,
+            format!("{limit} reached. Job slots are held by {}.", ids.join(", ")),
+        ))
+    }
+
     /// Acquire the grant and launch under the same store lock. No worker needs that
     /// lock, even to finish. Dropping the request after launch does not cancel the job.
-    pub(crate) fn start(
-        &self,
-        store: &mut Store,
-        request: &Request,
-        slot: RunSlot,
-    ) -> Result<Value, Reply> {
+    pub(crate) fn start(&self, store: &mut Store, request: &Request) -> Result<Value, Reply> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Reply::error(503, "VaultOS is stopping"));
         }
@@ -230,22 +301,12 @@ impl Jobs {
             program,
             timeout,
             project,
+            purpose,
             held_for_approval,
             too_short,
             grant,
-        } = api::run_plan(store, request, RunMode::Job)?;
+        } = api::run_plan_with_admission(store, request, RunMode::Job, |agent| self.admit(agent))?;
         let mut entries = lock(&self.entries);
-        // Never evict a live job or displace another job's logs on a failed launch.
-        let evict = if entries.len() >= MAX_RECORDS {
-            Some(
-                entries
-                    .iter()
-                    .position(Job::done)
-                    .ok_or_else(|| Reply::error(429, "Job history is busy. Try again shortly."))?,
-            )
-        } else {
-            None
-        };
         let id = hex(&random_array::<16>());
         let actor = agent_ref(&grant.agent_id);
         let name = std::path::Path::new(&program.argv[0])
@@ -254,7 +315,7 @@ impl Jobs {
             .to_string_lossy()
             .into_owned();
         let detail = format!(
-            "{id}: {name} in {project}, {} keys, {} seconds",
+            "{id}: {purpose}, {project}, {} keys, {} seconds",
             program.env.len(),
             timeout.as_secs()
         );
@@ -274,7 +335,6 @@ impl Jobs {
                     .name("vaultos-job".into())
                     .spawn(move || {
                         let completion = on_exit;
-                        let _slot = slot;
                         running.wait(
                             timeout,
                             || completion.signals.stop.load(Ordering::Acquire),
@@ -304,7 +364,10 @@ impl Jobs {
         let mut reply = job.status();
         reply["heldForApproval"] = json!(held_for_approval);
         reply["tooShortToMask"] = json!(too_short);
-        if let Some(mut old) = evict.and_then(|i| entries.remove(i)) {
+        // A failed launch must preserve all previous logs.
+        if let Some(mut old) =
+            eviction(&entries, &job.grant.agent_id).and_then(|i| entries.remove(i))
+        {
             old.finish(store);
         }
         entries.push_back(job);
@@ -384,7 +447,7 @@ impl Jobs {
             }
             if !job.revoked && !agents.iter().any(|a| job.grant.valid(store, a, &grants)) {
                 job.revoked = true;
-                job.request_stop(store, "revoked", &agent_ref(&job.grant.agent_id));
+                job.request_stop(store, "revoked", SYSTEM);
             }
             if let Some(at) = job.finished {
                 next = next.min(RETENTION.saturating_sub(at.elapsed()));
@@ -431,7 +494,7 @@ impl Jobs {
             .filter_map(|j| j.signal_stop(reason))
             .collect();
         for detail in stops {
-            audit(store, "job-stop", &detail, HUMAN);
+            audit(store, "job-stop", &detail, SYSTEM);
         }
         for mut job in entries.drain(..) {
             job.finish(store);

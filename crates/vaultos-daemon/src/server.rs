@@ -40,7 +40,7 @@ const GUARD_INTERVAL: Duration = Duration::from_secs(10);
 const FAILED_UNLOCK_DELAY: Duration = Duration::from_secs(1);
 /// The longest a connection is served: an agent's command may run for ten minutes.
 const CONNECTION_LIMIT: Duration = Duration::from_secs(RUN_SECONDS + 30);
-/// Agents' commands running at once; more are refused.
+/// One-shot runs only. Long-running jobs have a separate limit in the job registry.
 const MAX_RUNS: usize = 4;
 /// The stdout and stderr kept of each, masked.
 const MAX_RUN_OUTPUT: usize = 64 * 1024;
@@ -310,7 +310,7 @@ async fn serve(
     let token = hex(&random_array::<32>());
     let session = Session::new(socket.clone(), token.clone());
     session.write(&cfg.data_dir)?;
-    let jobs = Arc::new(Jobs::default());
+    let jobs = Arc::new(Jobs::new());
     store.set_before_lock(jobs.clone());
     let shared = Arc::new(Shared {
         auto_unlock: unlock.is_some(),
@@ -652,8 +652,8 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     reply
 }
 
-/// A place among the [`MAX_RUNS`] commands running, given back when dropped.
-pub(crate) struct RunSlot(Arc<AtomicUsize>);
+/// A place among the [`MAX_RUNS`] one-shot commands, given back when dropped.
+struct RunSlot(Arc<AtomicUsize>);
 
 impl RunSlot {
     fn take(shared: &Arc<Shared>) -> Option<Self> {
@@ -678,26 +678,20 @@ impl Drop for Abandon {
     }
 }
 
-/// Both routes use the same execution slots and authorize under the store lock.
-/// `/jobs/start` transfers the slot to a worker before returning its ID. A synchronous
-/// `/run` belongs to the request, so disconnecting stops it and locking withholds output.
+/// Both routes authorize under the store lock. The registry limits jobs independently
+/// of one-shot runs. A synchronous `/run` belongs to the request, so disconnecting stops
+/// it and locking withholds output.
 async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
     if request.agent_token.is_none() {
         return Reply::error(403, "An enrolled, active agent token is required");
     }
-    let Some(slot) = RunSlot::take(&shared) else {
-        return Reply::error(
-            429,
-            "Four commands are already running; try again when one finishes",
-        );
-    };
     let s = shared.clone();
     if request.target == "/jobs/start" {
         let reply = tokio::task::spawn_blocking(move || {
             s.with_store(|store| {
                 request.grants = s.access.live(store.lock_count());
                 s.jobs
-                    .start(store, &request, slot)
+                    .start(store, &request)
                     .map(Reply::ok)
                     .unwrap_or_else(|reply| reply)
             })
@@ -709,6 +703,12 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         }
         return reply;
     }
+    let Some(slot) = RunSlot::take(&shared) else {
+        return Reply::error(
+            429,
+            format!("All {MAX_RUNS} one-shot run slots are in use. Try again when a run finishes."),
+        );
+    };
     let plan = tokio::task::spawn_blocking(move || {
         s.with_store(|store| {
             let locks = store.lock_count();
@@ -757,6 +757,9 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         );
     }
     match out {
+        Ok(Ok(c)) if c.stopped => {
+            Reply::error(500, "The command stopped because its watchdog exited")
+        }
         Ok(Ok(c)) => Reply::ok(serde_json::json!({
             "project": project,
             "exitCode": c.exit_code,
