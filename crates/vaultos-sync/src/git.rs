@@ -608,6 +608,29 @@ impl GitRepo {
         let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
             return Remote::fail("GIT_HISTORY_DIVERGED", "no branch or remote");
         };
+        // Replaying even a cleanly merging new file across a scope change
+        // would publish ciphertext encrypted for the old set in Git history.
+        // Every scope rotation also changes the marker, even on empty projects.
+        let upstream = format!("{remote}/{branch}");
+        let base = self.git(&["merge-base", "HEAD", &upstream]);
+        if !base.ok
+            || [&upstream[..], "HEAD"].iter().any(|tip| {
+                !self
+                    .git(&[
+                        "diff",
+                        "--quiet",
+                        &base.out,
+                        tip,
+                        "--",
+                        super::MARKER,
+                        "recipients.txt",
+                    ])
+                    .ok
+            })
+        {
+            return Remote::fail("GIT_HISTORY_DIVERGED",
+                "Cannot rebase across a sync format, scope or recipient change. Preserve local edits and review docs/SYNC.md");
+        }
         // Git refuses to rebase over uncommitted changes to tracked files. That is a dirty
         // checkout, not diverged history, and is reported as one.
         let tracked = self.git(&["status", "--porcelain=v1", "--untracked-files=no"]);

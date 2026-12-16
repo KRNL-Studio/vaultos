@@ -28,7 +28,7 @@ For actual replacement, quit all processes owning that **preview** directory, pr
 
 VaultOS 0.3 stores vaults in format v4. It opens a vault from 0.2 or an earlier preview (format v3) only to upgrade it, and only when you ask: the app shows **Upgrade this vault** on the unlock screen, and `vaultos upgrade` does the same from a terminal. The upgrade checks the new file against the old one before replacing anything and keeps the old file as `backups/vault-v3-<time>-<hash>.enc`. It is one-way: 0.2 cannot open the upgraded vault. Test it on a copy in a new `VAULTOS_DATA_DIR` first.
 
-Projects, agents and their grants, approvals, settings and history carry over; agent tokens keep working. Sync does not: 0.3 uses sync format 2, so set up a new, empty sync repository afterwards ([sync guide](SYNC.md)). A password 0.2 remembered in the Keychain was stored by a different program, so macOS may ask once before 0.3 reads it. An always-on service installed for 0.2 runs the old Node backend: uninstall it and install the 0.3 one ([agent setup](AGENTS.md#background-access)).
+Projects, agents and their grants, approvals, settings and history carry over; agent tokens keep working. Sync does not: this build uses sync format 3, so set up a new, empty sync repository afterwards ([sync guide](SYNC.md)). A password 0.2 remembered in the Keychain was stored by a different program, so macOS may ask once before 0.3 reads it. An always-on service installed for 0.2 runs the old Node backend: uninstall it and install the 0.3 one ([agent setup](AGENTS.md#background-access)).
 
 After upgrading:
 

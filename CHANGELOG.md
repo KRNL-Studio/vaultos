@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Sync format 3 adds per-project device lists. Projects default to all paired devices. Use `vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS` in the human CLI. Restrict Logins and other private projects before pairing a server. Previously shared data cannot be recalled. [Upgrade all clients and run `vaultos sync migrate` once](docs/SYNC.md#upgrade-from-sync-format-2) for an existing format 2 group.
+
 - Agents: `vaultos-agent exec PROJECT [--keys A,B] -- COMMAND` runs a command with a project's approved values in its environment only, with the inject scope: no file is left behind and its output is masked. `--file KEY[=VAR]` gives a key to tools that only read files (an App Store Connect `.p8`) as a 0600 file whose path is in VAR, removed when the command ends.
 - Agents: `vaultos-agent inject PROJECT --temp` writes to the VaultOS secrets folder, `~/Library/Caches/VaultOS-Preview/secrets` on macOS, and the owner removes the file after `--ttl-minutes` (default 10). `inject PROJECT FILE` is unchanged; the docs now point to `exec` instead of injecting a file and sourcing it.
 

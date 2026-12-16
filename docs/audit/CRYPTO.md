@@ -147,21 +147,27 @@ the authenticator data followed by the SHA-256 of the client data. A test in
 with WebCrypto, and python-fido2's relying party server accepted a registration and an
 assertion during development.
 
-## Sync format 2
+## Sync format 3
 
 Each device keeps an age X25519 identity and an Ed25519 seed in the sealed vault metadata, and
 pins the other devices' public keys there. Every record and tombstone in the Git remote is
-age-encrypted to all trusted devices' recipients; the plaintext is canonical JSON. Machine files
+age-encrypted to its project's pinned recipients (all by default); the plaintext is canonical JSON. Machine files
 (each device's id, label and public keys), `recipients.txt`, manifests and heartbeats are in the
 clear; machine files are trusted only after their fingerprints are compared out of band.
-Each push signs a manifest (Ed25519 over `"vaultos/v4/sync-manifest"` ‖ 0x00 ‖ canonical JSON
+Each push signs a manifest (Ed25519 over `"vaultos/v4/sync-manifest/3"` ‖ 0x00 ‖ canonical JSON
 naming every file and its hash) and a heartbeat (`"vaultos/v4/sync-heartbeat"` ‖ 0x00 ‖ …), and
 a pull verifies them against the pins before applying anything. Manifests sign ciphertext
 digests, so the remote learns no hash of a value; an older ciphertext restored from Git
 history is refused (`ROLLBACK`) once a manifest has seen the push that replaced it. The
 remote's host can withhold pushes, but not forge or alter one. The local `sync-index.json` keys
 record hashes with HMAC-SHA256 under HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`), so
-it holds no plain hash of a value. The code is in `crates/vaultos-sync/src/lib.rs`; see
+it holds no plain hash of a value. During migration, frozen format 2 manifests retain the old
+`vaultos/v4/sync-manifest` prefix. Format 3 entries include a project tag (SHA-256 of
+`project:<id>`) and the
+controller's last policy-change counter (zero before any policy). The controller must be
+a member. Its signed manifest defines the set, and peer manifests and the MACed index
+witness that policy. A changed set requires fresh age encryption of records and tombstones.
+See `crates/vaultos-sync/src/lib.rs`, `scope.rs` and
 [the sync guide](../SYNC.md).
 
 ## Format v3 (read once, to upgrade)

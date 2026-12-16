@@ -259,10 +259,15 @@ enum SyncCommand {
     /// Trust another device's identity file (its machines/<id>.json, or `sync identity`
     /// output) once its fingerprint matches what that device shows
     Trust { file: PathBuf },
+    /// Show or change which devices can read and write a project
+    #[command(subcommand)]
+    Scope(ScopeCommand),
+    /// Upgrade a verified sync format 2 repository after updating all devices
+    Migrate,
     /// The devices this vault trusts, with their ids, and the ones removed from sync
     Devices,
     /// Remove a device from sync (a lost or retired one), or confirm a removal another
-    /// device made: it stops being a recipient and every record is encrypted again
+    /// device made. Remove it from explicit project lists first
     Untrust {
         /// The device's id, from `sync devices`
         id: String,
@@ -287,6 +292,19 @@ enum SyncCommand {
         /// Seconds between rounds, 30 to 86400 (default 120)
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(30..=86_400))]
         interval: Option<u64>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ScopeCommand {
+    /// Show the project's policy in this checkout
+    Show { project: String },
+    /// Re-encrypt this project's synced files and push the new policy
+    Set {
+        project: String,
+        /// Comma-separated paired device ids or labels (include this device), or all
+        #[arg(long, value_delimiter = ',', required = true)]
+        devices: Vec<String>,
     },
 }
 
@@ -1137,6 +1155,19 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             );
             let _ = store.audit("sync_trust", &detail, HUMAN);
             emit(&trusted)
+        }
+        SyncCommand::Scope(ScopeCommand::Show { project }) => {
+            emit(&engine.scope_show(store, &project)?)
+        }
+        SyncCommand::Scope(ScopeCommand::Set { project, devices }) => {
+            let pushed = engine.scope_set(store, &project, &devices)?;
+            emit(&pushed)?;
+            exit(pushed["delivered"] == json!(true))
+        }
+        SyncCommand::Migrate => {
+            let pushed = engine.migrate(store)?;
+            emit(&pushed)?;
+            exit(pushed["delivered"] == json!(true))
         }
         SyncCommand::Devices => emit(&engine.devices(store)?),
         SyncCommand::Untrust { id } => {

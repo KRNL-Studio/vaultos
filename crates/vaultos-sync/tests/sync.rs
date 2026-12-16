@@ -1056,3 +1056,38 @@ fn removing_the_device_that_signed_an_earlier_removal_keeps_that_removal() {
     assert!(wrote.reencrypted_for_new_recipients);
     assert!(b.sync.verify_manifests(&b.store, false).unwrap().is_empty());
 }
+
+#[test]
+fn scoped_removal_requires_narrowing_and_accepts_confirmation_from_a_lagging_peer() {
+    let (_root, _repo, mut a, mut b, mut c) = trio();
+    let (aid, bid, cid) = (id_of(&a), id_of(&b), id_of(&c));
+    a.set("Project", "FIRST", "synthetic");
+    a.push();
+    a.sync
+        .scope_set(
+            &mut a.store,
+            "Project",
+            &[aid.clone(), bid.clone(), cid.clone()],
+        )
+        .expect("initial list");
+    b.pull();
+    c.pull();
+    c.set("Project", "SECOND", "synthetic-change");
+    c.push();
+    a.pull();
+    assert!(b.sync.untrust(&mut b.store, &aid).is_err());
+    assert!(a.sync.untrust(&mut a.store, &cid).is_err());
+    a.sync
+        .scope_set(&mut a.store, "Project", &[aid, bid])
+        .expect("narrow");
+    a.sync.untrust(&mut a.store, &cid).expect("remove");
+    a.push();
+    b.sync
+        .untrust(&mut b.store, &cid)
+        .expect("confirm without intervening pull");
+    b.pull();
+    assert_eq!(b.value("Project", "SECOND"), "synthetic-change");
+    b.push();
+    assert!(c.sync.pull(&mut c.store, true, false).is_err());
+    assert_eq!(a.fingerprint(), b.fingerprint());
+}

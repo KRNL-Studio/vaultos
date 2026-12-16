@@ -6091,6 +6091,7 @@ dependencies = [
 name = "vaultos-cli"
 version = "0.3.0-preview.5"
 dependencies = [
+ "age",
  "clap",
  "rpassword",
  "serde",

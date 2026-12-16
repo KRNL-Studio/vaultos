@@ -190,7 +190,9 @@ MCP default. Do not use it for routine enrolled-agent injection.
 Sync is a separate opt-in task. Read
 [the sync guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/SYNC.md) first.
 It needs Git, a dedicated private sync repository, and verified peer signing
-identities. Whole peers are trusted; sync is not per-project agent access control.
+identities. Project device lists default to all paired devices, including future ones.
+The human should restrict private projects (including Logins) before pairing
+a server. Device membership and local agent grants are independent.
 The sync index (replay state) needs encrypted backup. Do not automatically trust
 peers, push data, or accept conflicts while installing or connecting MCP.
 
@@ -199,10 +201,14 @@ pure read. `sync plan` previews the local checkout. A successful push means Git
 received data, not that another machine applied it. Resolve the guide's trust and
 conflict checks before describing devices as synchronized.
 
-VaultOS 0.3 uses sync format 2 (in Settings → Sync, or `vaultos sync
+This build uses sync format 3 (in Settings → Sync, or `vaultos sync
 init|identity|trust|devices|untrust|status|push|pull|plan|accept-conflicts|auto|now`),
 which keeps the device's sync keys inside the vault and needs no `age` binary. It
-refuses an 0.2 (format 1) repository; moving means a new, empty repository.
+refuses format 1 repositories. For format 2, the human pauses sync on all
+devices, updates them all and runs `vaultos sync migrate` once. The human uses
+`vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS`.
+Only the first policy signer can change a project's list. Past access cannot
+be undone. Never change membership or migrate as part of agent setup.
 
 Removing a device (`vaultos sync untrust DEVICE_ID`, ids from `vaultos sync
 devices`) is the human's decision. Each other device stops syncing until the human
