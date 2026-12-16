@@ -1,6 +1,6 @@
 //! The human CLI's operations, shared by the offline owner and the authenticated
 //! /human/admin handler. No caller-supplied actor, token path or arbitrary store calls.
-use crate::agents::{Enrollment, Selection, Wildcards};
+use crate::agents::{AccessReview, Enrollment, Selection, Wildcards};
 use crate::model::HUMAN;
 use crate::{Error, Fields, Result, SecretString, Store};
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,11 @@ pub struct Request {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum Admin {
     Projects,
     Project {
@@ -69,7 +73,26 @@ pub enum Admin {
         project: String,
         key: String,
     },
+    ImportEnv {
+        project: String,
+        #[serde(with = "secret")]
+        contents: SecretString,
+        overwrite: bool,
+        dry_run: bool,
+    },
     Agents,
+    Connect {
+        name: String,
+        projects: Vec<String>,
+        #[serde(default, with = "secret")]
+        token: SecretString,
+        dry_run: bool,
+    },
+    AccessRequests,
+    DecideAccess {
+        reviews: Vec<AccessReview>,
+        approve: bool,
+    },
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -103,7 +126,10 @@ impl Admin {
                 | Self::Project { .. }
                 | Self::Keys { .. }
                 | Self::Show { .. }
+                | Self::ImportEnv { dry_run: true, .. }
                 | Self::Agents
+                | Self::Connect { dry_run: true, .. }
+                | Self::AccessRequests
                 | Self::Pending
         )
     }
@@ -111,6 +137,11 @@ impl Admin {
     /// Called only after human authorization, while holding the store. Enrollment
     /// returns a one-time token for the CLI to take out before printing the summary.
     pub fn execute(self, store: &mut Store) -> Result<Value> {
+        self.execute_for_owner(store, false)
+    }
+
+    /// The owner chooses the enrollment policy. It is never a wire field.
+    pub fn execute_for_owner(self, store: &mut Store, desktop: bool) -> Result<Value> {
         let project_result = |(id, name): (String, String)| json!({ "id": id, "name": name });
         let missing = || Error::not_found("secret not found");
         Ok(match self {
@@ -174,8 +205,53 @@ impl Admin {
             Self::Remove { project, key } => {
                 json!({ "project": project, "removed": store.delete_item(&project, &key, HUMAN)? })
             }
+            Self::ImportEnv {
+                project,
+                contents,
+                overwrite,
+                dry_run,
+            } => {
+                let import = crate::env::EnvImport::parse(&contents)?;
+                let preview = import.preview(store, &project)?;
+                let mut result = json!(preview);
+                let save = !dry_run && (overwrite || preview.overwritten_keys.is_empty());
+                if save {
+                    import.apply(store, &preview)?;
+                }
+                result["imported"] = json!(save);
+                result
+            }
             Self::Agents => json!(store.list_agents()?),
+            Self::Connect {
+                name,
+                projects,
+                token,
+                dry_run,
+            } => {
+                let (connection, issued) =
+                    store.connect_agent(&name, &projects, &token, dry_run, desktop)?;
+                let mut out = json!(connection);
+                if let Some(token) = issued {
+                    out["token"] = json!(token.expose());
+                }
+                out
+            }
+            Self::AccessRequests => json!(store.access_requests()?),
+            Self::DecideAccess { reviews, approve } => {
+                if desktop && approve && reviews.iter().any(|r| r.enrollment) {
+                    return Err(Error::forbidden(
+                        "Review new enrollments in the VaultOS desktop Projects screen.",
+                    ));
+                }
+                store.decide_access(&reviews, approve, VIA)?;
+                json!({ "approved": approve, "requests": reviews })
+            }
             Self::Enroll(request) => {
+                if desktop {
+                    return Err(Error::forbidden(
+                        "Request enrollment through desktop approval",
+                    ));
+                }
                 let plan = store.prepare_enrollment(&request)?;
                 let (issued, summary) = store.issue_enrollment(&plan, VIA)?;
                 let mut out = json!(summary);
@@ -267,6 +343,17 @@ mod tests {
         assert!(request.command.changes_store());
         assert!(!format!("{request:?}").contains("test-"));
         assert!(serde_json::to_value(request)? == body);
+        for command in [
+            json!({"importEnv": {"project": "P", "contents": "KEY=test-value",
+                "dryRun": true, "overwrite": false}}),
+            json!({"connect": {"name": "tool", "projects": ["P"],
+                "token": "test-token", "dryRun": true}}),
+        ] {
+            let preview: Admin = serde_json::from_value(command.clone())?;
+            assert!(!preview.changes_store());
+            assert!(!format!("{preview:?}").contains("test-"));
+            assert!(serde_json::to_value(preview)? == command);
+        }
         for invalid in [
             json!({"password": "p", "command": "unlock"}),
             json!({"password": "p", "command": "projects", "approved": true}),

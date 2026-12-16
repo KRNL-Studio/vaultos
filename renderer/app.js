@@ -522,13 +522,17 @@ async function renderProjects() {
     }
     scroll.appendChild(tools);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Projects</h1><span class="label">${projects.length}</span></div>`));
+    const reviews = el('<div class="access-reviews"></div>');
+    scroll.appendChild(reviews);
+    await refreshAccessReviews(reviews);
+    if (revision !== renderVersion) return;
     const pending = await window.vault.pending();
     if (revision !== renderVersion) return;
     if (pending.length) {
         const banner = el(`<div class="secret card attn">\n      <div class="head"><span class="key">${pending.length} key${pending.length === 1 ? "" : "s"} awaiting your approval</span></div>\n      <div class="note">Added by an agent. Held back from .env until you approve.</div>\n      <div class="actions"></div></div>`);
         const acts = banner.querySelector(".actions");
-        for (const pd of pending.slice(0, 6)) {
-            const b = el(`<button class="iconbtn">${esc(pd.project)}/${esc(pd.key)}</button>`);
+        for (const pd of pending) {
+            const b = el(`<button class="iconbtn">${esc(pd.ownerName || agentLabel(pd.owner))} · ${esc(pd.project)}/${esc(pd.key)}</button>`);
             b.onclick = () => {
                 view = {
                     name: "project",
@@ -552,10 +556,9 @@ async function renderProjects() {
             }
             approveAll.disabled = true;
             try {
-                await human("approveInjectAll", pending.map(pd => ({
-                    project: pd.project,
-                    key: pd.key
-                })));
+                await human("approveInjectAll", pending);
+            } catch (e) {
+                announce(cleanError(e));
             } finally {
                 render();
             }
@@ -814,6 +817,18 @@ async function renderProject() {
             exp.classList.remove("copied");
         }, 2e3);
     };
+    const dotenv = el('<button class="btn ghost" title="Review new and existing keys from a .env file">Import .env…</button>');
+    dotenv.onclick = async () => {
+        dotenv.disabled = true;
+        try {
+            if (await importEnvInto(project, importStatus) && revision === renderVersion) {
+                view.importResult = importStatus.textContent;
+                render();
+            }
+        } finally {
+            dotenv.disabled = false;
+        }
+    };
     const imp = el(`<button class="btn ghost" title="Import from 1Password, Bitwarden or a CSV file">Import…</button>`);
     imp.onclick = async () => {
         if (await importInto(project, importStatus) && revision === renderVersion) {
@@ -827,6 +842,7 @@ async function renderProject() {
     };
     actionRow.appendChild(add);
     actionRow.appendChild(exp);
+    actionRow.appendChild(dotenv);
     actionRow.appendChild(imp);
     if (archivedCount || view.showArchived) {
         const arch = el(`<button class="btn ghost"></button>`);
@@ -843,6 +859,10 @@ async function renderProject() {
     }
     scroll.appendChild(actionRow);
     const importStatus = el(`<div class="note import-status" role="status" style="margin:-4px 2px 8px"></div>`);
+    if (view.importResult) {
+        importStatus.textContent = view.importResult;
+        delete view.importResult;
+    }
     scroll.appendChild(importStatus);
     const expErr = el(`<div class="err" style="margin-top:-8px"></div>`);
     scroll.appendChild(expErr);
@@ -953,7 +973,7 @@ async function renderProject() {
             };
             if (revision !== renderVersion) return;
             ownActions.push(adoptBtn);
-        } else if (AGENTS.length) {
+        } else if (AGENTS.some(a => !a.revoked && !a.awaitingEnrollment)) {
             const dlg = el(`<button class="iconbtn" title="Let an agent manage this key">${(s.editableBy || []).length ? "Delegation…" : "Delegate…"}</button>`);
             dlg.onclick = () => {
                 view = {
@@ -1463,7 +1483,7 @@ async function renderSettings() {
     scroll.appendChild(shortcutField);
     scroll.appendChild(shortcutNote);
     const atLogin = desktopBox(mac ? "Open at login, locked in the menu bar" : "Open at login, locked in the tray", dp.launchAtLogin, !dp.loginItemSupported);
-    const notifyApprovals = desktopBox("Notify me when an agent's key is waiting for approval", dp.notifyApprovals);
+    const notifyApprovals = desktopBox("Notify me when an agent requests access or adds a key", dp.notifyApprovals);
     const notifyExpiry = desktopBox("Notify me about keys that expire within 7 days", dp.notifyExpiry);
     scroll.appendChild(el(`<p class="note">Notifications never include key names, because they can appear on the lock screen.</p>`));
     scroll = panel(page, "Updates", {
@@ -1768,6 +1788,10 @@ async function renderAgents() {
     const scroll = el(`<div class="scroll"></div>`);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Agents</h1></div>`));
     scroll.appendChild(el(`<div class="note" style="margin:0 2px 14px">Any AI tool can be enrolled: Claude Code, Codex, Cursor, a script. Each gets its own token and its own scopes. Approve specific projects and folders. Agents can add keys only with the add scope; editing your keys also requires delegation and its matching scope.</div>`));
+    const reviews = el('<div class="access-reviews"></div>');
+    scroll.appendChild(reviews);
+    await refreshAccessReviews(reviews);
+    if (revision !== renderVersion) return;
     const list = await window.vault.agents();
     if (revision !== renderVersion) return;
     const allScopes = await window.vault.allScopes();
@@ -1775,6 +1799,7 @@ async function renderAgents() {
     const grants = await window.vault.accessGrants();
     if (revision !== renderVersion) return;
     for (const a of list) {
+        if (a.awaitingEnrollment) continue;
         const card = el(`<div class="secret card">\n      <div class="head"><span class="key">${esc(a.name)}</span><span class="pname">${a.revoked ? "revoked" : "active"}</span></div>\n      <div class="badges">${a.scopes.map(x => `<span class="badge ${x === "reveal" ? "exp-amber" : "perm"}">${esc(x)}</span>`).join("")}${a.allProjects ? `<span class="badge allaccess">all projects</span>` : ""}${a.anyRoot ? `<span class="badge allaccess">any folder</span>` : ""}</div>\n      ${(a.runCommands || []).length ? `<div class="note">Runs with secrets: ${a.runCommands.map(c => `<span class="mono">${esc(c)}</span>`).join(", ")}</div>` : ""}<div class="note"><span class="mono">${esc(a.ref)}</span> · enrolled ${esc((a.enrolledAt || "").slice(0, 10))}${a.lastSeenAt ? ` · last seen ${esc(a.lastSeenAt.slice(0, 16).replace("T", " "))}` : " · never used"}</div>\n      <div class="val" data-tok style="display:none"></div>\n      <div class="actions"></div></div>`);
         const actions = card.querySelector(".actions");
         const tok = card.querySelector("[data-tok]");
@@ -1923,9 +1948,9 @@ async function renderDelegate() {
     const s = all.find(x => x.key === secret) || {
         editableBy: []
     };
-    const agents = await window.vault.agents();
+    const agents = (await window.vault.agents()).filter(a => !a.revoked && !a.awaitingEnrollment);
     if (revision !== renderVersion) return;
-    for (const a of agents.filter(x => !x.revoked)) {
+    for (const a of agents) {
         const on = (s.editableBy || []).includes(a.ref);
         const row = el(`<div class="secret card"><div class="head"><span class="key">${esc(a.name)}</span><span class="pname">${on ? "may edit this key" : "read only"}</span></div><div class="actions"></div></div>`);
         const btn = el(`<button class="iconbtn ${on ? "danger" : ""}">${on ? "Remove" : "Delegate"}</button>`);
@@ -2281,6 +2306,8 @@ async function accessPicker(parent, current = {}) {
 }
 
 window.addEventListener("focus", async () => {
+    const reviews = document.querySelector(".access-reviews");
+    if (reviews && !document.querySelector(".modal")) await refreshAccessReviews(reviews);
     if (view.name !== "unlock") return;
     const t = (await window.vault.state()).touchId;
     if (t && view.name === "unlock" && (t.ready !== TOUCH_ID.ready || t.enabled !== TOUCH_ID.enabled)) render();

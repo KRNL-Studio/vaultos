@@ -39,6 +39,49 @@ fn value(s: &mut Store, key: &str) -> String {
         .to_owned()
 }
 
+#[test]
+fn env_review_is_names_only_and_rechecks_the_project_and_item_versions() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = new_store(d.path());
+    let project = "Example App";
+    s.set_item(project, &field("EXISTING", "first"), "human")
+        .unwrap();
+    let data =
+        vaultos_core::env::EnvImport::parse(&pw("NEW_KEY=synthetic-one\nEXISTING=synthetic-two\n"))
+            .unwrap();
+    let review = data.preview(&s, project).unwrap();
+    assert_eq!(review.new_keys, ["NEW_KEY"]);
+    assert_eq!(review.overwritten_keys, ["EXISTING"]);
+    assert!(!format!("{data:?}").contains("synthetic-"));
+    let shown = serde_json::to_string(&review).unwrap();
+    assert!(!shown.contains("synthetic-"));
+    assert!(!shown.contains("versions"));
+
+    s.set_item(project, &field("EXISTING", "changed"), "human")
+        .unwrap();
+    assert!(matches!(
+        data.apply(&mut s, &review),
+        Err(Error::Conflict(_))
+    ));
+    assert!(s.find_item(project, "NEW_KEY").unwrap().is_none());
+    assert!(value(&mut s, "EXISTING") == "changed");
+
+    let review = data.preview(&s, project).unwrap();
+    s.set_item(project, &field("NEW_KEY", "added"), "human")
+        .unwrap();
+    assert!(matches!(
+        data.apply(&mut s, &review),
+        Err(Error::Conflict(_))
+    ));
+    assert!(value(&mut s, "NEW_KEY") == "added");
+    assert!(value(&mut s, "EXISTING") == "changed");
+    let review = data.preview(&s, project).unwrap();
+    assert_eq!(review.overwritten_keys, ["NEW_KEY", "EXISTING"]);
+    data.apply(&mut s, &review).unwrap();
+    assert!(value(&mut s, "NEW_KEY") == "synthetic-one");
+    assert!(value(&mut s, "EXISTING") == "synthetic-two");
+}
+
 fn edit_file(dir: &Path, f: impl FnOnce(&mut Value)) {
     let path = dir.join("vault.enc");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

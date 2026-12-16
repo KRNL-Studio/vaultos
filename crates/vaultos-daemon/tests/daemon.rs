@@ -380,6 +380,10 @@ fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_head
     for command in [
         json!("projects"),
         json!("agents"),
+        json!("accessRequests"),
+        json!({"connect":{"name":"worker","projects":["Example App"],"dryRun":false}}),
+        json!({"decideAccess":{"reviews":[],"approve":true}}),
+        json!({"importEnv":{"project":"Example App","contents":"K=test","dryRun":false,"overwrite":true}}),
         change.clone(),
         json!({"enroll":{"name":"Other"}}),
         json!({"grant":{"name":"Test Agent","projects":"all"}}),

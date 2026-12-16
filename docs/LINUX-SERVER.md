@@ -77,31 +77,35 @@ if the start limit was reached.
 up after logout. Host policy may require administrator approval. Neither option
 remembers a password.
 
-Once the service is unlocked, the human can add a test key and enroll an
-agent. Each command asks for the master password and any required Secret Key.
-The prompts hide the password and test value. Enrollment saves a private token.
-Use explicit project grants. Add a folder grant only if the agent needs to write
-to a project folder.
+Once the service is unlocked, the human can add a test key and connect Codex
+or Claude Code. Each command asks for the master password and any required
+Secret Key. Run `connect` under the account that runs the coding tool.
 
 ```sh
 vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll worker --projects "Example App" --scopes read,inject
+vaultos connect codex --project "Example App"   # or connect claude
+vaultos requests
+vaultos approve --all                           # review the agents and projects
 ```
 
-Use `vaultos agents grant` to change access while the service runs. The new
-grants apply on the next request. Verify the owner and agent without printing a value.
+`connect` configures MCP and the shell client with a private token file. Use
+`--dry-run` to preview the edits. For a subset of agents, use `vaultos approve ID1 ID2`.
+A folder grant is separate. Use `vaultos agents grant` to change permissions
+while the service runs. Verify the owner and agent without printing a value.
 
 ```sh
 vaultos status --json
 vaultos status --check
-export VAULTOS_AGENT=worker
+export VAULTOS_AGENT=codex
 vaultos-agent whoami
 vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAMPLE_API_KEY"'
 ```
 
-For MCP, configure the absolute path to `~/.local/bin/vaultos-mcp` and set
-`VAULTOS_AGENT=worker` in its environment. Follow [agent setup](AGENTS.md)
-for custom tokens, grants and the optional temporary file used by `exec --file`.
+Restart the coding tool after connection. To import an existing env file
+while the owner runs, preview the key names with
+`vaultos import "Example App" /absolute/project/.env --dry-run`. Remove
+`--dry-run` to import. Replacements require `--overwrite`. Follow
+[agent setup](AGENTS.md) for other clients, grants and `exec --file`.
 
 ### Alternatives when user credentials are unavailable
 

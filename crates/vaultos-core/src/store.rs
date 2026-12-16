@@ -188,8 +188,8 @@ pub struct Exported {
     pub fields: Vec<(String, SecretString)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pending {
     pub project: String,
     pub key: String,

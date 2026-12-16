@@ -27,9 +27,12 @@ pub struct Decision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Approved {
     pub project: String,
     pub key: String,
+    pub owner: String,
+    pub owner_name: Option<String>,
 }
 
 fn is_hash(s: &str) -> bool {
@@ -112,6 +115,8 @@ impl Store {
                 out.push(Approved {
                     project: d.project,
                     key: d.key,
+                    owner: item.owner,
+                    owner_name: item.owner_name,
                 });
             }
             Ok(out)

@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
+mod connection;
+pub use connection::{AccessReview, Connection};
+
 pub const ALL_SCOPES: [&str; 8] = [
     "read",
     "add",
@@ -53,6 +56,9 @@ pub struct Agent {
     /// and optionally its first arguments ("npm test").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_commands: Vec<String>,
+    /// Local, encrypted requests. These are deliberately separate from projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_access: Option<connection::PendingAccess>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -102,6 +108,8 @@ pub struct Summary {
     pub all_projects: bool,
     pub any_root: bool,
     pub run_commands: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_enrollment: bool,
 }
 
 /// A new or reissued token. It is shown once, to be written to a private file.
@@ -236,6 +244,7 @@ impl Store {
             .into_iter()
             .map(|a| Summary {
                 reference: a.reference(),
+                awaiting_enrollment: a.awaiting_enrollment(),
                 revoked: a.revoked_at.is_some(),
                 id: a.id,
                 name: a.name,
@@ -458,6 +467,7 @@ impl Store {
             last_seen_at: None,
             revoked_at: None,
             run_commands: Vec::new(),
+            pending_access: None,
             extra: Map::new(),
         };
         let issued = Issued {
@@ -475,6 +485,14 @@ impl Store {
         let mut all = self.agent_records()?;
         let a = all.iter_mut().find(|a| a.id == id).ok_or_else(not_found)?;
         let r = f(a);
+        // A new desktop connection may be revoked or explicitly reissued,
+        // but cannot acquire unreviewed grants before its token is activated.
+        if a.awaiting_enrollment() {
+            return Err(Error::Conflict(
+                "Review the pending enrollment first".into(),
+            ));
+        }
+        a.refresh_request();
         self.save_agents(&all)?;
         Ok(r)
     }
@@ -511,6 +529,7 @@ impl Store {
         let token = new_token();
         let hash = token_hash(token.expose());
         self.change_agent(id, |a| {
+            a.pending_access = None;
             a.token_hash = hash;
             a.revoked_at = None;
             Issued {
@@ -532,7 +551,10 @@ impl Store {
     }
 
     pub fn revoke_agent(&mut self, id: &str) -> Result<()> {
-        self.change_agent(id, |a| a.revoked_at = Some(now_iso()))
+        self.change_agent(id, |a| {
+            a.pending_access = None;
+            a.revoked_at = Some(now_iso());
+        })
     }
 
     /// The active agent holding `token`, comparing hashes in constant time.
@@ -545,7 +567,7 @@ impl Store {
             .agent_records()?
             .into_iter()
             .find(|a| ct_eq(a.token_hash.as_bytes(), h.as_bytes()))
-            .filter(|a| a.revoked_at.is_none()))
+            .filter(|a| a.revoked_at.is_none() && !a.awaiting_enrollment()))
     }
 }
 

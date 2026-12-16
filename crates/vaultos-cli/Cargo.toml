@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
+# Preserve unrelated Codex settings and comments when registering VaultOS.
+toml_edit = "0.25"
 vaultos-client = { path = "../vaultos-client" }
 vaultos-core = { path = "../vaultos-core" }
 vaultos-sync = { path = "../vaultos-sync" }

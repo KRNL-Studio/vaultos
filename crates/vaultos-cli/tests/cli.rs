@@ -1654,3 +1654,6 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
     assert_eq!(env.admin(&["remove", "Next", "NEW"]).code, 0);
     assert_eq!(env.admin(&["keys", "Next"]).json(), json!([]));
 }
+
+#[path = "cli/onboarding.rs"]
+mod onboarding;

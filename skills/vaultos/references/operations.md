@@ -42,6 +42,11 @@ enroll agents, change grants, approve pending records and revoke access in the
 desktop or through the human CLI. Delegation, adoption, settings and history
 undo remain human operations. MCP tools cannot self-approve access.
 
+For Claude Code or Codex, follow [the connect workflow](setup.md#connect-claude-code-or-codex).
+The human can repeat `vaultos connect TOOL --project P` to request more projects.
+Check `whoami` again after approval. These permanent requests are separate
+from temporary `request_access` grants and pending keys.
+
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
 Import creates its project only with `createProject: true` and only when no project of that name exists; an existing unapproved project stays refused. Inspect its `keys` and `refused` results;
@@ -186,11 +191,19 @@ rotate automatically. The human uses the CLI's hidden local password prompt;
 do not put real passwords into chat, tool arguments, or shell pipelines.
 
 With an unlocked headless owner, the human can use `projects`, `project`,
-`keys`, `show`, `add`, `edit`, `remove`, `agents` and `pending` without stopping service.
+`keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
+`approve`, `deny` and `pending` without stopping service.
 Each command requires the master password and any Secret Key, which only the
 human supplies. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
 the password with `rotate-password` still require exclusive access.
+
+For a human import, use **Import .env…** in the desktop project or have the
+human preview `vaultos import PROJECT /absolute/project/.env --dry-run`.
+Review `newKeys` and `overwrittenKeys`. Remove `--dry-run` to save new keys.
+If any key exists, the CLI saves nothing unless the human adds `--overwrite`.
+The file must be regular UTF-8 text up to 1 MiB. Never display the contents.
+Agent `import_env` still requires the appropriate scope, project and folder.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.
 In particular, CLI `inject` replaces the destination (`merge: false`), unlike the

@@ -275,8 +275,11 @@ fn tray_menu(
     if pending > 0 {
         let s = if pending == 1 { "" } else { "s" };
         m = m.item(
-            &MenuItemBuilder::with_id("pending", format!("{pending} key{s} awaiting approval…"))
-                .build(app)?,
+            &MenuItemBuilder::with_id(
+                "pending",
+                format!("{pending} request{s} awaiting approval…"),
+            )
+            .build(app)?,
         );
     }
     if let Some(line) = sync {
@@ -308,8 +311,8 @@ pub fn refresh_tray(app: &AppHandle) {
     let s = state(app);
     let unlocked = s.store_unlocked();
     let pending = if unlocked {
-        s.with_store(|st| st.pending_approvals())
-            .map_or(0, |p| p.len())
+        s.with_store(|st| Ok(st.pending_approvals()?.len() + st.access_requests()?.len()))
+            .unwrap_or(0)
     } else {
         0
     };
@@ -332,11 +335,11 @@ pub fn refresh_tray(app: &AppHandle) {
     let last = s.last_pending.swap(pending, Ordering::SeqCst);
     if lock(&s.prefs).notify_approvals && pending > last {
         let body = if pending == 1 {
-            "1 key is held back from .env until you approve.".to_owned()
+            "1 request is waiting in Projects.".to_owned()
         } else {
-            format!("{pending} keys are held back from .env until you approve.")
+            format!("{pending} requests are waiting in Projects.")
         };
-        notify(app, "Agent key awaiting approval", &body);
+        notify(app, "Agent approval needed", &body);
     }
 }
 

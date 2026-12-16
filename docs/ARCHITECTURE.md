@@ -30,10 +30,24 @@ Coding client → vaultos-mcp      Shell agent → vaultos-agent      Browser ex
 The [headless Linux service](LINUX-SERVER.md) runs `vaultosd` directly. It starts
 locked by default. With unattended unlock enabled, `unlock.rs` checks for
 manual locks before reading the startup credential. The owner verifies the
-master password and any Secret Key on each `POST /human/admin`. Desktop
+master password and any Secret Key on each `POST /human/admin`. Direct desktop
 enrollment uses a separate review route. `vaultos sync now` asks the owner
 for one round. Other CLI sync commands, including device scoping and migration,
 take the owner lock and open the vault directly.
+
+`vaultos connect` validates the installed helpers and plans user config edits
+in `vaultos-cli/src/bin/vaultos/connection_config.rs`. The CLI alone handles
+local paths, private credentials and backups. `vaultos-core/src/agents/connection.rs`
+stores pending project IDs on the encrypted local agent record. With a desktop
+owner the token hash of a new enrollment stays pending as well. The CLI and
+the main window submit the selected reviews to the same store operation.
+It compares them against current requests before saving any decision.
+
+`vaultos-core/src/env.rs` parses a bounded env import and separates key names
+from values. For a CLI import the owner reviews and saves under one store
+lock. The desktop holds a single parsed import in Rust between the native
+picker and confirmation. `renderer/reviews.js` receives an opaque ID and
+key lists. A changed target, a new preview or a lock invalidates the old review.
 
 ## Desktop
 

@@ -14,8 +14,9 @@ secrets from an agent that can read the filesystem or run arbitrary shell comman
 
 - **Install or connect:** read [references/setup.md](references/setup.md). Identify
   the target host and OS, install mode, app location, data directory, and MCP client.
-  Complete authorized setup; leave password entry, enrollment, and grants to the
-  human in the desktop or the headless CLI. Verify the resulting identity before using secrets.
+  For Claude Code and Codex, guide the human through `vaultos connect` and
+  review of the requested projects. Leave password entry, enrollment and grants
+  to the human. Verify the resulting identity before using secrets.
 - **Use or manage:** read [references/operations.md](references/operations.md).
   Use the enrolled MCP tools for normal operations. It includes scopes, injection
   behavior, troubleshooting, updates, recovery, and optional sync boundaries.
@@ -29,8 +30,8 @@ have a namespace prefix. Discover available tools instead of inventing commands.
 - Preserve existing vault applications, data, client entries, and Keychain items.
   This preview has its own namespace; migration is a separate requested task.
 - Never ask for a master password or enrollment token in chat. The user enters
-  passwords in the desktop or its hidden local CLI prompt, and stores the
-  enrollment token in a private file. Do not read or display that file or internal
+  passwords in the desktop or its hidden local CLI prompt. `vaultos connect` saves
+  the token in a private file. Do not read or display that file or internal
   `daemon.json`; the bridge consumes them itself.
 - Prefer `inject_secrets` with the keys needed for the task. Do not read the output
   file, echo environment values, or use `reveal_secret` merely to verify injection.

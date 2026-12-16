@@ -34,6 +34,9 @@ use vaultos_core::{Error, Store};
 use zeroize::Zeroizing;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+// A human .env import carries at most 1 MiB of text, plus credentials and
+// JSON escaping (up to six bytes per input byte). Agent routes keep MAX_BODY.
+const MAX_ADMIN_BODY: usize = 6 * vaultos_core::env::MAX_ENV_BYTES as usize + 16 * 1024;
 const GUARD_INTERVAL: Duration = Duration::from_secs(10);
 const FAILED_UNLOCK_DELAY: Duration = Duration::from_secs(1);
 /// The longest a connection is served: an agent's command may run for ten minutes.
@@ -496,7 +499,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         let request = match method.as_str() {
             "GET" => None,
             "POST" => {
-                let body = match read_body(req).await {
+                let body = match read_body(req, MAX_ADMIN_BODY).await {
                     Ok(b) => Zeroizing::new(b),
                     Err(r) => return r,
                 };
@@ -547,7 +550,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     let approver = header(&req, "x-vault-approver");
     let browser_key = header(&req, "x-vault-browser-key");
     let browser_origin = header(&req, "x-vault-browser-origin");
-    let body = match read_body(req).await {
+    let body = match read_body(req, MAX_BODY).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -734,10 +737,10 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
     }
 }
 
-async fn read_body(req: hyper::Request<Incoming>) -> Result<Vec<u8>, Reply> {
+async fn read_body(req: hyper::Request<Incoming>, limit: usize) -> Result<Vec<u8>, Reply> {
     let collected = tokio::time::timeout(
         REQUEST_TIMEOUT,
-        Limited::new(req.into_body(), MAX_BODY).collect(),
+        Limited::new(req.into_body(), limit).collect(),
     )
     .await;
     match collected {
@@ -795,15 +798,11 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
-            if desktop && matches!(command, Admin::Enroll(_)) {
-                return Err(Reply::error(
-                    403,
-                    "Request enrollment through desktop approval",
-                ));
-            }
             let changes = command.changes_store();
             let end_access = matches!(command, Admin::Enroll(_) | Admin::Revoke { .. });
-            let result = command.execute(store).map_err(|e| Reply::from_error(&e))?;
+            let result = command
+                .execute_for_owner(store, desktop)
+                .map_err(|e| Reply::from_error(&e))?;
             if end_access {
                 if let Some(id) = result["id"].as_str() {
                     shared.access.end(id, None);

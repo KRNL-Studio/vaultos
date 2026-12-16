@@ -28,7 +28,8 @@ A starting point for an independent review of VaultOS 0.3. VaultOS has not had o
 | Passkeys | Relying party IDs against the browser-reported host, client data built by the owner, the human's choice in the extension's window | `extension/passkeys.js`, `passkey.js`, `background.js`, `vaultos-core/src/webauthn.rs`, `store/passkeys.rs` |
 | SSH clients | The owner's agent socket, per-key approval, signing only | `vaultos-daemon/src/ssh_agent.rs`, `vaultos-core/src/ssh.rs`, `vaultos-cli/src/bin/vaultos-ssh-sign.rs` |
 | The sync remote | age encryption to pinned devices, signed manifests and heartbeats, device scopes and rollback checks | `vaultos-sync/src/lib.rs`, `vaultos-sync/src/scope.rs`, `vaultos-core/src/store/sync.rs` |
-| Imported files | Size limits and a minimal ZIP reader; parsed into a preview without touching the vault | `vaultos-core/src/import.rs` |
+| Human access requests | Owner credentials, pending desktop activation and revalidation of each selected grant before one save | `vaultos-core/src/admin.rs`, `vaultos-core/src/agents/connection.rs`, `vaultos-desktop/src/commands.rs` |
+| Imported files | Size limits, a minimal ZIP reader and previews before changes. Env previews expose only key names and recheck overwrites | `vaultos-core/src/import.rs`, `vaultos-core/src/env.rs`, `vaultos-desktop/src/items.rs` |
 
 ## Suggested focus
 
