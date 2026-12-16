@@ -6,11 +6,39 @@ use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use vaultos_client::{agent_token_path, Client};
+use vaultos_core::admin::JobQuery;
 use vaultos_core::agents::{Enrollment, Selection};
 use vaultos_core::{fs_safe, SecretString};
 use zeroize::Zeroizing;
 
 pub mod exec;
+
+#[derive(Debug, clap::Subcommand)]
+pub enum JobCommand {
+    /// List visible jobs and their states
+    List,
+    /// Check a job's state and exit code
+    Status { job_id: String },
+    /// Read masked output. Pass the last nextOffset to continue
+    Logs {
+        job_id: String,
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+    },
+    /// Stop the job and everything in its process group
+    Stop { job_id: String },
+}
+
+impl From<JobCommand> for JobQuery {
+    fn from(command: JobCommand) -> Self {
+        match command {
+            JobCommand::List => Self::List,
+            JobCommand::Status { job_id } => Self::Status { job_id },
+            JobCommand::Logs { job_id, offset } => Self::Output { job_id, offset },
+            JobCommand::Stop { job_id } => Self::Stop { job_id },
+        }
+    }
+}
 
 /// A failure to report: the message goes to stderr and `code` is the exit status.
 #[derive(Debug)]

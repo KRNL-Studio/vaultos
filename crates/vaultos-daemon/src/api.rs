@@ -6,7 +6,7 @@ use crate::access::Grant;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use vaultos_client::run::Program;
+use vaultos_client::run::{Program, RunMode};
 use vaultos_core::agents::Agent;
 use vaultos_core::env::{self, Format};
 use vaultos_core::model::agent_ref;
@@ -107,7 +107,7 @@ fn missing_scope(name: &str) -> Error {
 }
 
 /// `validation.js` `object`, applied to a request body.
-fn parse_body(req: &Request) -> std::result::Result<Map<String, Value>, Reply> {
+pub(crate) fn parse_body(req: &Request) -> std::result::Result<Map<String, Value>, Reply> {
     if req.body.is_empty() {
         return Ok(Map::new());
     }
@@ -250,7 +250,7 @@ pub(crate) fn ready(store: &mut Store) -> std::result::Result<(), Reply> {
 }
 
 /// The enrolled, active agent whose token the request carries.
-fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<Agent, Reply> {
+pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<Agent, Reply> {
     let token = req.agent_token.as_deref().unwrap_or("");
     match store.authenticate_agent(token) {
         Ok(Some(a)) => {
@@ -566,10 +566,8 @@ fn key_list(body: &Map<String, Value>) -> Result<Option<Vec<String>>> {
     }
 }
 
-pub const RUN_DEFAULT_TIMEOUT: u64 = 120;
-pub const RUN_MAX_TIMEOUT: u64 = 600;
-
-/// What `POST /run` starts once the store is released.
+/// What the owner may start. The grant data lets the owner recheck a job without
+/// keeping an agent token, the command's arguments, or any values in its registry.
 #[derive(Debug)]
 pub struct RunPlan {
     pub program: Program,
@@ -578,13 +576,44 @@ pub struct RunPlan {
     pub held_for_approval: Vec<String>,
     /// Keys left out because their values are too short to mask in the output.
     pub too_short: Vec<String>,
+    pub(crate) grant: RunGrant,
+}
+
+#[derive(Debug)]
+pub(crate) struct RunGrant {
+    pub agent_id: String,
+    pub agent_name: String,
+    token_hash: SecretString,
+    project_id: String,
+    cwd: PathBuf,
+    entry: String,
+    keys: std::collections::HashSet<String>,
+}
+
+impl RunGrant {
+    pub(crate) fn valid(&self, store: &Store, agent: &Agent, grants: &[Grant]) -> bool {
+        agent.id == self.agent_id
+            && agent.revoked_at.is_none()
+            && agent.token_hash == self.token_hash.expose()
+            && agent.run_commands.contains(&self.entry)
+            && (agent.any_root || agent.roots.iter().any(|r| self.cwd.starts_with(r)))
+            && ((agent.has_scope("run") && agent.allowed_project(&self.project_id))
+                || grants
+                    .iter()
+                    .any(|g| g.agent_id == agent.id && g.allows(&self.project_id, "run")))
+            && store.run_keys_approved(&self.project_id, &self.keys)
+    }
 }
 
 /// The run scope, checked under the store: one of the agent's allowed commands, in an
 /// approved folder, with the project's approved values. The owner starts it (see
 /// `server.rs`), so the values go only to that program, never to the agent. Recorded with
 /// the matching allowed command, not the full arguments.
-pub fn run_plan(store: &mut Store, req: &Request) -> std::result::Result<RunPlan, Reply> {
+pub fn run_plan(
+    store: &mut Store,
+    req: &Request,
+    mode: RunMode,
+) -> std::result::Result<RunPlan, Reply> {
     ready(store)?;
     let agent = agent_of(store, req)?;
     let body = parse_body(req)?;
@@ -598,10 +627,15 @@ pub fn run_plan(store: &mut Store, req: &Request) -> std::result::Result<RunPlan
             .collect(),
         created: std::cell::RefCell::default(),
     };
-    plan(store, &cx, &body).map_err(|e| Reply::from_error(&e))
+    plan(store, &cx, &body, mode).map_err(|e| Reply::from_error(&e))
 }
 
-fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<RunPlan> {
+fn plan(
+    store: &mut Store,
+    cx: &Ctx<'_>,
+    body: &Map<String, Value>,
+    mode: RunMode,
+) -> Result<RunPlan> {
     let (id, _) = cx.project_for(store, body.get("project").and_then(Value::as_str), "run")?;
     let argv: Vec<String> = body
         .get("command")
@@ -618,13 +652,9 @@ fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<Ru
         .ok_or_else(|| invalid("cwd must be an absolute folder path"))?;
     let cwd = cx.agent.work_dir(dir, store.data_dir())?;
     let keys = key_list(body)?;
-    let timeout = match body.get("timeout_seconds") {
-        None | Some(Value::Null) => RUN_DEFAULT_TIMEOUT,
-        Some(v) => v
-            .as_u64()
-            .filter(|t| (1..=RUN_MAX_TIMEOUT).contains(t))
-            .ok_or_else(|| invalid("timeout_seconds must be 1 to 600"))?,
-    };
+    let timeout = mode
+        .timeout(body.get("timeout_seconds"))
+        .map_err(Error::Invalid)?;
     // The caller's PATH finds the program, as it would in the caller's shell, less the
     // folders an agent could put a program of the same name in.
     let path = match body.get("path") {
@@ -640,7 +670,13 @@ fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<Ru
     };
     let dirs = search_path(path.as_deref(), &cwd, cx.agent, store.data_dir());
     let program = find_program(&argv[0], &dirs, &cwd)?;
-    let purpose = format!("{entry} in {} (as {})", cwd.display(), program.display());
+    let purpose = match mode {
+        RunMode::Once => format!("{entry} in {} (as {})", cwd.display(), program.display()),
+        RunMode::Job => format!(
+            "job {}",
+            program.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    };
     let env = store.env_values(&id, keys.as_deref(), &purpose, &cx.actor)?;
     // A value this short would be masked wherever its characters happen to appear, so the
     // masker skips it; the command does not get it either.
@@ -659,6 +695,15 @@ fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<Ru
             .join(":")
     };
     Ok(RunPlan {
+        grant: RunGrant {
+            agent_id: cx.agent.id.clone(),
+            agent_name: cx.agent.name.clone(),
+            token_hash: SecretString::new(cx.agent.token_hash.clone()),
+            project_id: id,
+            cwd: cwd.clone(),
+            entry: entry.to_owned(),
+            keys: pairs.iter().map(|(k, _)| k.clone()).collect(),
+        },
         program: Program {
             argv,
             cwd: Some(cwd),

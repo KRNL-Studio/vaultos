@@ -1,6 +1,6 @@
-//! Running a program with secrets in its environment, as `vaultos run` and the MCP bridge's
-//! `run_with_secrets` do, with those values masked in what it prints.
+//! Running programs with secrets in their environment and masking their output.
 
+use serde_json::Value;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -9,6 +9,45 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use vaultos_core::mask::Masker;
 use zeroize::Zeroizing;
+
+/// Both the default and the ceiling for a synchronous agent command.
+pub const RUN_SECONDS: u64 = 10 * 60;
+pub const JOB_DEFAULT_SECONDS: u64 = 60 * 60;
+pub const JOB_MAX_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Once,
+    Job,
+}
+
+impl RunMode {
+    pub fn default_seconds(self) -> u64 {
+        match self {
+            Self::Once => RUN_SECONDS,
+            Self::Job => JOB_DEFAULT_SECONDS,
+        }
+    }
+
+    pub fn max_seconds(self) -> u64 {
+        match self {
+            Self::Once => RUN_SECONDS,
+            Self::Job => JOB_MAX_SECONDS,
+        }
+    }
+
+    /// The owner repeats this check even for requests from a different client.
+    pub fn timeout(self, seconds: Option<&Value>) -> Result<u64, String> {
+        let max = self.max_seconds();
+        match seconds {
+            None | Some(Value::Null) => Ok(self.default_seconds()),
+            Some(v) => v
+                .as_u64()
+                .filter(|t| (1..=max).contains(t))
+                .ok_or_else(|| format!("timeout_seconds must be 1 to {max}")),
+        }
+    }
+}
 
 /// Variables never passed on: a program run with secrets should not act as the agent.
 const WITHHELD: [&str; 1] = ["VAULTOS_AGENT_TOKEN"];
@@ -201,12 +240,11 @@ pub fn capture(
     capture_until(program, timeout, max_output, &|| false)
 }
 
-/// One of the program's output pipes, read without blocking.
+/// One of the program's output pipes, read without blocking. Only the masker sees raw bytes.
+#[derive(Debug)]
 struct Stream {
     file: Option<std::fs::File>,
     masker: Masker,
-    kept: Vec<u8>,
-    cut: bool,
 }
 
 impl Stream {
@@ -224,40 +262,28 @@ impl Stream {
         Ok(Stream {
             file: Some(fd.into()),
             masker,
-            kept: Vec::new(),
-            cut: false,
         })
     }
 
-    fn keep(&mut self, b: &[u8], max: usize) {
-        let room = max.saturating_sub(self.kept.len());
-        if b.len() > room {
-            self.cut = true;
-        }
-        self.kept.extend_from_slice(&b[..b.len().min(room)]);
-    }
-
-    /// Reads what is waiting; closes the stream at its end.
-    fn read(&mut self, buf: &mut [u8], max: usize) {
-        while let Some(f) = self.file.as_mut() {
+    /// At most one read per pass: a continuously writable pipe must never starve the
+    /// other stream, the deadline or the cancellation check.
+    fn read(&mut self, buf: &mut [u8], mut write: impl FnMut(&[u8])) {
+        if let Some(f) = self.file.as_mut() {
             match f.read(buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let masked = self.masker.push(&buf[..n]);
-                    self.keep(&masked, max);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
-                Err(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                Ok(0) | Err(_) => self.close(write),
+                Ok(n) => write(&self.masker.push(&buf[..n])),
             }
         }
-        self.close(max);
     }
 
-    fn close(&mut self, max: usize) {
+    fn close(&mut self, mut write: impl FnMut(&[u8])) {
         if self.file.take().is_some() {
-            let rest = self.masker.finish();
-            self.keep(&rest, max);
+            write(&self.masker.finish());
         }
     }
 }
@@ -271,6 +297,190 @@ enum Phase {
     Draining(Instant),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Exited(i32),
+    TimedOut,
+    Stopped,
+}
+
+/// A job's group leader watches a pipe held only by the owner. Even a crash or SIGKILL
+/// closes the pipe and the leader kills its own group. No command, arguments or values
+/// pass through this shell. The constant script uses only shell builtins.
+fn watchdog() -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    Command::new("/bin/sh")
+        .args(["-c", "trap '' TERM HUP INT; read -r line || kill -KILL 0"])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+}
+
+/// A detached command. Dropping it, including on a setup or wait error, cleans up its group.
+#[derive(Debug)]
+pub struct Running {
+    child: std::process::Child,
+    watchdog: Option<std::process::Child>,
+    group: Option<libc::pid_t>,
+    streams: Vec<Stream>,
+    started: Instant,
+}
+
+impl Running {
+    pub fn spawn(program: &Program, mode: RunMode) -> std::io::Result<Self> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        use std::os::unix::process::CommandExt;
+        let mut cmd = program.command(true)?;
+        cmd.stdin(Stdio::null());
+        let mut streams = Vec::new();
+        let mut guard = match mode {
+            RunMode::Once => {
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                None
+            }
+            RunMode::Job => {
+                // Merge at the source so a single cursor preserves write order and even
+                // a value written partly to stderr and partly to stdout is masked once.
+                let (read, write) = UnixStream::pair()?;
+                streams.push(Stream::new(read.into(), program.masker())?);
+                cmd.stdout(OwnedFd::from(write.try_clone()?))
+                    .stderr(OwnedFd::from(write));
+                Some(watchdog()?)
+            }
+        };
+        let group = guard.as_ref().map_or(0, |c| c.id() as libc::pid_t);
+        let child = match cmd.process_group(group).spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(mut leader) = guard.take() {
+                    let _ = leader.kill();
+                    let _ = leader.wait();
+                }
+                return Err(e);
+            }
+        };
+        let mut running = Self {
+            group: Some(if group == 0 {
+                child.id() as libc::pid_t
+            } else {
+                group
+            }),
+            child,
+            watchdog: guard,
+            streams,
+            started: Instant::now(),
+        };
+        for fd in [
+            running.child.stdout.take().map(OwnedFd::from),
+            running.child.stderr.take().map(OwnedFd::from),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            running.streams.push(Stream::new(fd, program.masker())?);
+        }
+        Ok(running)
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        if let Some(group) = self.group {
+            // SAFETY: signal only the private group created by process_group(0).
+            unsafe { libc::kill(-group, signal) };
+        }
+    }
+
+    fn kill_group(&mut self) {
+        self.signal(libc::SIGKILL);
+        self.group = None;
+        if let Some(mut guard) = self.watchdog.take() {
+            // The command is a member, not the leader, of a job's group. Even if
+            // it changed groups, never wait indefinitely for the direct child.
+            let _ = self.child.kill();
+            let _ = guard.wait();
+        }
+    }
+
+    /// Delivers only masked data to the sink (stream 0 for stdout or combined output,
+    /// stream 1 for stderr). All pipes and the process group are gone on return.
+    pub fn wait(
+        mut self,
+        timeout: Duration,
+        stop: impl Fn() -> bool,
+        mut output: impl FnMut(usize, &[u8]),
+    ) -> std::io::Result<End> {
+        use std::os::fd::AsRawFd;
+        let deadline = self.started + timeout;
+        let mut buf = Zeroizing::new(vec![0u8; 8192]);
+        let mut phase = Phase::Running;
+        let mut end = End::Stopped;
+        loop {
+            for (i, s) in self.streams.iter_mut().enumerate() {
+                s.read(&mut buf, |b| output(i, b));
+            }
+            let now = Instant::now();
+            let mut open: Vec<libc::pollfd> = self
+                .streams
+                .iter()
+                .filter_map(|s| s.file.as_ref())
+                .map(|f| libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            match phase {
+                Phase::Running => {
+                    if let Some(status) = self.child.try_wait()? {
+                        end = End::Exited(exit_code(status));
+                        self.kill_group();
+                        phase = Phase::Draining(now + DRAIN);
+                        continue;
+                    }
+                    if now >= deadline || stop() {
+                        end = if now >= deadline {
+                            End::TimedOut
+                        } else {
+                            End::Stopped
+                        };
+                        self.signal(libc::SIGTERM);
+                        phase = Phase::Stopping(now + GRACE);
+                    }
+                }
+                Phase::Stopping(until) if now >= until || self.child.try_wait()?.is_some() => {
+                    self.kill_group();
+                    self.child.wait()?;
+                    phase = Phase::Draining(now + DRAIN);
+                    continue;
+                }
+                Phase::Draining(until) if open.is_empty() || now >= until => break,
+                _ => {}
+            }
+            if open.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+            } else {
+                // SAFETY: poll reads and writes only the `open.len()` entries of `open`.
+                unsafe { libc::poll(open.as_mut_ptr(), open.len() as libc::nfds_t, 20) };
+            }
+        }
+        for (i, s) in self.streams.iter_mut().enumerate() {
+            s.close(|b| output(i, b));
+        }
+        Ok(end)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill_group();
+        let _ = self.child.wait();
+    }
+}
+
 /// As [`capture`], also stopping the program as at the timeout once `stop` returns true.
 /// Everything happens on the calling thread, and the pipes are closed when it returns.
 pub fn capture_until(
@@ -279,99 +489,19 @@ pub fn capture_until(
     max_output: usize,
     stop: &dyn Fn() -> bool,
 ) -> std::io::Result<Captured> {
-    use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
-    let mut cmd = program.command(true)?;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = cmd.spawn()?;
-    let group = -(child.id() as libc::pid_t);
-    let kill = |signal| {
-        // SAFETY: kill only sends a signal, to the child's own group (process_group(0)).
-        unsafe { libc::kill(group, signal) };
-    };
-    let mut streams = Vec::new();
-    for fd in [
-        child.stdout.take().map(OwnedFd::from),
-        child.stderr.take().map(OwnedFd::from),
-    ] {
-        match fd.map(|fd| Stream::new(fd, program.masker())).transpose() {
-            Ok(s) => streams.push(s),
-            Err(e) => {
-                kill(libc::SIGKILL);
-                let _ = child.wait();
-                return Err(e);
-            }
-        }
-    }
-    let deadline = Instant::now() + timeout;
-    let mut buf = Zeroizing::new(vec![0u8; 8192]);
-    let mut status = None;
+    let mut kept = [Vec::new(), Vec::new()];
     let mut out = Captured::default();
-    let mut phase = Phase::Running;
-    loop {
-        for s in streams.iter_mut().flatten() {
-            s.read(&mut buf, max_output);
-        }
-        if status.is_none() {
-            status = child.try_wait()?;
-        }
-        let now = Instant::now();
-        let mut open: Vec<libc::pollfd> = streams
-            .iter()
-            .flatten()
-            .filter_map(|s| s.file.as_ref())
-            .map(|f| libc::pollfd {
-                fd: f.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        match phase {
-            Phase::Running if status.is_some() => {
-                // What the program left running in its group goes with it.
-                kill(libc::SIGKILL);
-                phase = Phase::Draining(now + DRAIN);
-                continue;
-            }
-            Phase::Running if now >= deadline || stop() => {
-                out.timed_out = now >= deadline;
-                out.stopped = !out.timed_out;
-                kill(libc::SIGTERM);
-                phase = Phase::Stopping(now + GRACE);
-            }
-            Phase::Stopping(until) if status.is_some() || now >= until => {
-                kill(libc::SIGKILL);
-                if status.is_none() {
-                    status = Some(child.wait()?);
-                }
-                phase = Phase::Draining(now + DRAIN);
-                continue;
-            }
-            Phase::Draining(until) if open.is_empty() || now >= until => break,
-            _ => {}
-        }
-        if open.is_empty() {
-            std::thread::sleep(Duration::from_millis(20));
-        } else {
-            // SAFETY: poll reads and writes only the `open.len()` entries of `open`.
-            unsafe { libc::poll(open.as_mut_ptr(), open.len() as libc::nfds_t, 20) };
-        }
-    }
-    for s in streams.iter_mut().flatten() {
-        s.close(max_output);
-        out.truncated |= s.cut;
-    }
-    let text = |i: usize| match streams.get(i) {
-        Some(Some(s)) => String::from_utf8_lossy(&s.kept).into_owned(),
-        _ => String::new(),
-    };
-    out.stdout = text(0);
-    out.stderr = text(1);
-    if !out.timed_out && !out.stopped {
-        out.exit_code = status.map(exit_code);
+    let end = Running::spawn(program, RunMode::Once)?.wait(timeout, stop, |i, b| {
+        let room = max_output.saturating_sub(kept[i].len());
+        out.truncated |= b.len() > room;
+        kept[i].extend_from_slice(&b[..b.len().min(room)]);
+    })?;
+    out.stdout = String::from_utf8_lossy(&kept[0]).into_owned();
+    out.stderr = String::from_utf8_lossy(&kept[1]).into_owned();
+    match end {
+        End::Exited(code) => out.exit_code = Some(code),
+        End::TimedOut => out.timed_out = true,
+        End::Stopped => out.stopped = true,
     }
     Ok(out)
 }
@@ -380,6 +510,18 @@ pub fn capture_until(
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test")]
     use super::*;
+
+    #[test]
+    fn agent_deadlines_are_bounded_even_when_the_timeout_is_omitted() {
+        for (mode, default, ceiling) in [(RunMode::Once, 600, 600), (RunMode::Job, 3600, 86400)] {
+            assert_eq!(mode.timeout(None), Ok(default));
+            assert_eq!(mode.timeout(Some(&Value::Null)), Ok(default));
+            assert_eq!(mode.timeout(Some(&Value::from(1))), Ok(1));
+            assert_eq!(mode.timeout(Some(&Value::from(ceiling))), Ok(ceiling));
+            assert!(mode.timeout(Some(&Value::from(ceiling + 1))).is_err());
+            assert!(mode.timeout(Some(&Value::from(0))).is_err());
+        }
+    }
 
     fn sh(script: &str, value: &str) -> Program {
         Program {

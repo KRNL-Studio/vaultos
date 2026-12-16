@@ -103,6 +103,9 @@ enum Command {
     Lock,
     /// Stop the running vaultosd
     Stop,
+    /// Inspect or stop any agent's jobs through the unlocked owner (requires the password)
+    #[command(subcommand)]
+    Job(vaultos_cli::JobCommand),
     /// List projects
     Projects,
     /// List a project's key names and metadata
@@ -1327,6 +1330,18 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),
         Command::Stop => ctx.stop(),
+        Command::Job(command) => {
+            if ctx.stop_backend {
+                return Err(Fail::usage(
+                    "Jobs require the running owner. Omit --stop-backend",
+                ));
+            }
+            let owner = ctx.admin_owner()?;
+            if matches!(owner, AdminOwner::Direct(_)) {
+                return Err(Fail::new("Jobs require a running VaultOS owner"));
+            }
+            emit(&ctx.execute(owner, None, || Ok(Admin::Job(command.into())))?)
+        }
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
         Command::Projects => ctx.admin(Admin::Projects),

@@ -9,8 +9,10 @@ use serde_json::{json, Map, Value};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vaultos_cli::{emit, enroll_live, read_stdin, Enroll, Fail, Result};
+use vaultos_cli::{emit, enroll_live, read_stdin, Enroll, Fail, JobCommand, Result};
+use vaultos_client::run::{RunMode, JOB_DEFAULT_SECONDS, JOB_MAX_SECONDS, RUN_SECONDS};
 use vaultos_client::{enc, Client};
+use vaultos_core::admin::JobQuery;
 
 const TOKEN_HELP: &str = "Token: VAULTOS_AGENT_TOKEN, VAULTOS_AGENT_TOKEN_FILE (mode 0600), or \
 VAULTOS_AGENT=NAME for <data dir>/agents/NAME.token. VAULTOS_DATA_DIR selects a non-default \
@@ -127,21 +129,58 @@ enum Command {
     Sync,
     /// Agent-created keys awaiting human approval
     Pending,
-    /// Have the owner run an allowed command here with a project's values in its
-    /// environment, and print its output with them masked (run scope)
+    /// Run an allowed command and print masked output (run scope, up to ten minutes).
+    /// Use job start for longer work or to follow output live.
     Run {
-        project: String,
-        /// Only these keys (comma-separated)
-        #[arg(long, value_name = "A,B")]
-        keys: Option<String>,
-        /// Stop the command after this long (1 to 600)
-        #[arg(long, value_name = "SECONDS", default_value_t = 600,
-              value_parser = clap::value_parser!(u64).range(1..=600))]
+        #[command(flatten)]
+        args: RunArgs,
+        /// Stop the command after this long
+        #[arg(long, value_name = "SECONDS", default_value_t = RUN_SECONDS,
+              value_parser = clap::value_parser!(u64).range(1..=RUN_SECONDS))]
         timeout_seconds: u64,
-        /// The command and its arguments, after --
-        #[arg(last = true, required = true, value_name = "COMMAND")]
-        command: Vec<String>,
     },
+    /// Start or manage this agent's supervised commands (run scope)
+    #[command(subcommand)]
+    Job(AgentJob),
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentJob {
+    /// Start an allowed command here and return its jobId immediately
+    Start {
+        #[command(flatten)]
+        args: RunArgs,
+        /// Maximum lifetime, up to 24 hours
+        #[arg(long, value_name = "SECONDS", default_value_t = JOB_DEFAULT_SECONDS,
+              value_parser = clap::value_parser!(u64).range(1..=JOB_MAX_SECONDS))]
+        timeout_seconds: u64,
+    },
+    #[command(flatten)]
+    Manage(JobCommand),
+}
+
+#[derive(Debug, clap::Args)]
+struct RunArgs {
+    project: String,
+    /// Only these keys (comma-separated)
+    #[arg(long, value_name = "A,B")]
+    keys: Option<String>,
+    /// The command and its arguments, after --
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    command: Vec<String>,
+}
+
+impl RunArgs {
+    fn submit(self, client: &Client, mode: RunMode, timeout_seconds: u64) -> Result<Value> {
+        let body = Map::from_iter([
+            ("project".into(), json!(self.project)),
+            ("command".into(), json!(self.command)),
+            ("cwd".into(), json!(absolute(std::path::Path::new("."))?)),
+            ("keys".into(), json!(self.keys.as_deref().map(split_keys))),
+            ("timeout_seconds".into(), json!(timeout_seconds)),
+        ]);
+        Ok(client.run_command(mode, body)?)
+    }
 }
 
 /// `path.resolve`: relative to the working directory, with `.` and `..` resolved.
@@ -291,26 +330,13 @@ fn run(command: Command, client: &Client) -> Result<()> {
             }
             emit(&client.request("POST", "/import", Some(&body))?)
         }
-        Command::Run {
-            project,
-            keys,
-            timeout_seconds,
-            command,
-        } => {
+        Command::Job(AgentJob::Start { args, timeout_seconds }) =>
+            emit(&args.submit(client, RunMode::Job, timeout_seconds)?),
+        Command::Job(AgentJob::Manage(command)) =>
+            emit(&client.request("POST", "/jobs", Some(&json!(JobQuery::from(command))))?),
+        Command::Run { args, timeout_seconds } => {
             use std::io::Write;
-            let keys = keys.map(|k| split_keys(&k));
-            let mut body = json!({
-                "project": project,
-                "command": command,
-                "cwd": absolute(std::path::Path::new("."))?,
-                "keys": keys,
-                "timeout_seconds": timeout_seconds,
-            });
-            if let Ok(path) = std::env::var("PATH") {
-                body["path"] = json!(path);
-            }
-            let wait = std::time::Duration::from_secs(timeout_seconds + 60);
-            let r = client.request_within("POST", "/run", Some(&body), wait)?;
+            let r = args.submit(client, RunMode::Once, timeout_seconds)?;
             if let Some(held) = r["heldForApproval"].as_array().filter(|h| !h.is_empty()) {
                 let names: Vec<&str> = held.iter().filter_map(Value::as_str).collect();
                 eprintln!("vaultos-agent: left out keys awaiting approval: {}", names.join(", "));
@@ -318,7 +344,7 @@ fn run(command: Command, client: &Client) -> Result<()> {
             if let Some(short) = r["tooShortToMask"].as_array().filter(|h| !h.is_empty()) {
                 let names: Vec<&str> = short.iter().filter_map(Value::as_str).collect();
                 eprintln!(
-                    "vaultos-agent: left out keys too short to mask (under 4 characters): {}",
+                    "vaultos-agent: left out keys too short to mask (under 4 bytes): {}",
                     names.join(", ")
                 );
             }

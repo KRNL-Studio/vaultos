@@ -177,9 +177,19 @@ fn the_bridge_speaks_for_the_enrolled_agent() {
 
     let mut mcp = Mcp::start(&data, issued.token.expose());
 
-    // The tools, descriptions and schemas in tools.json (those of the 0.2 Node bridge).
+    // The public schemas include the same defaults and upper bounds the owner enforces.
     let listed = mcp.rpc("tools/list", json!({}));
-    let expected: Value = serde_json::from_str(include_str!("../src/tools.json")).unwrap();
+    let mut expected: Value = serde_json::from_str(include_str!("../src/tools.json")).unwrap();
+    for tool in expected.as_array_mut().unwrap() {
+        let (default, max) = match tool["name"].as_str() {
+            Some("run_with_secrets") => (600, 600),
+            Some("start_job") => (3600, 86400),
+            _ => continue,
+        };
+        let timeout = &mut tool["inputSchema"]["properties"]["timeout_seconds"];
+        timeout["maximum"] = json!(max);
+        timeout["default"] = json!(default);
+    }
     assert_eq!(listed["tools"], expected);
 
     let status = mcp.ok("vault_status", json!({}));
@@ -279,7 +289,48 @@ fn the_bridge_speaks_for_the_enrolled_agent() {
         assert_eq!(mcp.tool(name, args), (true, message.to_owned()), "{name}");
     }
 
-    // Closing stdin ends the bridge.
+    let mut bad_timeout = body;
+    bad_timeout["timeout_seconds"] = json!(601);
+    assert!(mcp.tool("run_with_secrets", bad_timeout).0);
+
+    // Closing the bridge and reconnecting with the same identity leaves the job alive.
+    let job = mcp.ok(
+        "start_job",
+        json!({
+            "project": "Example App", "cwd": work, "keys": ["HUMAN_KEY"],
+            "command": ["/bin/sh", "-c", r#"printf '%s' "$HUMAN_KEY"; sleep 30"#],
+        }),
+    );
+    let id = &job["jobId"];
+    assert!(id.is_string());
+    assert_eq!(job["timeoutSeconds"], 3600);
+    drop(mcp.stdin);
+    assert!(mcp.child.wait().unwrap().success());
+    let mut mcp = Mcp::start(&data, issued.token.expose());
+    assert_eq!(&mcp.ok("list_jobs", json!({}))[0]["jobId"], id);
+    assert_eq!(
+        mcp.ok("job_status", json!({"job_id": id}))["state"],
+        "running"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let page = mcp.ok("job_output", json!({"job_id": id}));
+        if page["nextOffset"] != 0 {
+            break page;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(output["output"] == "<concealed by VaultOS>");
+    let next = mcp.ok(
+        "job_output",
+        json!({"job_id": id, "offset": output["nextOffset"]}),
+    );
+    assert!(next["output"] == "");
+    assert_eq!(
+        mcp.ok("job_stop", json!({"job_id": id}))["stopReason"],
+        "agent"
+    );
     drop(mcp.stdin);
     assert!(mcp.child.wait().unwrap().success());
 

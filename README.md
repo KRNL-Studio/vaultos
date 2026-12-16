@@ -59,6 +59,8 @@ vaultos agents grant NAME --projects "Example App"
 
 ### Secrets for programs and SSH
 
+Agents with `run` permission can use `run_with_secrets` or `vaultos-agent run` for up to ten minutes. For longer builds or live output, [start a supervised job](docs/AGENTS.md#supervised-jobs) with `start_job` or `vaultos-agent job start`. The owner masks the output and stops the job if access ends or the vault locks. Use `vaultos job list` to check your agents' jobs.
+
 `vaultos run --project "Example App" -- npm start` starts a program with that project's values in its environment and masks them in its output; `vaultos read "vault://Example App/DB_URL"` prints one value and `vaultos render config.tmpl -o config.yml` fills a template. While the app is unlocked each of these asks for Touch ID. `vaultos scan --staged` in a pre-commit hook stops a commit that contains one of your values (`vaultos scan --update-index` once first).
 
 Turn on **Settings → SSH agent** to use SSH key items with ssh and Git. The panel shows the `IdentityAgent` line for `~/.ssh/config` and the Git settings for signing commits with `vaultos-ssh-sign`. See [SECURITY.md](SECURITY.md#boundaries-and-limitations) for what an approval covers.

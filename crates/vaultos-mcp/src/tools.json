@@ -142,7 +142,7 @@
   },
   {
     "name": "inject_secrets",
-    "description": "Preferred way to use secrets: write approved keys from an approved project into an absolute path inside an approved folder. Requires inject scope. The response omits values, but the output file is plaintext and readable by filesystem-capable agents. Select only needed keys. Dotenv/JSON merge defaults to true and preserves unrelated keys; dotenv formatting/comments are rewritten. Shell requires merge:false and replaces the file. Inspect counts and heldForApproval; do not read back values to verify success.",
+    "description": "Use when an application needs a file. For an allowed command, prefer run_with_secrets or start_job. Write approved keys from an approved project into an absolute path inside an approved folder. Requires inject scope. The response omits values, but the output file is plaintext and readable by filesystem-capable agents. Select only needed keys. Dotenv/JSON merge defaults to true and preserves unrelated keys. Dotenv formatting and comments are rewritten. Shell requires merge:false and replaces the file. Inspect counts and heldForApproval. Do not read back values to verify success.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -182,7 +182,7 @@
   },
   {
     "name": "run_with_secrets",
-    "description": "Run a command with an approved project's values in its environment, without writing a file or seeing a value. Requires run scope, and the command must start with one the human allowed for this agent (see whoami runCommands). Runs in cwd, inside an approved folder, with no stdin; the values are masked in the returned stdout and stderr. Keys awaiting approval are left out and listed in heldForApproval; values under 4 characters cannot be masked, so they are left out and listed in tooShortToMask. The program is looked up only in PATH folders outside temporary, shared and agent folders. Do not try to print values to get around masking.",
+    "description": "Run an allowed command once and wait up to ten minutes for its masked stdout, stderr and exit code. Use start_job for longer commands, live output or a client with a shorter call timeout. Requires run scope, an approved project and cwd, and a command starting with an entry in whoami.runCommands. Values enter only the command environment. No stdin. PATH excludes temporary, shared and agent folders. See heldForApproval for pending keys and tooShortToMask for values under four bytes. Never pass secrets as arguments or try to print them.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -210,14 +210,115 @@
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 600,
-          "description": "Stop the command after this long (default 120)."
+          "description": "Stop the command after this many seconds. Defaults to the full ten minutes."
         }
       },
       "required": [
         "project",
         "command",
         "cwd"
+      ]
+    }
+  },
+  {
+    "name": "start_job",
+    "description": "Start a supervised build, deploy or test and return jobId immediately. Use for work that may exceed ten minutes or needs live output. Same run scope, allowed command, approved project and folder, environment and masking as run_with_secrets. The job survives client disconnects. It stops on timeout, loss of access, vault lock or owner shutdown. Use job_output, job_status and job_stop with job_id. Never put secret values in arguments.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The program and its arguments, e.g. [\"npm\", \"test\"]. Not run through a shell."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Absolute folder to run in, inside an approved folder."
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional subset of key names to give the command. Omit to give all approved keys."
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum lifetime in seconds. Defaults to one hour, up to 24 hours."
+        }
+      },
+      "required": [
+        "project",
+        "command",
+        "cwd"
+      ]
+    }
+  },
+  {
+    "name": "list_jobs",
+    "description": "List this agent’s active and recent jobs, including jobId. Check this before retrying an interrupted start_job call.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "job_status",
+    "description": "Check this agent’s job state, exitCode and stopReason without reading its output.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "The jobId returned by start_job."
+        }
+      },
+      "required": [
+        "job_id"
+      ]
+    }
+  },
+  {
+    "name": "job_output",
+    "description": "Read a page of masked stdout and stderr combined. Pass nextOffset as offset on the next call. Read again while hasMore is true, then poll while running or stopping. Only the latest 256 KiB are retained. truncated means older output was lost.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "The jobId returned by start_job."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Byte cursor in masked output. Pass the previous nextOffset unchanged."
+        }
+      },
+      "required": [
+        "job_id"
+      ]
+    }
+  },
+  {
+    "name": "job_stop",
+    "description": "Request that the owner stop this agent’s job and its entire process group. Check job_status until it leaves stopping.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "The jobId returned by start_job."
+        }
+      },
+      "required": [
+        "job_id"
       ]
     }
   },

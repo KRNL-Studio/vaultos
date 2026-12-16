@@ -80,8 +80,8 @@ remembers a password.
 Once the service is unlocked, the human can add a test key and enroll an
 agent. Each command asks for the master password and any required Secret Key.
 The prompts hide the password and test value. Enrollment saves a private token.
-Use explicit project grants. Add a folder grant only if the agent needs to write
-to a project folder.
+Use explicit project grants. Add a folder grant for project files or
+for commands the owner will run in that folder.
 
 ```sh
 vaultos add "Example App" EXAMPLE_API_KEY
@@ -102,6 +102,12 @@ vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAM
 For MCP, configure the absolute path to `~/.local/bin/vaultos-mcp` and set
 `VAULTOS_AGENT=worker` in its environment. Follow [agent setup](AGENTS.md)
 for custom tokens, grants and the optional temporary file used by `exec --file`.
+
+For [supervised builds and deploys](AGENTS.md#supervised-jobs), the human
+must also grant `run`, approve a folder and allow the command. Jobs survive the
+client logging out while the owner stays unlocked. The human can check
+`vaultos job list` before restarting the service. Locking, stopping or
+restarting the service ends all jobs and clears their logs.
 
 ### Alternatives when user credentials are unavailable
 

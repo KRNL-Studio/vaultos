@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `run_with_secrets` now defaults to the same ten-minute limit as `vaultos-agent run`. For longer work, `start_job` and `vaultos-agent job start` return an ID immediately. Agents can follow masked output, check progress and stop their own jobs. The human can inspect and stop any job with `vaultos job`. Jobs stop on loss of access, vault lock or owner shutdown.
+
 - Sync format 3 adds per-project device lists. Projects default to all paired devices. Use `vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS` in the human CLI. Restrict Logins and other private projects before pairing a server. Previously shared data cannot be recalled. [Upgrade all clients and run `vaultos sync migrate` once](docs/SYNC.md#upgrade-from-sync-format-2) for an existing format 2 group.
 - The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
 
