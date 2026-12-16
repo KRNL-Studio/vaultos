@@ -6,7 +6,11 @@ The `vaultos` command below ships inside the app: `VaultOS.app/Contents/Helpers/
 
 ## Back up
 
-Quit VaultOS (and stop the background service if you installed it), then:
+Finish any [interrupted sync or scope rotation](SYNC.md#an-interrupted-push)
+before taking a portable backup. The staging directory for a rotation is not
+part of the backup. You can back up while the owner serves agents. To pause
+writes during backup, quit VaultOS and stop any background service or
+headless unit for this vault.
 
 ```sh
 vaultos backup /absolute/new/dated-backup-directory
@@ -23,6 +27,19 @@ A device's sync keys are inside the encrypted vault, so a backup carries them. A
 Create a new private directory outside any existing installation. Copy your backed-up files there, set their mode to 0600, and run `VAULTOS_DATA_DIR=/absolute/new/recovery-directory vaultos projects`. It prompts for the password without echo (add `--secret-key-file PATH` if the vault has a Secret Key). Confirm the expected project names. The CLI does not print values; `vaultos inject PROJECT /absolute/protected/test/.env` can deliberately export to a protected test folder when needed.
 
 For actual replacement, quit all processes owning that **preview** directory, preserve the current files elsewhere, then place the verified backup there. Unlock and review agent access. A restored vault may restore previously revoked agent tokens; reissue or revoke them before restarting integrations. Never replace a file while the vault is open.
+
+## Recovering a sync group
+
+Keep the vault and its matching sync index together. The index remembers
+verified project policies and the latest counters seen from peers. A restored
+vault can still contain records from projects the device can no longer sync.
+Check local grants before giving agents access to those records. If you lose the
+device that controls a project, [restore that controller from a trusted backup
+or start a fresh group](SYNC.md#remove-a-device).
+
+For an existing **sync format 2** group, [upgrade all clients and migrate
+once](SYNC.md#upgrade-from-sync-format-2). This keeps vault format v4 and
+the all-devices default. Restrict private projects before pairing a server.
 
 ## Upgrading from 0.2
 
@@ -41,15 +58,22 @@ The one-time import from the earlier `vault-os` fork (`import-legacy`) is not pa
 
 ## Password rotation
 
+For the [headless Linux service](LINUX-SERVER.md#lock-rotate-or-remove), stop
+the unit before rotating. Reconfigure any unattended unlock credential with
+the new password before restarting.
+
 Settings → Change master password (or `vaultos rotate-password`) verifies the current password and re-encrypts the live vault. It then attempts to update optional Keychain storage and each decryptable file in the local `backups` directory. Review the returned outcomes. Keep both old and new passwords until you have verified every file: failure partway through can leave files using different passwords. External backups and sync history do not change. Rotate leaked credentials at their issuing services as well.
 
 There is no password reset, escrow key, or server recovery. Losing your password (or the Secret Key of a vault that has one) and any accessible remembered Keychain item means losing access to that encrypted vault.
 
 ## Concurrent process or disk errors
 
-A process ownership lock prevents the app, the background service, `vaultosd` and the CLI from owning the vault at once. A check of the file before each save prevents stale writers from overwriting a changed vault. Close the other **preview** process and unlock again. Dead-process locks recover automatically; an invalid or empty lock may require inspection and manual removal after confirming no preview process is running. Do not remove locks just to force a concurrent write. On I/O failure, preserve the directory and check disk space and permissions before retrying.
+Only one process can own the vault at a time. [Project, key, agent and pending approval commands](AGENTS.md#human-cli-vaultos) can run through an unlocked owner. For exclusive commands such as `rotate-password` or `sync scope set`, stop the owner first. A check of the file before each save prevents stale writers from overwriting a changed vault. If a writer reports a stale vault, reopen the correct **preview** vault before retrying. Dead-process locks recover automatically; an invalid or empty lock may require inspection and manual removal after confirming no preview process is running. Do not remove locks just to force a concurrent write. On I/O failure, preserve the directory and check disk space and permissions before retrying.
 
 ## Uninstall
+
+For a headless Linux installation, run the package's `./install.sh --uninstall`
+with the same prefix. See [what is preserved](LINUX-SERVER.md#lock-rotate-or-remove).
 
 Quit **VaultOS** (menu bar → **Quit VaultOS**; closing the window leaves it in the menu bar), remove its MCP client entry, and delete the app. Preserve an encrypted backup if needed. To forget background access, turn it off in Settings or click Lock before quitting. Its Keychain service begins with `org.vaultos.preview.`; delete only the matching preview entry if manual cleanup is necessary. If you installed the background service, run `scripts/install-service-macos.sh --uninstall` from a source checkout (or `launchctl bootout gui/$(id -u)/org.vaultos.preview.backend` and remove `~/Library/LaunchAgents/org.vaultos.preview.backend.plist`). Then remove only the preview data directory and your preview agent token file. The app creates a login item only if you turned on **Open at login**: turn it off in Settings first, or remove `~/Library/LaunchAgents/org.vaultos.preview.desktop.plist` (Linux: `~/.config/autostart/org.vaultos.preview.desktop.desktop`). It creates no automatic updater.
 

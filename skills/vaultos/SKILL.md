@@ -15,7 +15,7 @@ secrets from an agent that can read the filesystem or run arbitrary shell comman
 - **Install or connect:** read [references/setup.md](references/setup.md). Identify
   the target host and OS, install mode, app location, data directory, and MCP client.
   Complete authorized setup; leave password entry, enrollment, and grants to the
-  human in the desktop. Verify the resulting identity before using secrets.
+  human in the desktop or the headless CLI. Verify the resulting identity before using secrets.
 - **Use or manage:** read [references/operations.md](references/operations.md).
   Use the enrolled MCP tools for normal operations. It includes scopes, injection
   behavior, troubleshooting, updates, recovery, and optional sync boundaries.
@@ -37,7 +37,7 @@ have a namespace prefix. Discover available tools instead of inventing commands.
   Keep generated secret files outside version control.
 - A permission denial is an access boundary. Do not work around it with the
   recovery CLI, the owner's session token, the daemon socket, or direct vault
-  access. Human grants and secret approval happen in the desktop.
+  access. Human grants and approval use the desktop or password-authorized CLI.
 - Installing a skill does not authorize enabling remembered passwords, trusting a
   sync peer, uploading backups, changing provider credentials, or deleting data.
   Perform those only when included in the user's task.

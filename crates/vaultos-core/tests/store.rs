@@ -648,3 +648,44 @@ fn metadata_changes_leave_the_secret_box_alone_and_undo() {
     assert!(!item.inject_approved, "undo restores the earlier metadata");
     assert_eq!(value(&mut s, "K"), "synthetic-k");
 }
+
+#[test]
+fn rename_is_human_only_and_preserves_project_identity_and_item_versions() {
+    let d = tempfile::tempdir().unwrap();
+    let mut store = new_store(d.path());
+    let project = store.list_projects().unwrap().remove(0);
+    store.create_project("Taken", "human").unwrap();
+    store
+        .set_item(&project.id, &field("SAMPLE", "synthetic-value"), "human")
+        .unwrap();
+    assert!(matches!(
+        store.rename_project(&project.id, "Other", AGENT),
+        Err(Error::Forbidden(_))
+    ));
+    assert!(matches!(
+        store.rename_project(&project.id, " taken ", "human"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store.rename_project(&project.id, "  ", "human").is_err());
+    let (id, name) = store
+        .rename_project(&project.id, " Renamed ", "human")
+        .unwrap();
+    assert_eq!(id, project.id);
+    assert_eq!(name, "Renamed");
+    store.lock();
+    store.unlock(&pw(PW), None).unwrap();
+    assert!(store.find_project(&project.name).unwrap().is_none());
+    assert_eq!(store.find_project(&name).unwrap().unwrap().0, id);
+    assert_eq!(
+        store.item_history(&name, "SAMPLE", "human").unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .reveal(&name, "SAMPLE", "human")
+            .unwrap()
+            .value
+            .expose()
+            == "synthetic-value"
+    );
+}

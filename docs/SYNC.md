@@ -6,7 +6,16 @@ This build uses **sync format 3**, in the desktop app and in the command-line to
 
 ## Sync format 3
 
-The checkout is `sync-repository` inside the data directory, or the absolute path in `VAULTOS_SYNC_REPO`. Set it the same way for the app, `vaultos` and `vaultosd`; `vaultos start` passes its environment on. Git is needed; no `age` binary is. In the desktop, **Settings → Sync** sets up this device, shows its identity, trusts a peer, pushes and pulls, and turns on **Sync automatically**; device scopes and migration are managed in the human CLI. The app and daemon enforce the same scopes. Every `vaultos sync` command except `now` opens the vault itself and asks for the master password, so quit the app or stop a running `vaultosd` first, or add `--stop-backend`.
+The checkout is `sync-repository` inside the data directory, or the absolute path in `VAULTOS_SYNC_REPO`. Set it the same way for the app, `vaultos` and `vaultosd`; `vaultos start` passes its environment on. Git is needed; no `age` binary is. In the desktop, **Settings → Sync** sets up this device, shows its identity, trusts a peer, pushes and pulls, and turns on **Sync automatically**; device scopes and migration are managed in the human CLI. The app and daemon enforce the same scopes.
+
+Only `vaultos sync now` uses the running owner. Other `vaultos sync` commands
+open the vault directly and ask for the master password and any Secret Key.
+Quit the app or stop a manually started `vaultosd` first, or use `--stop-backend`.
+For a [systemd server](LINUX-SERVER.md#sync-with-a-running-service), stop and
+start the unit with `systemctl --user`. If you override `VAULTOS_SYNC_REPO`,
+set it for the unit as well as the CLI. A shell export alone does not reach
+the service. [Human administration](AGENTS.md#human-cli-vaultos), including
+agent enrollment and grants, can use an unlocked owner.
 
 ### Upgrade from sync format 2
 
@@ -20,7 +29,7 @@ Format 3 clients refuse normal operations on format 2 and direct you to migrate.
 
 All synced items belong to projects. This includes logins, passkeys on login items, SSH keys, archived items and Trash. The browser creates new logins in **Logins** by default. A project called **Personal** is an ordinary project. Restrict each actual containing project. There is no separate personal switch or automatic classification by item type.
 
-On the owner computer, pause automatic sync and finish pending pulls first. Before enrolling a server, restrict **every** project it should never receive. Here the computer is labelled `Mac` and the listed projects already exist.
+Pause automatic sync on every device and finish pending pulls first. Before enrolling a server, restrict **every** project it should never receive. Here the computer is labelled `Mac` and the listed projects already exist.
 
 ```sh
 vaultos sync devices
@@ -40,7 +49,7 @@ vaultos sync scope show P
 
 - Use a local project name or id, and comma-separated device ids or exact labels. Quote the entire list for spaces. Prefer ids for duplicate labels or a label named `all`. The single value `--devices all` deliberately opens the project to all paired **and future** devices. An explicit list stays fixed.
 - The device setting the first policy becomes the project's **controller** and must remain a member. Only it may widen or narrow that project, even after setting `all`. Other members may write and delete items. Choose a durable owner device. There is no controller transfer or recovery key.
-- `show` verifies the local checkout. `set` fetches, signs the policy, re-encrypts the project's existing synced records and deletion markers with fresh age file keys and pushes the result. It leaves unrelated files and pending vault edits alone. Run a normal pull and push to exchange edits. Other devices must pull before writing. The audit actions are `sync_scope` and `sync_migrate`.
+- `show` verifies the local checkout. `set` fetches, signs the policy, re-encrypts the project's existing synced records and deletion markers with fresh age file keys and pushes the result. It leaves unrelated files and pending vault edits alone. Run a normal pull and push to exchange edits. Have each other device pull and verify the change before writing or resuming autosync. The audit actions are `sync_scope` and `sync_migrate`.
 - **New projects default to all**, even if they reuse a deleted project's name. With autosync paused, set a new private project's scope before its first push. Moving or copying an item into a broader project shares it with that project's members. Agent grants on each machine are separate.
 - The Git checkout still receives opaque files. Excluded devices verify and carry their signed bytes forward, even if their local vault still has an older copy. Exclusion does not wipe the vault, stop local agents using old copies, or erase Git history. **Rotate the actual credentials after narrowing access** and allow devices to catch up before using replacements.
 
@@ -130,9 +139,9 @@ Output never contains values. A record changed on one device only since the last
 
 ### Automatic sync
 
-Autosync is off by default. Once a device can push and pull by hand, turn on **Sync automatically** in the app's Settings, or run `vaultos --stop-backend sync auto on` (interval 30 to 86400 seconds, default 120), then `vaultos start` and `vaultos unlock`. While unlocked, whichever process owns the vault (the app, the background service or `vaultosd`) runs a round about 1.5 seconds after unlocking, about 5 seconds after each change, and on the interval; it pauses while locked. A round holds the vault only for its local steps, so agents are served while Git talks to the remote.
+Autosync is off by default. Once a device can push and pull by hand, turn on **Sync automatically** in the app's Settings, or run `vaultos --stop-backend sync auto on` (interval 30 to 86400 seconds, default 120), then restart your owner and unlock it if needed (`vaultos start` and `vaultos unlock` for a manual daemon). While unlocked, whichever process owns the vault (the app, the background service or `vaultosd`) runs a round about 1.5 seconds after unlocking, about 5 seconds after each change, and on the interval; it pauses while locked. A round holds the vault only for its local steps, so agents are served while Git talks to the remote.
 
-Autosync never accepts conflicts or bypasses a check. Network failures (`REMOTE_UNREACHABLE`, a rejected or unverified push) and a busy vault are retried next round, and a failed local commit (`COMMIT_FAILED`) for up to three rounds in a row. Anything else, such as `CONFLICTS_PENDING`, `SIGNATURE_INVALID` or diverged history, halts autosync: it writes `sync_halted` to the audit log and the reason to `vaultosd.log`, and waits. Fix the cause by hand (`vaultos --stop-backend sync pull`, review, `accept-conflicts` if appropriate), then restart `vaultosd` or run `vaultos sync now`, which also clears the halt.
+Autosync never accepts conflicts or bypasses a check. Network failures (`REMOTE_UNREACHABLE`, a rejected or unverified push) and a busy vault are retried next round, and a failed local commit (`COMMIT_FAILED`) for up to three rounds in a row. Anything else, such as `CONFLICTS_PENDING`, `SIGNATURE_INVALID` or diverged history, halts autosync: it writes `sync_halted` to the audit log and the reason to `vaultosd.log`, and waits. Fix the cause by hand (`vaultos --stop-backend sync pull`, review, `accept-conflicts` if appropriate), then restart and unlock the owner. If the owner is already running and unlocked, `vaultos sync now` also clears the halt.
 
 `vaultos sync now` uses the session token in the private `daemon.json`, so it works only for your account; requests that carry an agent token are refused. `/status` without that token, which is what the MCP `vault_status` tool and `vaultos-agent status` report, shows only `enabled`, `state`, `halted`, `lastSyncAt` and `peerStalled` (a peer's heartbeat older than 48 hours or reporting uncommitted files). Error text and peer labels need the session token (`vaultos status`).
 

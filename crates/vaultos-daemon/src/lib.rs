@@ -12,3 +12,4 @@ pub mod enrollment;
 pub mod human;
 pub mod server;
 pub mod ssh_agent;
+pub mod unlock;

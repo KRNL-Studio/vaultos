@@ -15,7 +15,7 @@ VaultOS is a local desktop vault with an MCP bridge. Organize credentials by pro
 - **Fewer secrets in chat.** `inject_secrets` writes approved keys to an approved file; its response contains names and counts, not values. Revealing a value requires a separate, off-by-default permission.
 - **A human controls access.** Enroll and revoke individual agents. Choose their projects, output directories, and scopes. Agents cannot widen their own permissions.
 - **Protect existing credentials.** Human-owned entries require explicit delegation before an agent can edit them. Agent-created credentials start awaiting approval for injection.
-- **Local by default.** No account, hosted vault service, telemetry, or automatic cloud upload. Password remembering is optional and uses macOS Keychain or the Linux Secret Service, without a plaintext fallback.
+- **Local by default.** No account, hosted vault service, telemetry, or automatic cloud upload. Desktop password remembering is optional and uses macOS Keychain or the Linux Secret Service, without a plaintext fallback.
 - **Practical daily tools.** A menu bar item, a Quick Access panel (⇧⌘Space) to find and copy a key from any app, search across every project, expiry metadata, short-lived clipboard copies, encrypted PDF export, password rotation, encrypted backups, and guarded undo.
 - **Secrets for programs, not prompts.** `vault://` references with `vaultos read`, `render` and `run` (output masked); a `run` scope so an agent can start an allowed command with secrets it never sees; and `vaultos scan` to catch the vault's values in files, staged changes and Git history.
 - **SSH keys and commit signing.** An opt-in SSH agent serves your Ed25519 keys to ssh and Git, asking for Touch ID before each new program signs, and agents can ask for time-boxed access that you confirm.
@@ -44,6 +44,19 @@ Use **Lock** when finished. While the desktop is running, Lock, system sleep, sc
 
 The menu bar item shows whether the vault is locked, how many agent records await approval, and sync health, and opens Quick Access, the window, Lock and Settings. Press **⇧⌘Space** anywhere to open Quick Access: type part of a key, project, username or website, then **⏎** copies the value, **⌘C** the username, **⌘O** opens the website and **⌘⏎** shows the key in VaultOS. Quick Access never receives values; the main process copies them. In the window, **⌘K** searches every project. **Settings → Menu bar & Quick Access** changes the shortcut, turns the menu bar item off, opens VaultOS at login (in the menu bar, locked) and turns on notifications for pending approvals and expiring keys. On Linux the tray icon is off by default (**Settings → Tray & Quick Access**), works only where the desktop shows tray icons, and the shortcut is **Ctrl+Shift+Space**.
 
+### Manage a running vault from the CLI
+
+Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. Each command asks for your master password and, if configured, your Secret Key. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
+
+```sh
+vaultos projects
+vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
+vaultos keys "Example App"              # metadata only
+vaultos agents grant NAME --projects "Example App"
+```
+
+`--projects` replaces that agent's project list. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+
 ### Secrets for programs and SSH
 
 `vaultos run --project "Example App" -- npm start` starts a program with that project's values in its environment and masks them in its output; `vaultos read "vault://Example App/DB_URL"` prints one value and `vaultos render config.tmpl -o config.yml` fills a template. While the app is unlocked each of these asks for Touch ID. `vaultos scan --staged` in a pre-commit hook stops a commit that contains one of your values (`vaultos scan --update-index` once first).
@@ -68,6 +81,29 @@ scripts/install-linux.sh    # installs to ~/.local/opt/vaultos-preview (--prefix
 ```
 
 The installer adds an app-menu entry and does not use root. Optional password remembering uses the Secret Service through `secret-tool` (package `libsecret-tools` on Debian/Ubuntu, `libsecret` on Fedora) and a running keyring such as GNOME Keyring. Without them, background access is unavailable; there is no plaintext fallback. `--enable-service` also installs and starts a systemd user unit that runs the installed app as the background service. It is never enabled by default and still unlocks only after you enable background access in Settings. Screen lock is read from logind, which most screen lockers update.
+
+## Run VaultOS on a Linux server
+
+Build the six headless tools on Linux x64 or arm64 with Rust and Node.js 22+.
+No desktop, keyring or TPM is needed.
+
+```sh
+npm run dist:linux-headless
+cd dist
+pkg="vaultos-headless-$(node -p "require('../package.json').version")-linux-$(node -p process.arch)"
+sha256sum -c "$pkg.tar.gz.sha256"
+tar -xzf "$pkg.tar.gz"
+cd "$pkg"
+./install.sh
+```
+
+The installer writes tools to `~/.local/bin` and installs a systemd user unit
+that runs `vaultosd`. Follow the [server guide](docs/LINUX-SERVER.md) to create
+a vault, enroll agents, start at boot, and optionally configure encrypted
+startup credentials and a five-minute health timer. The service starts locked
+by default. **Without a TPM, host root and the hosting provider can unlock an
+unattended vault.** Keep only agent-project secrets there. See the
+[threat model](SECURITY.md#linux-server-unlock).
 
 ## Storage and recovery
 
@@ -109,7 +145,7 @@ Clients supporting named skill invocation can then use `$vaultos`.
 
 Example request: “Use the VaultOS skill to connect this agent to my preview vault
 with read and inject access to my project.” The skill provides instructions; the
-human still unlocks the vault and grants access in the desktop. It contains no
+human grants access in the desktop or through the password-authorized CLI. It contains no
 credentials and does not automatically change client configuration.
 
 ## Project status

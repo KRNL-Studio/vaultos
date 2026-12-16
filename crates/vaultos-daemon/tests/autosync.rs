@@ -174,8 +174,23 @@ fn syncs_after_unlock_and_on_request_and_halts_on_a_refusal() {
         "{public}"
     );
 
+    // A live human write wakes autosync before the 30-second periodic round.
+    owner.owner("POST", "/human/admin", Some(&json!({
+        "password": PW,
+        "command": {"set": {"project": "Example", "key": "LIVE", "value": "synthetic-live", "edit": false}}
+    }))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while public_status(&data_a)["sync"]["lastSyncAt"] == public["lastSyncAt"] {
+        assert!(
+            Instant::now() < deadline,
+            "admin write did not wake autosync"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
     // A change on B arrives with the owner's manual round.
     sync_b.pull_remote(&mut b, false).unwrap();
+    assert!(b.find_item("Example", "LIVE").unwrap().is_some());
     set(&mut b, "FROM_B", "synthetic-b");
     assert_eq!(sync_b.push_remote(&b, None).unwrap()["delivered"], true);
     let r = owner.owner("POST", "/sync", None).unwrap();
