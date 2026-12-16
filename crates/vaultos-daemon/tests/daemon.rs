@@ -319,6 +319,80 @@ fn agents_see_only_what_they_are_granted() {
 }
 
 #[test]
+fn exec_handoff_requires_inject_the_same_process_and_an_unbroken_unlock() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    // A separate process using the same account must not collect this request.
+    let expect_closed = |path: &std::path::Path| {
+        let mut stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert!(!path.exists(), "the one-use socket was not removed");
+    };
+    const CHILD: &str = "VAULTOS_TEST_EXEC_PEER";
+    if let Some(path) = std::env::var_os(CHILD) {
+        expect_closed(std::path::Path::new(&path));
+        return;
+    }
+
+    let route = "/inject/exec";
+    let body = json!({"project":"Example App", "keys":["HUMAN_KEY"]});
+    {
+        let read_only = setup(&["read"]);
+        read_only.unlock();
+        assert_eq!(
+            refused(read_only.agent().request("POST", route, Some(&body))).1,
+            Some(403)
+        );
+    }
+    let f = setup(&["inject"]);
+    f.unlock();
+    assert_eq!(
+        refused(f.owner().owner("POST", route, Some(&body))).1,
+        Some(403)
+    );
+    let other = json!({"project":"Hidden Project"});
+    assert_eq!(
+        refused(f.agent().request("POST", route, Some(&other))).1,
+        Some(403)
+    );
+    let handoff = || {
+        let reply = f.agent().request("POST", route, Some(&body)).unwrap();
+        assert!(!reply.to_string().contains("synthetic-human-value"));
+        assert!(reply["folder"].is_null());
+        let path = Session::read(&f.data)
+            .unwrap()
+            .socket
+            .with_file_name(reply["socket"].as_str().unwrap());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        path
+    };
+    let path = handoff();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "exec_handoff_requires_inject_the_same_process_and_an_unbroken_unlock",
+        ])
+        .env(CHILD, &path)
+        .output()
+        .unwrap();
+    assert!(child.status.success() && !path.exists());
+
+    let path = handoff();
+    f.owner().owner("POST", "/lock", None).unwrap();
+    f.unlock();
+    expect_closed(&path);
+    assert!(!vaultos_core::scratch::secrets_dir(&f.data).exists());
+}
+
+#[test]
 fn browser_requests_and_bad_bodies_are_refused() {
     let f = setup(&["read", "add"]);
     f.unlock();

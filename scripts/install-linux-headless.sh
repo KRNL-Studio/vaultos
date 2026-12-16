@@ -104,7 +104,7 @@ Type=oneshot
 Environment="VAULTOS_DATA_DIR=$data"
 EnvironmentFile=-%E/vaultos-headless/health.env
 ExecStart="$prefix/vaultos" status --check --alert
-SuccessExitStatus=3 4 6
+SuccessExitStatus=3 4 5 6
 UMask=0077
 NoNewPrivileges=yes
 UNIT

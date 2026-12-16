@@ -21,6 +21,9 @@ vaultos-core = { path = "../vaultos-core" }
 vaultos-sync = { path = "../vaultos-sync" }
 zeroize = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", features = ["signal"] }
+
 [dev-dependencies]
 age = { version = "0.11", default-features = false }
 tempfile = "3"

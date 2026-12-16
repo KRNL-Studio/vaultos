@@ -35,13 +35,25 @@ access on saves, reloads, temporary access changes and job queries. A pre-lock h
 stops and joins the workers while their exits can still be signed. The
 registry lives only in memory.
 
+For local `vaultos-agent exec`, `POST /inject/exec` checks the agent's inject
+scope, project and key approvals. `server/exec.rs` returns metadata and sends
+the values on a one-use Unix socket beside the owner socket. Only the original
+user and process can collect them, and a lock cancels a pending handoff.
+`vaultos-cli/src/exec.rs` launches the command and masks its output. Only
+`--file` creates secret files. Both ends guard that directory so a dropped
+connection also releases it.
+
 The [headless Linux service](LINUX-SERVER.md) runs `vaultosd` directly. It starts
 locked by default. With unattended unlock enabled, `unlock.rs` checks for
 manual locks before reading the startup credential. The owner verifies the
 master password and any Secret Key on each `POST /human/admin`. Desktop
 enrollment uses a separate review route. `vaultos sync now` asks the owner
 for one round. Other CLI sync commands, including device scoping and migration,
-take the owner lock and open the vault directly.
+take the owner lock and open the vault directly. For password rotation, the
+CLI derives the new wrapping keys before staging a managed credential, using
+the startup reader's file checks. It defers termination signals while it saves
+the vault and installs the credential. The configuration lock also protects
+cleanup of staged files abandoned by a previous process.
 
 ## Desktop
 

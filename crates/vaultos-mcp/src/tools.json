@@ -167,7 +167,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional subset of key names to write. Omit to write all."
+          "description": "Optional list of required keys. A missing or unapproved key fails the request before writing. Omit for all approved keys."
         },
         "merge": {
           "type": "boolean",
@@ -182,7 +182,7 @@
   },
   {
     "name": "run_with_secrets",
-    "description": "Run an allowed command once and wait up to ten minutes for its masked stdout, stderr and exit code. Use start_job for longer commands, live output or a client with a shorter call timeout. Requires run scope, an approved project and cwd, and a command starting with an entry in whoami.runCommands. Values enter only the command environment. No stdin. PATH excludes temporary, shared and agent folders. See heldForApproval for pending keys and tooShortToMask for values under four bytes. Never pass secrets as arguments or try to print them.",
+    "description": "Run an allowed command once and wait up to ten minutes for its masked stdout, stderr and exit code. Use start_job for longer commands, live output or a client with a shorter call timeout. Requires run scope, an approved project and cwd, and a command starting with an entry in whoami.runCommands. Values enter only the command environment. No stdin. PATH excludes temporary, shared and agent folders. With keys omitted, the owner leaves out pending keys and lists them in heldForApproval. It always withholds values under four bytes and lists their names in tooShortToMask because masking can miss them inside words. Never pass secrets as arguments or try to print them.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -205,7 +205,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional subset of key names to give the command. Omit to give all approved keys."
+          "description": "Optional list of required keys. A missing or unapproved key prevents command startup. Omit for all approved keys. The short-value restriction still applies."
         },
         "timeout_seconds": {
           "type": "integer",
@@ -245,7 +245,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional subset of key names to give the command. Omit to give all approved keys."
+          "description": "Optional list of required keys. A missing or unapproved key prevents command startup. Omit for all approved keys. The short-value restriction still applies."
         },
         "timeout_seconds": {
           "type": "integer",

@@ -30,11 +30,12 @@ bridge tool names; a client may prefix them with a server namespace.
 
 For commands that need secrets, use `run_with_secrets` or `start_job` with an
 absolute approved `cwd` and the smallest useful `keys` list. The owner supplies
-approved values in a clean environment with no stdin. Check `heldForApproval`
-and `tooShortToMask` for omitted keys. The owner leaves out values shorter
-than four bytes. Use only the exact command prefixes in `whoami.runCommands`.
-Ask the human to allow a missing command. Never wrap it in a shell to get
-around a denial or try to print or encode values.
+approved values in a clean environment with no stdin. A missing or unapproved
+key in the list prevents startup. If you omit `keys`, check `heldForApproval`
+for pending keys. The owner always withholds values shorter than four bytes
+and lists their names in `tooShortToMask`. Use only the exact command prefixes
+in `whoami.runCommands`. Ask the human to allow a missing command. Never wrap
+it in a shell to get around a denial or try to print or encode values.
 
 Use `request_access` only when the user's task needs access you lack, with a
 reason the human can judge; one request, then tell the user if it is refused.
@@ -63,13 +64,11 @@ and one-time code custom fields are never sent to agents.
 Agents without MCP can run `vaultos-agent`, which ships next to `vaultos-mcp` in
 the app, with the same token configuration: `status`, `whoami`,
 `projects`, `keys`, `search`, `exec PROJECT [--keys A,B] [--file KEY[=VAR]] --
-COMMAND` (inject scope; the values are only in COMMAND's environment and its
-output is masked; `--file` gives one key as a 0600 file, path in VAR, removed when
-COMMAND ends), `inject PROJECT --temp [--keys A,B] [--ttl-minutes N]` (a file in
+COMMAND` (inject scope, masked output, optional 0600 key files), `inject PROJECT --temp [--keys A,B] [--ttl-minutes N]` (a file in
 the VaultOS secrets folder that the owner removes after N minutes), `inject PROJECT
 FILE [--keys A,B] [--format F] [--replace]`, `add PROJECT KEY` (value on stdin only), `import PROJECT FILE
 [--create-project]`, `pending`, `run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` (run scope; the owner runs
-it and prints masked output when it ends) and `request-access --project P --scope S --reason R [--minutes N]`. Output never contains values. Never
+it and prints masked output when it ends) and `request-access --project P --scope S --reason R [--minutes N]`. Metadata replies omit values. Never
 pass a value as an argument. Exit code 3 means not running and 4 means locked;
 report either to the human instead of retrying in a loop. Before it has a token,
 the client can use `request-enroll NAME --scopes S --projects P --roots DIR`
@@ -84,9 +83,10 @@ timeout, use `start_job` or `vaultos-agent job start`. The lifetime is 1–86,40
 seconds (default 3,600). The owner has four one-shot slots and four separate
 job slots. Each agent can run two jobs at once by default. The human can set
 `VAULTOS_MAX_JOBS_PER_AGENT` to 1–4 in the owner's environment before startup.
-On HTTP 429, check which limit was reached. For jobs the message gives the
-IDs holding those slots. Use `list_jobs` to identify your own jobs and wait
-for capacity before retrying. An ID grants no permission to inspect or stop a job.
+On HTTP 429, check which limit was reached. The message lists only your
+active job IDs. At the owner-wide job limit it also counts other agents' jobs.
+Check `list_jobs` and wait for capacity before retrying. An ID grants no
+permission to inspect or stop a job.
 
 1. Pass the same project, command array, working folder and key selection to
    `start_job` that you would use for a one-shot run. Save the returned `jobId`.
@@ -125,15 +125,31 @@ agent at its share replaces its own oldest finished job first.
 
 ## Injection details
 
-- For an authorized local command with `inject` scope, `vaultos-agent exec
-  PROJECT -- COMMAND` passes stdin through. Use `--file KEY=VAR` for a tool
-  that needs a temporary key file. Use `inject --temp` when another program
-  must read a file. Never `cat`, `head` or `grep` it. Write an `inject PROJECT
-  FILE` file only when it must stay.
+- For a local build or test with inject permission, use `vaultos-agent exec
+  PROJECT --keys A,B -- COMMAND`. The client passes stdin through. The owner
+  sends approved values to the client over a one-use Unix socket. It writes
+  no plaintext handoff file. Use matching owner and CLI versions.
+- Use repeatable `--file KEY=VAR` only when the tool needs a path. Each KEY
+  is required in addition to `--keys`. The tool gets VAR pointing to a 0600
+  file in a private VaultOS secrets folder. The client removes it on exit or
+  error. The owner cleans up if a signal kills the client. Use `inject --temp`
+  for a file that must last longer, and `inject PROJECT FILE` for a persistent
+  file. Never read the file into chat.
+- `exec` and human `vaultos run` mask exact values on both output streams,
+  including key file contents. For values under four bytes, word characters
+  at either end need a boundary on that side. Unicode punctuation and ANSI
+  color codes count as boundaries. Short whitespace-only values trigger a
+  warning naming the keys. Embedded short values and transformed output can
+  still be visible.
+  Never print credentials or a command's environment.
 
 - Use absolute target paths within granted existing folders and select the keys
   needed for the application. Omitted `keys` requests all eligible records;
-  `keys: []` requests none. New unapproved records remain held for approval.
+  `keys: []` requests none. Explicit keys in `exec`, `run`, `job start`, `inject`,
+  `inject_secrets`, `run_with_secrets` and `start_job` must all exist and be approved.
+  An error names unavailable keys and prevents running or writing. Check
+  spelling, project, and `list_pending` with the human. The restricted run
+  scope still withholds short values even when selected.
 - Default `format` is `dotenv` and `merge` is `true`. Dotenv merge preserves
   unrelated variables but rewrites comments/formatting. JSON merge preserves
   unrelated object keys. Consider existing files before writing; do not display
@@ -149,7 +165,11 @@ agent at its share replaces its own oldest finished job first.
 ## Access and locking
 
 Use `whoami` to diagnose missing access. Have the human change only the necessary
-grant in Settings → Agents or with `vaultos agents grant`. `allProjects` and
+grant in Settings → Agents or with `vaultos agents grant NAME --add-project P`
+or `--remove-project P`. Both flags are repeatable. `--projects` replaces the
+entire list. Each grant prints the updated IDs, `projectNames` and `allProjects`.
+Choose an explicit list before editing individual entries in an all-projects grant.
+`allProjects` and
 `anyRoot` in `whoami` are human-granted all-access options; do not ask for them
 when a specific project or folder grant would do. Reissuing a token
 requires updating its private file and reconnecting the bridge. Revocation stops
@@ -176,8 +196,10 @@ The daemon has no screen or sleep lock. Idle lock requires `--idle-lock-minutes`
 
 For Linux server diagnostics, `vaultos server auto-unlock status` shows the
 configured method. `vaultos status --json` includes private sync diagnostics.
-`vaultos status --check` exits 0 healthy, 3 unreachable, 4 locked or 6 sync
-failing. The opt-in `vaultos-health.timer` can send state changes to a human's
+`vaultos status --check` exits 0 healthy with sync enabled, 3 unreachable,
+4 locked, 5 sync off without a failure or 6 sync halted or failing. After a
+failed manual sync the check can exit 6 even with automatic sync off. The opt-in
+`vaultos-health.timer` can send state changes to a human's
 `VAULTOS_ALERT_URL`. Never configure external alerts without authorization.
 For requested removal, the headless package's `./install.sh --uninstall`
 removes its tools, units and managed passwords and preserves the vault.
@@ -243,11 +265,19 @@ With an unlocked headless owner, the human can use `projects`, `project`,
 Each command requires the master password and any Secret Key, which only the
 human supplies. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
-the password with `rotate-password` still require exclusive access.
+the password with `rotate-password` still require exclusive access. With the
+Linux user unit stopped, `vaultos rotate-password` refreshes that vault's
+managed startup credential using the configured storage method. A preparation
+failure leaves the old password active. The CLI defers termination signals
+while replacing the files, so an interrupted command may have completed.
+If interrupted, have the human verify the current password and follow the
+[server recovery steps](../../../docs/LINUX-SERVER.md#lock-rotate-or-remove)
+before restarting.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.
-In particular, CLI `inject` replaces the destination (`merge: false`), unlike the
-MCP default. Do not use it for routine enrolled-agent injection.
+Human `vaultos inject PROJECT FILE [--keys A,B]` replaces the destination.
+Missing keys or unresolved references stop `inject`, `read`, `render` or `run`
+before the command runs or the file changes. Do not use it for routine enrolled-agent injection.
 
 ## Optional sync and removal
 

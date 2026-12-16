@@ -631,9 +631,34 @@ pub(crate) fn run_plan_with_admission(
     mode: RunMode,
     admit: impl FnOnce(&str) -> std::result::Result<(), Reply>,
 ) -> std::result::Result<RunPlan, Reply> {
+    authorized_plan(store, req, |store, cx, body| {
+        plan(store, cx, body, mode, admit)
+    })
+}
+
+/// Local exec uses the same project and approval checks as a temporary inject.
+/// Its values may only go to the requesting process over the one-use socket.
+pub(crate) fn exec_plan(
+    store: &mut Store,
+    req: &Request,
+) -> std::result::Result<(vaultos_core::store::EnvValues, bool), Reply> {
+    authorized_plan(store, req, |store, cx, body| {
+        let (id, _) =
+            cx.project_for(store, body.get("project").and_then(Value::as_str), "inject")?;
+        let keys = key_list(body)?;
+        let env = store.env_values(&id, keys.as_deref(), "vaultos-agent exec", &cx.actor)?;
+        Ok((env, body.get("files") == Some(&Value::Bool(true))))
+    })
+}
+
+fn authorized_plan<T>(
+    store: &mut Store,
+    req: &Request,
+    build: impl FnOnce(&mut Store, &Ctx<'_>, &Map<String, Value>) -> std::result::Result<T, Reply>,
+) -> std::result::Result<T, Reply> {
     ready(store)?;
     let agent = agent_of(store, req)?;
-    let body = &parse_body(req)?;
+    let body = parse_body(req)?;
     let cx = Ctx {
         agent: &agent,
         actor: agent_ref(&agent.id),
@@ -644,6 +669,16 @@ pub(crate) fn run_plan_with_admission(
             .collect(),
         created: std::cell::RefCell::default(),
     };
+    build(store, &cx, &body)
+}
+
+fn plan(
+    store: &mut Store,
+    cx: &Ctx<'_>,
+    body: &Map<String, Value>,
+    mode: RunMode,
+    admit: impl FnOnce(&str) -> std::result::Result<(), Reply>,
+) -> std::result::Result<RunPlan, Reply> {
     let (id, _) = cx.project_for(store, body.get("project").and_then(Value::as_str), "run")?;
     let argv: Vec<String> = body
         .get("command")
@@ -680,11 +715,11 @@ pub(crate) fn run_plan_with_admission(
     let program = find_program(&argv[0], &dirs, &cwd)?;
     // Only authorized commands may learn which jobs are occupying slots. Refuse a
     // busy start before opening values or writing a misleading run audit entry.
-    admit(&agent.id)?;
+    admit(&cx.agent.id)?;
     let purpose = format!("{entry} in {} (as {})", cwd.display(), program.display());
     let env = store.env_values(&id, keys.as_deref(), &purpose, &cx.actor)?;
-    // A value this short would be masked wherever its characters happen to appear, so the
-    // masker skips it; the command does not get it either.
+    // The restricted run scope must mask even embedded values. Keep withholding
+    // values for which local exec can only mask whole tokens.
     let (pairs, short): (Vec<_>, Vec<_>) = env
         .pairs
         .into_iter()
@@ -858,7 +893,7 @@ fn inject_temporary(
 /// Sweeps the secrets folder every 15 seconds until nothing is left in it, so a temporary file
 /// is removed soon after it expires (or after the process holding it ends). One sweeper runs
 /// at a time.
-fn sweep_later(base: std::path::PathBuf) {
+pub(crate) fn sweep_later(base: std::path::PathBuf) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static RUNNING: AtomicBool = AtomicBool::new(false);
     if RUNNING.swap(true, Ordering::SeqCst) {

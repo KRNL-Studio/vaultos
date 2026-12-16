@@ -439,6 +439,29 @@ fn revocation_kills_jobs_and_a_new_token_cannot_recover_them() -> Result {
 }
 
 #[test]
+fn incremental_project_removal_stops_jobs_even_if_access_is_restored() -> Result {
+    let f = Fixture::new()?;
+    let id = f.start(TREE)?;
+    let ids = pids(&f);
+    let edit = |add: &[&str], remove: &[&str]| {
+        let grant = json!({"name":"Builder", "projects":{"add":add, "remove":remove}});
+        let request = json!({"password":PW, "command":{"grant":grant}});
+        f.owner.owner("POST", "/human/admin", Some(&request))
+    };
+    assert_eq!(edit(&[], &["Example"])?["projectNames"], json!([]));
+    assert_eq!(edit(&["Example"], &[])?["projectNames"], json!(["Example"]));
+    assert_gone(&ids);
+    f.check_stop(&id, "revoked", "system")?;
+    assert_eq!(
+        query(&f.agent, "output", &id).expect_err("old job").status,
+        Some(404)
+    );
+    let next = f.start("exit 0")?;
+    state(&f.agent, &next, "exited");
+    Ok(())
+}
+
+#[test]
 fn removing_an_injected_keys_approval_is_final_for_that_job() -> Result {
     let f = Fixture::new()?;
     let id = f.start(TREE)?;
@@ -689,7 +712,7 @@ impl Drop for Daemon {
 }
 
 #[test]
-fn the_owner_sets_the_agent_limit_and_only_authorized_starts_see_occupied_job_ids() -> Result {
+fn the_owner_sets_the_agent_limit_and_authorized_starts_see_only_their_own_job_ids() -> Result {
     let mut f = Fixture::new()?;
     f.shutdown();
     let mut daemon = Daemon::with_limit(&f, "3")?;
@@ -708,10 +731,11 @@ fn the_owner_sets_the_agent_limit_and_only_authorized_starts_see_occupied_job_id
     assert_eq!(
         busy.message,
         format!(
-            "Owner-wide job limit (4) reached. Job slots are held by {}.",
-            ids.join(", ")
+            "Owner-wide job limit (4) reached. Other agents hold 3 of 4 slots. Your active jobs: {}.",
+            ids[3]
         )
     );
+    assert!(ids[..3].iter().all(|id| !busy.message.contains(id)));
     body["command"] = json!(["/bin/echo", "not allowed"]);
     let denied = f
         .other
@@ -723,6 +747,28 @@ fn the_owner_sets_the_agent_limit_and_only_authorized_starts_see_occupied_job_id
     state(&f.agent, &ids[0], "stopped");
     let last = f.start_as(&f.other, "exit 0")?;
     state(&f.other, &last, "exited");
+    f.owner.owner("POST", "/shutdown", None)?;
+    assert!(daemon.0.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn a_full_pool_reports_only_a_count_to_an_agent_without_jobs() -> Result {
+    let mut f = Fixture::new()?;
+    f.shutdown();
+    let mut daemon = Daemon::with_limit(&f, "4")?;
+    for _ in 0..4 {
+        f.start("sleep 30")?;
+    }
+    let busy = f
+        .other
+        .request("POST", "/jobs/start", Some(&f.body("true")))
+        .expect_err("all job slots busy");
+    assert_eq!(busy.status, Some(429));
+    assert_eq!(
+        busy.message,
+        "Owner-wide job limit (4) reached. Other agents hold 4 of 4 slots."
+    );
     f.owner.owner("POST", "/shutdown", None)?;
     assert!(daemon.0.wait()?.success());
     Ok(())

@@ -275,20 +275,25 @@ impl Jobs {
             .filter(|j| j.grant.agent_id == agent)
             .map(|j| j.id.as_str())
             .collect();
-        let (limit, ids) = if own.len() >= self.per_agent {
-            (format!("Per-agent job limit ({})", self.per_agent), own)
-        } else if active.len() >= MAX_JOBS {
-            (
-                format!("Owner-wide job limit ({MAX_JOBS})"),
-                active.iter().map(|j| j.id.as_str()).collect(),
+        let message = if own.len() >= self.per_agent {
+            format!(
+                "Per-agent job limit ({}) reached. Job slots are held by {}.",
+                self.per_agent,
+                own.join(", ")
             )
+        } else if active.len() >= MAX_JOBS {
+            let others = active.len() - own.len();
+            let mut message = format!(
+                "Owner-wide job limit ({MAX_JOBS}) reached. Other agents hold {others} of {MAX_JOBS} slots."
+            );
+            if !own.is_empty() {
+                message.push_str(&format!(" Your active jobs: {}.", own.join(", ")));
+            }
+            message
         } else {
             return Ok(());
         };
-        Err(Reply::error(
-            429,
-            format!("{limit} reached. Job slots are held by {}.", ids.join(", ")),
-        ))
+        Err(Reply::error(429, message))
     }
 
     /// Acquire the grant and launch under the same store lock. No worker needs that

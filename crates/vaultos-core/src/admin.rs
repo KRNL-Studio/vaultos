@@ -1,6 +1,6 @@
 //! The human CLI's operations, shared by the offline owner and the authenticated
 //! /human/admin handler. No caller-supplied actor, token path or arbitrary store calls.
-use crate::agents::{Enrollment, Selection, Wildcards};
+use crate::agents::{Enrollment, Selection, Summary, Wildcards};
 use crate::model::HUMAN;
 use crate::{Error, Fields, Result, SecretString, Store};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,50 @@ pub enum JobQuery {
     },
 }
 
+/// Preserve the existing "all" and {"only": [...]} wire forms. An incremental
+/// edit is a single request, applied to the current IDs under the owner's lock.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ProjectChange {
+    Replace(Selection),
+    Edit {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+}
+
+impl ProjectChange {
+    fn apply(
+        self,
+        store: &Store,
+        mut current: Vec<String>,
+        all: bool,
+    ) -> Result<(Vec<String>, bool)> {
+        match self {
+            Self::Replace(selection) => Ok(select(Some(selection), current, all)),
+            Self::Edit { add, remove } => {
+                if all {
+                    return Err(Error::invalid(
+                        "This agent has all projects. Use --projects to choose an explicit list first.",
+                    ));
+                }
+                let add = store.grant_project_ids(&add)?;
+                let remove = store.grant_project_ids(&remove)?;
+                if add.iter().any(|id| remove.contains(id)) {
+                    return Err(Error::invalid("Cannot add and remove the same project"));
+                }
+                current.retain(|id| !remove.contains(id));
+                for id in add {
+                    if !current.contains(&id) {
+                        current.push(id);
+                    }
+                }
+                Ok((current, false))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Admin {
@@ -94,7 +138,7 @@ pub enum Admin {
     Grant {
         name: String,
         scopes: Option<Vec<String>>,
-        projects: Option<Selection>,
+        projects: Option<ProjectChange>,
         roots: Option<Selection>,
         commands: Option<Vec<String>>,
     },
@@ -133,7 +177,6 @@ impl Admin {
     /// returns a one-time token for the CLI to take out before printing the summary.
     pub fn execute(self, store: &mut Store) -> Result<Value> {
         let project_result = |(id, name): (String, String)| json!({ "id": id, "name": name });
-        let missing = || Error::not_found("secret not found");
         Ok(match self {
             Self::Projects => json!(store.list_projects()?),
             Self::Project { project } => {
@@ -160,7 +203,7 @@ impl Admin {
             Self::Show { project, key } => json!(store
                 .find_item(&project, &key)?
                 .filter(|i| i.trashed_at.is_empty())
-                .ok_or_else(missing)?),
+                .ok_or_else(|| Error::missing_key(&key))?),
             Self::Set {
                 project,
                 key,
@@ -184,7 +227,7 @@ impl Admin {
                     if edit {
                         s.find_item(&project, &fields.key)?
                             .filter(|i| i.trashed_at.is_empty())
-                            .ok_or_else(missing)?;
+                            .ok_or_else(|| Error::missing_key(&fields.key))?;
                     } else if created {
                         s.create_project(&project, HUMAN)?;
                     }
@@ -215,7 +258,10 @@ impl Admin {
                 let a = store.find_agent(&name)?.ok_or_else(agent_missing)?;
                 store.batch(|s| {
                     if projects.is_some() || roots.is_some() {
-                        let (projects, all_projects) = select(projects, a.projects, a.all_projects);
+                        let (projects, all_projects) = match projects {
+                            Some(change) => change.apply(s, a.projects, a.all_projects)?,
+                            None => (a.projects, a.all_projects),
+                        };
                         let (roots, any_root) = select(roots, a.roots, a.any_root);
                         s.set_agent_access(
                             &a.id,
@@ -236,13 +282,17 @@ impl Admin {
                     Ok(())
                 })?;
                 store.audit("grant_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
-                summary(store, &a.id)?
+                let updated = summary(store, &a.id)?;
+                let names = store.grant_project_names(&updated.projects, updated.all_projects)?;
+                let mut out = json!(updated);
+                out["projectNames"] = json!(names);
+                out
             }
             Self::Revoke { name } => {
                 let a = store.find_agent(&name)?.ok_or_else(agent_missing)?;
                 store.revoke_agent(&a.id)?;
                 store.audit("revoke_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
-                summary(store, &a.id)?
+                json!(summary(store, &a.id)?)
             }
             Self::Pending => json!(store.pending_approvals()?),
             Self::Approve { project, key } => json!(store.approve_pending(&project, &key, VIA)?),
@@ -266,12 +316,12 @@ fn agent_missing() -> Error {
     Error::not_found("Agent not found")
 }
 
-fn summary(store: &Store, id: &str) -> Result<Value> {
-    Ok(json!(store
+fn summary(store: &Store, id: &str) -> Result<Summary> {
+    store
         .list_agents()?
         .into_iter()
         .find(|a| a.id == id)
-        .ok_or_else(agent_missing)?))
+        .ok_or_else(agent_missing)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use vaultos_core::mask::Masker;
+use vaultos_core::mask::{maskable, Masker};
 use zeroize::Zeroizing;
 
 /// Both the default and the ceiling for a synchronous agent command.
@@ -162,16 +162,39 @@ fn pump(mut from: impl Read, mut masker: Option<Masker>, mut sink: impl FnMut(&[
 /// output reaches this process's stdout and stderr, masked unless `mask` is false. ^C goes
 /// to the program, and this process waits for it. Returns its exit code.
 pub fn stream(program: &Program, mask: bool) -> std::io::Result<i32> {
+    stream_with_files(program, mask, &[])
+}
+
+/// File contents need the same masking as environment variables, without putting
+/// those contents back in the command's environment.
+pub fn stream_with_files(
+    program: &Program,
+    mask: bool,
+    files: &[(String, Zeroizing<String>)],
+) -> std::io::Result<i32> {
     let mut cmd = program.command(false)?;
     if !mask {
         let status = cmd.status()?;
         return Ok(exit_code(status));
     }
+    let secrets = program.env.iter().chain(files);
+    let skipped: Vec<_> = secrets
+        .clone()
+        .filter(|(_, v)| !v.is_empty() && !maskable(v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !skipped.is_empty() {
+        eprintln!(
+            "VaultOS warning: cannot mask short whitespace-only values for {}",
+            skipped.join(", ")
+        );
+    }
+    let masker = Masker::new(secrets.map(|(_, v)| v.as_str()));
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     ignore_interrupts();
     let (done_tx, done_rx) = mpsc::channel();
     let out = child.stdout.take().map(|s| {
-        let m = program.masker();
+        let m = masker.clone();
         let tx = done_tx.clone();
         std::thread::spawn(move || {
             pump(s, Some(m), |b| {
@@ -182,7 +205,7 @@ pub fn stream(program: &Program, mask: bool) -> std::io::Result<i32> {
         })
     });
     let err = child.stderr.take().map(|s| {
-        let m = program.masker();
+        let m = masker;
         let tx = done_tx.clone();
         std::thread::spawn(move || {
             pump(s, Some(m), |b| {
