@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vaultos_core::canon::record_hash;
-use vaultos_core::store::SyncChanges;
+use vaultos_core::store::{SyncChanges, VAULT_FILE};
 use vaultos_core::{Fields, KdfParams, SecretString, Store};
 use vaultos_sync::Sync;
 
@@ -627,6 +627,46 @@ fn configure(repo: &Path) {
     ] {
         git(&["-C", r, "config", k, v]);
     }
+}
+
+#[test]
+fn unconfigured_pull_reports_fetch_errors_before_asking_for_sync_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("checkout");
+    let remote = root.path().join("unreachable.git");
+    let r = repo.to_str().unwrap();
+    let url = remote.to_str().unwrap();
+    git(&["init", "--quiet", "-b", "main", r]);
+    git(&["-C", r, "remote", "add", "origin", url]);
+    let mut a = Dev::new(root.path(), "a", &repo);
+    a.set("Example", "K", "synthetic");
+    let vault = a.store.data_dir().join(VAULT_FILE);
+    let before = std::fs::read(&vault).unwrap();
+
+    let e = a.sync.pull_remote(&mut a.store, false).unwrap_err();
+    assert_eq!(e.code, "REMOTE_UNREACHABLE", "{e}");
+    assert!(
+        e.message.starts_with("cannot update the sync repo: "),
+        "{e}"
+    );
+    assert!(e.message.contains("unreachable.git"), "{e}");
+    assert!(std::fs::read(&vault).unwrap() == before);
+    assert!(!a.store.data_dir().join("backups").exists());
+
+    // Give origin a real sync checkout, still without enrolling this device.
+    configure(&repo);
+    a.sync.ensure_dirs().unwrap();
+    git(&["-C", r, "add", "vaultos-sync.json"]);
+    git(&["-C", r, "commit", "--quiet", "-m", "Sync repository"]);
+    git(&["clone", "--quiet", "--bare", r, url]);
+    let e = a.sync.pull_remote(&mut a.store, false).unwrap_err();
+    assert!(a.sync.git.remote_head().is_some(), "origin was fetched");
+    assert_eq!(e.code, "NOT_CONFIGURED", "{e}");
+    assert!(
+        e.message.contains("Initialize sync on this device first"),
+        "{e}"
+    );
+    assert!(std::fs::read(&vault).unwrap() == before);
 }
 
 #[test]

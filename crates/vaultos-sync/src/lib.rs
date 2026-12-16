@@ -2237,13 +2237,18 @@ impl Sync {
     /// until they are committed. They are this device's own output, so the next round commits
     /// them before it fetches, if they verify and nothing else changed.
     pub fn commit_leftovers(&self, store: &Store) -> Result<()> {
-        self.finish_transition(&self.keys(store)?)?;
+        // Only the authenticated index can hold a pending migration or rotation.
+        // A fresh checkout must be able to fetch before it needs device keys.
+        if regular_file(&self.index_path(), true, MAX_VAULT_BYTES)?.is_some() {
+            self.finish_transition(&self.keys(store)?)?;
+        }
         // A push that stopped between its first file and its manifest left files no manifest
         // signs. Finishing it here, before anything verifies the repository, keeps a crash
         // from reading as tampering.
-        if self
-            .keys(store)
-            .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
+        if self.journal_path().exists()
+            && self
+                .keys(store)
+                .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
         {
             self.push_local(store)?;
         }
@@ -3146,6 +3151,54 @@ mod tests {
             .dir("manifests")
             .join(format!("{}.json", keys.machine_id));
         read_json(&file, MAX_MANIFEST).expect("manifest")["manifest"].take()
+    }
+
+    #[test]
+    fn pull_finishes_a_pending_migration_before_verifying_leftovers() {
+        let root = tempfile::tempdir().expect("root");
+        let repo = root.path().join("repo");
+        let remote = root.path().join("remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main"])
+            .arg(&remote)
+            .status()
+            .expect("git init")
+            .success());
+        git::prepare(&repo, remote.to_str().expect("path")).expect("checkout");
+        let (mut store, sync, _) = device(root.path(), "a", &repo, "A");
+        let keys = sync.keys(&store).expect("keys");
+        let marker = repo.join(MARKER);
+        write_json(&marker, &json!({"app":APP,"version":2})).expect("v2 marker");
+        let paths = sync.git.changed_paths().expect("paths");
+        assert!(sync.git.commit_paths(&paths, "Format 2", &[]).ok);
+        assert!(sync.git.push().ok);
+
+        // The migration saved its signed snapshot in the index and stopped
+        // after writing the manifest, with the old marker still in the checkout.
+        let signed = Checked::default().sign(&keys, 1, Map::new(), 0);
+        let mut idx = sync.read_index(&keys).expect("index");
+        idx.transition = Some(
+            serde_json::from_value(json!({
+                "signed": signed, "previous": null, "old": {},
+                "marker": {"app": APP, "version": MARKER_VERSION}
+            }))
+            .expect("transition"),
+        );
+        sync.write_index(&keys, &mut idx)
+            .expect("pending migration");
+        let manifest = sync
+            .dir("manifests")
+            .join(format!("{}.json", keys.machine_id));
+        write_json(&manifest, &signed).expect("new manifest");
+
+        sync.pull_remote(&mut store, false)
+            .expect("recover and pull");
+        assert_eq!(
+            read_json(&marker, 1024).expect("marker")["version"],
+            MARKER_VERSION
+        );
+        assert!(sync.read_index(&keys).expect("index").transition.is_none());
+        assert!(sync.git.changed_paths().expect("committed").is_empty());
     }
 
     #[test]
