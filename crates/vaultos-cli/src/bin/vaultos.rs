@@ -15,7 +15,7 @@ mod server;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -121,16 +121,27 @@ enum Command {
     Edit(SetItem),
     /// Move a key to the Trash
     Remove { project: String, key: String },
-    /// Import an absolute .env file. Shows new and existing key names, never values
+    /// Import an absolute .env file. Shows new and overwritten key names, never values
+    ///
+    /// Confirm the listed changes on the terminal. With --password-stdin, saving
+    /// requires --expect from a reviewed dry run or an exact --overwrite list.
     Import {
         project: String,
         file: PathBuf,
-        /// Preview the keys without saving
+        /// Preview the keys and get a digest for --expect without saving
         #[arg(long, conflicts_with = "stop_backend")]
         dry_run: bool,
-        /// Allow this import to replace existing keys
-        #[arg(long, conflicts_with = "dry_run")]
-        overwrite: bool,
+        /// Require exactly these existing keys to be replaced (new keys are also imported)
+        #[arg(
+            long,
+            value_name = "KEY,...",
+            value_delimiter = ',',
+            conflicts_with_all = ["dry_run", "expect"]
+        )]
+        overwrite: Vec<String>,
+        /// Require the exact file and target reviewed in a dry run
+        #[arg(long, value_name = "DIGEST", conflicts_with = "dry_run")]
+        expect: Option<String>,
     },
     /// Write a project's keys into an absolute file, replacing it
     Inject {
@@ -228,7 +239,7 @@ enum Command {
         /// Request IDs from vaultos requests
         #[arg(required_unless_present = "all", conflicts_with = "all")]
         ids: Vec<String>,
-        /// Approve every pending access request, leaving key approvals alone
+        /// Review all pending access requests on the terminal. Cannot be used with --password-stdin
         #[arg(long)]
         all: bool,
     },
@@ -764,8 +775,8 @@ impl Ctx {
         self.with_admin(owner, password, |send| send(build()?))
     }
 
-    /// A batch decision first lists and then submits exactly the reviewed
-    /// requests. Ask for credentials once, verifying each POST in the owner.
+    /// Ask for credentials once for preview and commit. The owner verifies
+    /// each POST independently.
     fn with_admin(
         &self,
         owner: AdminOwner,
@@ -782,7 +793,7 @@ impl Ctx {
                         && !matches!(
                             &command,
                             Admin::Connect { dry_run: true, .. }
-                                | Admin::ImportEnv { dry_run: true, .. }
+                                | Admin::ImportEnv { expect: None, .. }
                         )
                     {
                         let _ = open.store.purge_expired_trash(HUMAN);
@@ -815,6 +826,101 @@ impl Ctx {
                 })
             }
         }
+    }
+
+    /// Callers must check the explicit selection before a noninteractive review.
+    /// Keep both the interactive question and its answer on the controlling
+    /// terminal, even when a parent redirects stdin, stdout or stderr.
+    fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
+        let details = serde_json::to_string_pretty(details)
+            .map_err(|_| Fail::new("Cannot encode the review"))?;
+        let display_error = |_| Fail::new("Cannot display the review");
+        if self.password_stdin {
+            return writeln!(std::io::stderr().lock(), "{details}").map_err(display_error);
+        }
+        let mut tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| Fail::new("Cannot open the terminal for confirmation"))?;
+        write!(tty, "{details}\n{question} [y/N] ")
+            .and_then(|()| tty.flush())
+            .map_err(display_error)?;
+        let mut answer = String::new();
+        BufReader::new(tty)
+            .read_line(&mut answer)
+            .map_err(|_| Fail::new("Cannot read confirmation from the terminal"))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(Fail::new("Canceled. Nothing changed."));
+        }
+        Ok(())
+    }
+
+    fn import_env(
+        &self,
+        project: String,
+        file: &Path,
+        dry_run: bool,
+        mut overwrite: Vec<String>,
+        expect: Option<String>,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize, serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Review {
+            project: String,
+            created_project: bool,
+            new_keys: Vec<String>,
+            overwritten_keys: Vec<String>,
+            #[serde(skip_serializing)]
+            digest: String,
+        }
+
+        if !file.is_absolute() {
+            return Err(Fail::usage("Specify an absolute file path"));
+        }
+        let contents = vaultos_core::env::read_import(file)?;
+        let result = self.with_admin(self.admin_owner()?, None, |send| {
+            let preview = send(Admin::ImportEnv {
+                project: project.clone(),
+                contents: contents.clone(),
+                expect: None,
+            })?;
+            if dry_run {
+                return Ok(preview);
+            }
+            if self.password_stdin && overwrite.is_empty() && expect.is_none() {
+                emit(&preview)?;
+                return Err(Fail::usage(
+                    "Nothing imported. With --password-stdin, use --expect DIGEST from a dry run or --overwrite KEY,... for the exact replacements.",
+                ));
+            }
+            let review: Review = serde_json::from_value(preview)
+                .map_err(|_| Fail::new("Invalid import review from the owner"))?;
+            if expect.is_some_and(|digest| digest != review.digest) {
+                return Err(Fail::new(
+                    "The file or target differs from --expect. Review the import again.",
+                ));
+            }
+            if !overwrite.is_empty() {
+                let mut actual = review.overwritten_keys.clone();
+                actual.sort_unstable();
+                overwrite.sort_unstable();
+                if overwrite != actual {
+                    return Err(Fail::new(
+                        "Nothing imported. --overwrite must match overwrittenKeys exactly. Check with --dry-run.",
+                    ));
+                }
+            }
+            self.confirm_review(&review, "Import these keys?")?;
+            // Never reopen the path after review. The owner rechecks this
+            // snapshot against the current project under its store lock.
+            send(Admin::ImportEnv {
+                project,
+                contents,
+                expect: Some(review.digest),
+            })
+        })?;
+        emit(&result)
     }
 
     fn set_item(&self, item: SetItem, edit: bool) -> Result<()> {
@@ -1406,25 +1512,8 @@ fn run(cli: Cli) -> Result<()> {
             file,
             dry_run,
             overwrite,
-        } => {
-            if !file.is_absolute() {
-                return Err(Fail::usage("Specify an absolute file path"));
-            }
-            let contents = vaultos_core::env::read_import(&file)?;
-            let result = ctx.execute(ctx.admin_owner()?, None, || {
-                Ok(Admin::ImportEnv {
-                    project,
-                    contents,
-                    overwrite,
-                    dry_run,
-                })
-            })?;
-            emit(&result)?;
-            if !dry_run && result["imported"] != true {
-                return Err(Fail::new("Nothing imported. Review overwrittenKeys and repeat with --overwrite to replace them."));
-            }
-            Ok(())
-        }
+            expect,
+        } => ctx.import_env(project, &file, dry_run, overwrite, expect),
         Command::Inject {
             project,
             file,

@@ -77,8 +77,9 @@ pub enum Admin {
         project: String,
         #[serde(with = "secret")]
         contents: SecretString,
-        overwrite: bool,
-        dry_run: bool,
+        /// Omit for a preview. A commit must match the owner's review digest.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expect: Option<String>,
     },
     Agents,
     Connect {
@@ -126,7 +127,7 @@ impl Admin {
                 | Self::Project { .. }
                 | Self::Keys { .. }
                 | Self::Show { .. }
-                | Self::ImportEnv { dry_run: true, .. }
+                | Self::ImportEnv { expect: None, .. }
                 | Self::Agents
                 | Self::Connect { dry_run: true, .. }
                 | Self::AccessRequests
@@ -208,17 +209,23 @@ impl Admin {
             Self::ImportEnv {
                 project,
                 contents,
-                overwrite,
-                dry_run,
+                expect,
             } => {
                 let import = crate::env::EnvImport::parse(&contents)?;
                 let preview = import.preview(store, &project)?;
+                let digest = store.env_import_digest(&preview, &contents)?;
                 let mut result = json!(preview);
-                let save = !dry_run && (overwrite || preview.overwritten_keys.is_empty());
-                if save {
+                if let Some(expected) = &expect {
+                    if !crate::crypto::ct_eq(expected.as_bytes(), digest.as_bytes()) {
+                        return Err(Error::Conflict(
+                            "The file or target changed. Review the import again.".into(),
+                        ));
+                    }
                     import.apply(store, &preview)?;
+                } else {
+                    result["digest"] = json!(digest);
                 }
-                result["imported"] = json!(save);
+                result["imported"] = json!(expect.is_some());
                 result
             }
             Self::Agents => json!(store.list_agents()?),
@@ -344,8 +351,7 @@ mod tests {
         assert!(!format!("{request:?}").contains("test-"));
         assert!(serde_json::to_value(request)? == body);
         for command in [
-            json!({"importEnv": {"project": "P", "contents": "KEY=test-value",
-                "dryRun": true, "overwrite": false}}),
+            json!({"importEnv": {"project": "P", "contents": "KEY=test-value"}}),
             json!({"connect": {"name": "tool", "projects": ["P"],
                 "token": "test-token", "dryRun": true}}),
         ] {
@@ -358,6 +364,9 @@ mod tests {
             json!({"password": "p", "command": "unlock"}),
             json!({"password": "p", "command": "projects", "approved": true}),
             json!({"password": "p", "command": {"enroll": {"name":"x", "tokenFile":"x"}}}),
+            json!({"password": "p", "command": {"importEnv": {
+                "project": "P", "contents": "K=test-value", "dryRun": false, "overwrite": true
+            }}}),
         ] {
             assert!(serde_json::from_value::<Request>(invalid).is_err());
         }

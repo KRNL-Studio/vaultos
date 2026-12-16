@@ -30,8 +30,11 @@ vaultos approve --all       # alternatively, review the entire pending list
 vaultos deny ID1 ID2        # decline selected requests
 ```
 
-An interactive terminal shows the proposed grants before asking for confirmation.
-With `--password-stdin`, the command itself authorizes the listed selection.
+The CLI shows the selected requests before applying a decision. Review the
+grants and confirm on the controlling terminal (`/dev/tty`). Press Enter to
+cancel. With `--password-stdin`, pass the exact request IDs. The CLI prints
+those requests to stderr and applies the decision without another prompt.
+`approve --all` requires interactive confirmation and rejects `--password-stdin`.
 Approval adds projects to existing grants and leaves other permissions alone.
 Requests that arrive after review stay pending. A changed selection needs a
 fresh review. `vaultos pending` handles a separate decision about injecting
@@ -59,9 +62,16 @@ identity. Changing `--name` points that tool's entry at the chosen agent.
 overrides `~/.codex`. Both clients get absolute `VAULTOS_DATA_DIR` and
 `VAULTOS_AGENT_TOKEN_FILE` paths. The shell also gets `VAULTOS_AGENT_CLI`,
 the path to `vaultos-agent`. Keep `vaultos-mcp` and `vaultos-agent` next to
-`vaultos`. The tool settings contain paths only. Before replacing an existing
-config, VaultOS makes a private sibling copy named `.vaultos.bak` after the
-filename, then `.vaultos.bak.1` and so on. Treat backups as sensitive because
+`vaultos`. The tool settings contain paths only.
+
+If a dotfile manager links a config file or folder, VaultOS leaves the link in
+place and atomically updates the resolved file. You must own the target file
+and its folder, and neither may be writable by the group or other users.
+Dangling links and hard-linked files are refused. The limit is 64 MiB for
+`.claude.json` and 8 MiB each for `settings.json` and `config.toml`.
+Before replacing an existing config, VaultOS makes a private copy beside the
+resolved file. It appends `.vaultos.bak` to the filename, then `.vaultos.bak.1`
+and so on. Treat backups as sensitive because
 the original settings may contain other credentials. Unchanged files are left
 alone. Resolve conflicting server entries or inline token overrides before retrying.
 
@@ -253,18 +263,34 @@ In a desktop project, choose **Import .env…**, select the file and review
 **New keys** and **Will overwrite**. Cancel to discard the preview. Confirmation
 uses the reviewed file contents and checks for changes to those keys.
 
+For a terminal import, run one command with the absolute path to a regular
+UTF-8 file of at most 1 MiB.
+
 ```sh
-vaultos import "Example App" /absolute/project/.env --dry-run
 vaultos import "Example App" /absolute/project/.env
-vaultos import "Example App" /absolute/project/.env --overwrite
 ```
 
-The human CLI accepts an absolute path to a regular UTF-8 file of at most 1 MiB.
-It reports `newKeys` and `overwrittenKeys` without values. A normal import
-creates a missing project and saves all keys together. If any key already
-exists, the command exits with an error and saves none. Check the list before
-using `--overwrite`, which authorizes replacements in the file you supply on
-that run. Both paths work with the owner running and unlocked.
+Check the project, `newKeys` and `overwrittenKeys` on the terminal. Press Enter
+to cancel or type `y` to import. The CLI reads the file once and shows only
+names. Confirmation saves that same snapshot in one batch, creating the project
+if needed. If the project or a reviewed item changes during confirmation,
+review the import again. This works offline and with an unlocked owner.
+
+For automation, first run a preview and review the names. Pass the returned
+`digest` as `DIGEST` below. Supply the password on stdin for the second command.
+
+```sh
+vaultos import "Example App" /absolute/project/.env --dry-run
+vaultos --password-stdin import "Example App" /absolute/project/.env --expect DIGEST
+```
+
+With `--password-stdin`, saving requires either `--expect DIGEST` or an exact
+list of replacements such as `--overwrite API_KEY,DATABASE_URL`. Use
+`--expect` to bind the import to the reviewed file bytes and vault target,
+including for a file with only new keys. The list form checks only which
+existing keys will be replaced. It also imports any new keys in that file.
+Use it only with trusted input. Both forms print the key names to stderr
+before saving. Values stay out of the review and result.
 
 ### Without the desktop
 

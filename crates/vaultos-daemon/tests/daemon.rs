@@ -355,6 +355,30 @@ fn browser_requests_and_bad_bodies_are_refused() {
 }
 
 #[test]
+fn admin_import_requires_the_digest_for_these_bytes_and_this_target() {
+    let f = setup(&[]);
+    f.unlock();
+    let owner = f.owner();
+    let import = |contents: &str, expect: &Value| {
+        let body = json!({"password": PW, "command": {"importEnv": {
+            "project": "Example App", "contents": contents, "expect": expect
+        }}});
+        owner.owner("POST", "/human/admin", Some(&body))
+    };
+    let input = "HUMAN_KEY=disposable-value";
+    let preview = import(input, &Value::Null).unwrap();
+    assert_eq!(preview["imported"], false);
+    assert!(!preview.to_string().contains("disposable-value"));
+    let digest = &preview["digest"];
+    assert!(digest.is_string());
+    let changed = import("HUMAN_KEY=disposable-other", digest);
+    assert_eq!(refused(changed).1, Some(409));
+    assert_eq!(import(input, digest).unwrap()["imported"], true);
+    // The same key is still an overwrite, but its revision has changed.
+    assert_eq!(refused(import(input, digest)).1, Some(409));
+}
+
+#[test]
 fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_header() {
     let f = setup(&vaultos_core::agents::ALL_SCOPES);
     let owner = f.owner();
@@ -383,7 +407,7 @@ fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_head
         json!("accessRequests"),
         json!({"connect":{"name":"worker","projects":["Example App"],"dryRun":false}}),
         json!({"decideAccess":{"reviews":[],"approve":true}}),
-        json!({"importEnv":{"project":"Example App","contents":"K=test","dryRun":false,"overwrite":true}}),
+        json!({"importEnv":{"project":"Example App","contents":"K=test","expect":"wrong"}}),
         change.clone(),
         json!({"enroll":{"name":"Other"}}),
         json!({"grant":{"name":"Test Agent","projects":"all"}}),

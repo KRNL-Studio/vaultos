@@ -511,8 +511,20 @@ fn the_human_adds_and_imports_keys_without_values_in_arguments_or_output() {
     let file = env.work.join("import.env");
     std::fs::write(&file, "A_KEY=synthetic-a\nB_KEY=synthetic-b\n").unwrap();
     let file = file.to_string_lossy().into_owned();
-    let imported = env.admin(&["import", "Imported", &file]);
-    assert!(!imported.stdout.contains("synthetic-a"));
+    let preview = env.admin(&["import", "Imported", &file, "--dry-run"]);
+    let review = preview.json();
+    assert_eq!(review["newKeys"], json!(["A_KEY", "B_KEY"]));
+    assert_eq!(review["imported"], false);
+    let digest = review["digest"].as_str().unwrap();
+    let imported = env.admin(&["import", "Imported", &file, "--expect", digest]);
+    for output in [
+        &preview.stdout,
+        &preview.stderr,
+        &imported.stdout,
+        &imported.stderr,
+    ] {
+        assert!(!output.contains("synthetic-a") && !output.contains("synthetic-b"));
+    }
     let imported = imported.json();
     assert_eq!(imported["keys"], json!(["A_KEY", "B_KEY"]));
     assert_eq!(imported["createdProject"], true);

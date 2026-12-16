@@ -3,8 +3,12 @@
 use super::{actions, mode, Env, Out, PW, VALUE};
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vaultos_client::read_token_file;
@@ -74,6 +78,80 @@ fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
 
 fn config(path: &Path) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+/// Give the CLI its own controlling terminal, with all three standard streams
+/// redirected. A piped "y" must never answer the terminal question.
+fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)) -> Out {
+    fn until(tty: &mut fs::File, prompt: &str) -> String {
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(prompt.as_bytes()) {
+            let mut fd = libc::pollfd {
+                fd: tty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd points to one initialized poll descriptor.
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, 15_000) },
+                1,
+                "waiting for {prompt}"
+            );
+            let mut buf = [0; 1024];
+            let n = tty.read(&mut buf).unwrap();
+            assert!(n > 0, "terminal closed before {prompt}");
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two fresh descriptors. No name or settings requested.
+    let (mut tty, terminal) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        for fd in [master, slave] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
+    command
+        .env_clear()
+        .env("HOME", &env.root)
+        .env("VAULTOS_DATA_DIR", &env.data)
+        .current_dir(&env.work)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the child only performs system calls on its own descriptors
+    // before exec. The parent keeps its terminal and session unchanged.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    until(&mut tty, "Master password: ");
+    writeln!(tty, "{PW}").unwrap();
+    let details = until(&mut tty, "[y/N] ");
+    review(&details);
+    writeln!(tty, "{answer}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(terminal);
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
 }
 
 #[test]
@@ -269,6 +347,99 @@ fn codex_preserves_comments_policy_and_other_servers_and_supports_inline_tables(
 }
 
 #[test]
+fn connect_updates_safe_link_targets_and_accepts_a_large_claude_database() {
+    let env = fixture();
+    let dotfiles = env.root.join("dotfiles");
+    fs::create_dir(&dotfiles).unwrap();
+    fs::set_permissions(&dotfiles, fs::Permissions::from_mode(0o755)).unwrap();
+    let target = dotfiles.join("claude-db");
+    let original = format!(r#"{{"large":"{}"}}"#, "a".repeat(8 * 1024 * 1024));
+    fs::write(&target, &original).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let old_inode = target.metadata().unwrap().ino();
+    let link = env.root.join(".claude.json");
+    symlink("dotfiles/claude-db", &link).unwrap();
+    let folder = env.root.join(".claude");
+    symlink("dotfiles", &folder).unwrap();
+    let preview = connect(&env, &["claude", "--dry-run"]).json();
+    assert_eq!(preview["config"][0]["file"], json!(target));
+    assert_eq!(target.metadata().unwrap().ino(), old_inode);
+    assert!(!dotfiles.join("settings.json").exists());
+    let result = connect(&env, &["claude"]).json();
+    assert_eq!(result["config"], preview["config"]);
+    assert!(link.is_symlink() && folder.is_symlink());
+    assert_ne!(target.metadata().unwrap().ino(), old_inode);
+    assert!(target.metadata().unwrap().len() > 8 * 1024 * 1024);
+    assert!(config(&link)["mcpServers"]["vaultos"]["command"].is_string());
+    assert!(config(&folder.join("settings.json"))["env"]["VAULTOS_AGENT_CLI"].is_string());
+    let backup = dotfiles.join("claude-db.vaultos.bak");
+    assert!(fs::read_to_string(&backup).unwrap() == original);
+    assert_eq!(mode(&backup), 0o600);
+    assert_eq!(mode(&target), 0o600);
+
+    let codex = env.root.join(".codex");
+    symlink("dotfiles", &codex).unwrap();
+    let toml = dotfiles.join("codex.toml");
+    fs::write(&toml, "# keep\n").unwrap();
+    fs::set_permissions(&toml, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink("codex.toml", dotfiles.join("config.toml")).unwrap();
+    connect(&env, &["codex"]).json();
+    assert!(codex.is_symlink() && codex.join("config.toml").is_symlink());
+    assert!(fs::read_to_string(&toml)
+        .unwrap()
+        .contains("[mcp_servers.vaultos]"));
+    assert_eq!(
+        fs::read_to_string(dotfiles.join("codex.toml.vaultos.bak")).unwrap(),
+        "# keep\n"
+    );
+}
+
+#[test]
+fn connect_refuses_unsafe_or_missing_link_targets_before_enrollment() {
+    let env = fixture();
+    let codex = env.root.join(".codex");
+    let dir = env.root.join("dotfiles");
+    fs::create_dir(&dir).unwrap();
+    symlink(&dir, &codex).unwrap();
+    let file = dir.join("config.toml");
+    let target = dir.join("managed.toml");
+    let refused = |name: &str| {
+        let out = connect(&env, &["codex"]);
+        assert_ne!(out.code, 0);
+        assert!(out.stderr.contains(name), "{}", out.stderr);
+        assert!(!env.data.join("agents").exists());
+        assert!(!dir.join("managed.toml.vaultos.bak").exists());
+    };
+    for mode in [0o770, 0o707] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        refused("config.toml");
+        assert!(!file.exists());
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&target, &file).unwrap();
+    refused("config.toml");
+    fs::write(&target, "model = 'custom'\n").unwrap();
+    for mode in [0o660, 0o602] {
+        fs::set_permissions(&target, fs::Permissions::from_mode(mode)).unwrap();
+        refused("managed.toml");
+    }
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::hard_link(&target, dir.join("second-name")).unwrap();
+    refused("managed.toml");
+    assert!(file.is_symlink() && codex.is_symlink());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "model = 'custom'\n");
+
+    let claude = env.root.join(".claude.json");
+    fs::File::create(&claude)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    let too_large = connect(&env, &["claude"]);
+    assert_ne!(too_large.code, 0);
+    assert!(too_large.stderr.contains(".claude.json") && too_large.stderr.contains("64 MiB"));
+}
+
+#[test]
 fn failed_preflight_and_revocations_never_replace_identity_or_client_settings() {
     let env = fixture();
     let codex = env.root.join(".codex");
@@ -285,6 +456,7 @@ fn failed_preflight_and_revocations_never_replace_identity_or_client_settings() 
         fs::write(&config, text).unwrap();
         let bad = connect(&env, &["codex"]);
         assert_ne!(bad.code, 0);
+        assert!(bad.stderr.contains("config.toml"));
         assert!(!bad.stderr.contains("private-setting") && !bad.stdout.contains("private-setting"));
         assert!(fs::read_to_string(&config).unwrap() == text);
     }
@@ -382,8 +554,16 @@ fn live_grants_are_additive_and_only_cover_the_reviewed_agents() {
         assert_ne!(env.admin(&["approve", a, "missing"]).code, 0);
         assert_ne!(env.admin(&["approve", a, a]).code, 0);
         assert_ne!(env.admin(&["approve", "--all", b]).code, 0);
+        let blanket = env.admin(&["approve", "--all"]);
+        assert_eq!(blanket.code, 2);
+        assert!(blanket.stderr.contains("--password-stdin"));
         assert_eq!(env.admin(&["requests"]).json(), requested);
-        let decision = env.admin(&["approve", a, b]).json();
+        let approved = env.admin(&["approve", a, b]);
+        let decision = approved.json();
+        assert_eq!(
+            serde_json::from_str::<Value>(&approved.stderr).unwrap(),
+            decision["requests"]
+        );
         assert_eq!(decision["approved"], true);
         assert_eq!(decision["requests"][0]["agent"], "codex");
         assert_eq!(decision["requests"][1]["agent"], "claude");
@@ -408,17 +588,30 @@ fn live_grants_are_additive_and_only_cover_the_reviewed_agents() {
         assert_eq!(env.admin(&["requests"]).json(), json!([]));
         connect(&env, &["claude", "--project", "Example App"]).json();
         connect(&env, &["codex", "--name", "third", "--project", "Other"]).json();
+        let args = ["approve", "--all"];
+        let check = |review: &str| {
+            assert!(review.contains("claude") && review.contains("third"));
+            assert!(review.contains("Example App") && review.contains("Other"));
+            assert!(review.contains("Approve these 2"));
+        };
+        let canceled = interactive(&env, &args, "n", check);
+        assert_ne!(canceled.code, 0);
+        assert_eq!(env.admin(&["requests"]).json().as_array().unwrap().len(), 2);
+        let confirmed = interactive(&env, &args, "yes", |review| {
+            check(review);
+            connect(&env, &["claude", "--name", "late", "--project", "Other"]).json();
+        });
+        assert_eq!(confirmed.json()["requests"].as_array().unwrap().len(), 2);
+        let pending = env.admin(&["requests"]).json();
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        assert_eq!(pending[0]["agent"], "late");
+        let denied = env.admin(&["deny", pending[0]["id"].as_str().unwrap()]);
         assert_eq!(
-            env.admin(&["approve", "--all"]).json()["requests"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
+            serde_json::from_str::<Value>(&denied.stderr).unwrap(),
+            pending
         );
-        assert_eq!(
-            env.admin(&["approve", "--all"]).json()["requests"],
-            json!([])
-        );
+        assert_eq!(denied.json()["approved"], false);
+        assert_eq!(env.admin(&["requests"]).json(), json!([]));
         assert!(handle.is_unlocked());
     });
     assert_eq!(env.admin(&["requests"]).json(), json!([]));
@@ -440,14 +633,16 @@ fn desktop_activation_and_stale_decisions_are_checked_by_the_owner() {
         connect(&env, &["codex"]).json();
         let token = read_token_file(&env.data.join("agents/claude.token")).unwrap();
         assert_ne!(env.agent(&["whoami"], "", token.expose()).code, 0);
-        assert_ne!(env.admin(&["approve", "--all"]).code, 0);
+        let requests = env.admin(&["requests"]).json();
+        let refused = env.admin(&["approve", requests[0]["id"].as_str().unwrap()]);
+        assert_ne!(refused.code, 0);
+        assert!(refused.stderr.contains("desktop"));
         assert_ne!(
             env.admin(&["agents", "grant", "claude", "--all-projects"])
                 .code,
             0
         );
-        let reviews: Vec<AccessReview> =
-            serde_json::from_value(env.admin(&["requests"]).json()).unwrap();
+        let reviews: Vec<AccessReview> = serde_json::from_value(requests).unwrap();
         assert_eq!(reviews.len(), 2);
         assert!(reviews.iter().all(|r| r.enrollment));
         // The real desktop passes the selected snapshot to the same owner store.
@@ -484,6 +679,108 @@ fn desktop_activation_and_stale_decisions_are_checked_by_the_owner() {
 }
 
 #[test]
+fn interactive_import_saves_the_reviewed_bytes_and_rechecks_the_live_target() {
+    let env = Env::with_vault();
+    let file = env.path("work/.env");
+    let args = ["import", "Example App", &file];
+    let original = "NEW=disposable-one\nHUMAN_KEY=disposable-two\n";
+    fs::write(&file, original).unwrap();
+    with_owner(&env, |handle| {
+        env.admin(&["unlock"]).json();
+        let check = |text: &str| {
+            assert!(text.contains("newKeys") && text.contains("NEW"));
+            assert!(text.contains("overwrittenKeys") && text.contains("HUMAN_KEY"));
+            assert!(!text.contains("disposable-") && !text.contains(VALUE));
+        };
+        assert_ne!(interactive(&env, &args, "", check).code, 0);
+        assert!(handle.with_store(|s| s.find_item("Example App", "NEW").unwrap().is_none()));
+
+        let stale = interactive(&env, &args, "yes", |review| {
+            check(review);
+            env.human(
+                &["--password-stdin", "edit", "Example App", "HUMAN_KEY"],
+                &format!("{PW}\ndisposable-concurrent\n"),
+            )
+            .json();
+        });
+        assert_ne!(stale.code, 0);
+        assert!(stale.stderr.contains("changed"));
+        handle.with_store(|s| {
+            assert!(s.find_item("Example App", "NEW").unwrap().is_none());
+            assert!(
+                s.reveal("Example App", "HUMAN_KEY", "human")
+                    .unwrap()
+                    .value
+                    .expose()
+                    == "disposable-concurrent"
+            );
+        });
+
+        let saved = interactive(&env, &args, "y", |review| {
+            check(review);
+            fs::write(&file, "NEW=changed\nHUMAN_KEY=changed\nPLANTED=changed\n").unwrap();
+        });
+        assert_eq!(saved.json()["imported"], true);
+        handle.with_store(|s| {
+            assert!(s.find_item("Example App", "PLANTED").unwrap().is_none());
+            for (key, expected) in [("NEW", "disposable-one"), ("HUMAN_KEY", "disposable-two")] {
+                assert!(
+                    s.reveal("Example App", key, "human")
+                        .unwrap()
+                        .value
+                        .expose()
+                        == expected
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn offline_import_requires_the_reviewed_digest_or_an_exact_overwrite_set() {
+    let env = Env::with_vault();
+    let file = env.path("work/.env");
+    let project = "Example App";
+    let original = "NEW=disposable-one\nHUMAN_KEY=disposable-two\n";
+    fs::write(&file, original).unwrap();
+    let preview = env.admin(&["import", project, &file, "--dry-run"]).json();
+    let digest = preview["digest"].as_str().unwrap();
+    let save = ["import", project, &file, "--expect", digest];
+    let vault = env.data.join("vault.enc");
+    let before = fs::read(&vault).unwrap();
+    for changed in [
+        original.replace("disposable-one", "disposable-other"),
+        format!("{original}PLANTED=disposable-extra\n"),
+        format!("{original}# comment only\n"),
+    ] {
+        fs::write(&file, changed).unwrap();
+        let refused = env.admin(&save);
+        assert_ne!(refused.code, 0);
+        assert!(refused.stderr.contains("--expect") && !refused.stderr.contains("disposable-"));
+    }
+    fs::write(&file, original).unwrap();
+    assert_ne!(
+        env.admin(&["import", "Other", &file, "--expect", digest])
+            .code,
+        0
+    );
+    assert_ne!(
+        env.admin(&["import", project, &file, "--overwrite"]).code,
+        0
+    );
+    assert!(fs::read(&vault).unwrap() == before);
+    assert_eq!(env.admin(&save).json()["imported"], true);
+    assert_ne!(env.admin(&save).code, 0);
+    assert_ne!(
+        env.admin(&["import", project, &file, "--overwrite", "HUMAN_KEY"])
+            .code,
+        0
+    );
+    let overwrite = env.admin(&["import", project, &file, "--overwrite", "HUMAN_KEY,NEW"]);
+    assert_eq!(overwrite.json()["imported"], true);
+}
+
+#[test]
 fn live_dotenv_import_previews_and_commits_one_value_free_batch() {
     let env = Env::with_vault();
     let file = env.path("work/.env.local");
@@ -500,6 +797,7 @@ fn live_dotenv_import_previews_and_commits_one_value_free_batch() {
                 "Example App",
                 &file,
                 "--overwrite",
+                "HUMAN_KEY",
             ],
             "wrong\n",
         );
@@ -521,9 +819,15 @@ fn live_dotenv_import_previews_and_commits_one_value_free_batch() {
                     == VALUE
             );
         });
-        let after = env.admin(&["import", "Example App", &file, "--overwrite"]);
+        for mismatch in ["OTHER", "HUMAN_KEY,NEW", "HUMAN_KEY,HUMAN_KEY", ""] {
+            let result = env.admin(&["import", "Example App", &file, "--overwrite", mismatch]);
+            assert_ne!(result.code, 0);
+            assert!(result.stderr.contains("--overwrite"));
+        }
+        let after = env.admin(&["import", "Example App", &file, "--overwrite", "HUMAN_KEY"]);
         assert_eq!(after.json()["imported"], true);
         assert_eq!(after.json()["keys"], json!(["NEW", "HUMAN_KEY"]));
+        assert!(after.stderr.contains("NEW") && after.stderr.contains("HUMAN_KEY"));
         for output in [refused, preview, save, after] {
             for text in [output.stdout, output.stderr] {
                 assert!(!text.contains("disposable-") && !text.contains(VALUE));
@@ -557,7 +861,17 @@ fn live_dotenv_import_previews_and_commits_one_value_free_batch() {
         let mut large = String::from("ONLY=disposable-value\n#");
         large.push_str(&"\\".repeat(vaultos_core::env::MAX_ENV_BYTES as usize - large.len()));
         fs::write(&file, &large).unwrap();
-        let created = env.admin(&["import", "Created", &file]).json();
+        let preview = env.admin(&["import", "Created", &file, "--dry-run"]).json();
+        assert_ne!(env.admin(&["import", "Created", &file]).code, 0);
+        let created = env
+            .admin(&[
+                "import",
+                "Created",
+                &file,
+                "--expect",
+                preview["digest"].as_str().unwrap(),
+            ])
+            .json();
         assert_eq!(created["createdProject"], true);
         assert_eq!(created["newKeys"], json!(["ONLY"]));
         large.push('x');

@@ -56,7 +56,7 @@ Once you run `vaultos start` and `vaultos unlock`, you can add keys and change g
 
 ```sh
 vaultos projects
-vaultos import "Example App" /absolute/project/.env --dry-run
+vaultos import "Example App" /absolute/project/.env   # confirm the key names on the terminal
 vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
 vaultos keys "Example App"              # metadata only
 vaultos connect codex --project "Example App"
@@ -64,7 +64,7 @@ vaultos requests
 vaultos approve --all                   # review the agents and projects first
 ```
 
-`connect` requests additional projects and keeps existing grants. `import` lists key names only and requires `--overwrite` for replacements. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for individual decisions, key management and approvals.
+`connect` requests additional projects and keeps existing grants. `import` reads the file once and asks you to confirm the new and overwritten keys. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for noninteractive imports, key management and approvals.
 
 ### Secrets for programs and SSH
 

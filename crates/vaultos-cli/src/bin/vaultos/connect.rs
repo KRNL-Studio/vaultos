@@ -6,7 +6,7 @@ mod config;
 use super::{Admin, Ctx};
 use clap::{Args, ValueEnum};
 use serde_json::json;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use vaultos_cli::{emit, Fail, Result};
 use vaultos_client::{agent_token_path, read_token_file, Client};
@@ -61,7 +61,7 @@ fn helper(name: &str) -> Result<PathBuf> {
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     {
         return Err(Fail::new(format!(
-            "Install {name} next to vaultos before connecting"
+            "Install {name} next to vaultos at {path:?} before connecting"
         )));
     }
     Ok(path)
@@ -89,14 +89,16 @@ pub(super) fn run(ctx: &Ctx, connect: Connect) -> Result<()> {
     let name = name.unwrap_or_else(|| tool.name().to_owned());
     let file = agent_token_path(&ctx.data_dir, &name).map_err(|e| Fail::usage(e.message))?;
     check_directory(&ctx.data_dir)?;
-    let token = load_token(&file)?;
+    let token = load_token(&file)
+        .map_err(|e| Fail::new(format!("Agent token file {file:?} ({})", e.message)))?;
     let mcp = helper("vaultos-mcp")?;
     let cli = helper("vaultos-agent")?;
     let edits = config::plan(tool, &mcp, &cli, &file, &ctx.data_dir)?;
-    if !ctx.data_dir.join(super::VAULT_FILE).is_file() {
-        return Err(Fail::new(
-            "No vault exists. Create it with vaultos init before connecting.",
-        ));
+    let vault = ctx.data_dir.join(super::VAULT_FILE);
+    if !vault.is_file() {
+        return Err(Fail::new(format!(
+            "No vault exists at {vault:?}. Create it with vaultos init before connecting."
+        )));
     }
     let owner = ctx.admin_owner()?;
     let live = matches!(&owner, super::AdminOwner::Running { .. });
@@ -119,7 +121,7 @@ pub(super) fn run(ctx: &Ctx, connect: Connect) -> Result<()> {
         bytes.push(b'\n');
         fs_safe::private_dir(&ctx.data_dir.join("agents")).map_err(Fail::from)
             .and_then(|()| super::write_new_private(&file, "token path", "agent token file", &bytes))
-            .map_err(|e| Fail::new(format!("The identity was saved but its token file could not be written ({}). Reissue the token explicitly before connecting again.", e.message)))?;
+            .map_err(|e| Fail::new(format!("The identity was saved but its token file {file:?} could not be written ({}). Reissue the token explicitly before connecting again.", e.message)))?;
         out
     } else {
         reply
@@ -164,6 +166,11 @@ pub(super) fn run(ctx: &Ctx, connect: Connect) -> Result<()> {
 }
 
 pub(super) fn decide(ctx: &Ctx, ids: Vec<String>, all: bool, approve: bool) -> Result<()> {
+    if all && ctx.password_stdin {
+        return Err(Fail::usage(
+            "Cannot use --all with --password-stdin. Pass explicit request IDs from vaultos requests.",
+        ));
+    }
     let result = ctx.with_admin(ctx.admin_owner()?, None, |send| {
         let mut reviews: Vec<AccessReview> =
             serde_json::from_value(send(Admin::AccessRequests)?)
@@ -179,25 +186,11 @@ pub(super) fn decide(ctx: &Ctx, ids: Vec<String>, all: bool, approve: bool) -> R
         if reviews.is_empty() {
             return Ok(json!({"requests": [], "message": "No pending access requests."}));
         }
-        if !ctx.password_stdin {
-            let action = if approve { "Approve" } else { "Deny" };
-            let details = serde_json::to_string_pretty(&reviews)
-                .map_err(|_| Fail::new("Could not display the requested grants"))?;
-            eprint!(
-                "{details}\n{action} these {} access request(s)? [y/N] ",
-                reviews.len()
-            );
-            io::stderr()
-                .flush()
-                .map_err(|_| Fail::new("Cannot display confirmation"))?;
-            let mut answer = String::new();
-            io::stdin()
-                .read_line(&mut answer)
-                .map_err(|_| Fail::new("Cannot read confirmation"))?;
-            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-                return Err(Fail::new("Canceled. No requests changed."));
-            }
-        }
+        let action = if approve { "Approve" } else { "Deny" };
+        ctx.confirm_review(
+            &reviews,
+            &format!("{action} these {} access request(s)?", reviews.len()),
+        )?;
         send(Admin::DecideAccess { reviews, approve })
     })?;
     emit(&result)

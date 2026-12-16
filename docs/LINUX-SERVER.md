@@ -90,6 +90,7 @@ vaultos approve --all                           # review the agents and projects
 
 `connect` configures MCP and the shell client with a private token file. Use
 `--dry-run` to preview the edits. For a subset of agents, use `vaultos approve ID1 ID2`.
+`approve --all` needs a terminal. With `--password-stdin`, give explicit IDs.
 A folder grant is separate. Use `vaultos agents grant` to change permissions
 while the service runs. Verify the owner and agent without printing a value.
 
@@ -102,9 +103,10 @@ vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAM
 ```
 
 Restart the coding tool after connection. To import an existing env file
-while the owner runs, preview the key names with
-`vaultos import "Example App" /absolute/project/.env --dry-run`. Remove
-`--dry-run` to import. Replacements require `--overwrite`. Follow
+while the owner runs, use `vaultos import "Example App" /absolute/project/.env`
+and confirm the displayed key names on the terminal. For
+[noninteractive imports](AGENTS.md#import-a-env-file), pass the digest from
+a reviewed dry run or list the exact replacements. Follow
 [agent setup](AGENTS.md) for other clients, grants and `exec --file`.
 
 ### Alternatives when user credentials are unavailable

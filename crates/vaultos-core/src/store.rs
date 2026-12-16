@@ -669,6 +669,28 @@ impl Store {
         Ok(&self.open()?.keys.vault_id)
     }
 
+    /// Bind CLI confirmation to the exact input and target, without retaining
+    /// plaintext between requests or giving out a hash for offline value guesses.
+    pub(crate) fn env_import_digest(
+        &self,
+        preview: &env::ImportPreview,
+        contents: &SecretString,
+    ) -> Result<String> {
+        use crate::crypto::{hex, hkdf, hmac_sha256_parts};
+        let keys = &self.open()?.keys;
+        let key = hkdf(
+            keys.vk.expose(),
+            keys.vault_id.as_bytes(),
+            b"vaultos/v4/env-import",
+        );
+        let review = serde_json::to_vec(&(preview, &preview.project_id, &preview.versions))
+            .map_err(|_| Error::invalid("Cannot encode the import review"))?;
+        Ok(hex(&hmac_sha256_parts(
+            &key,
+            &[&review, b"\0", contents.expose().as_bytes()],
+        )))
+    }
+
     pub fn create(
         &mut self,
         password: &SecretString,

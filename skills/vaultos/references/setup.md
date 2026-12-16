@@ -165,7 +165,10 @@ vaultos connect codex --project "Example App" --project Staging
   approval. With an unlocked headless owner or offline CLI, the password
   authorizes enrollment. The human reviews `vaultos requests` and uses
   `vaultos approve ID1 ID2` or `vaultos approve --all`. `vaultos deny ID`
-  declines a request. An agent must never approve its own access.
+  declines a request. Review the displayed requests and confirm on `/dev/tty`.
+  With `--password-stdin`, the CLI requires explicit IDs and prints the
+  selection to stderr before applying it. `--all` is interactive only.
+  An agent must never approve its own access.
 - New agents start with `read,inject` and no folders. For persistent file
   injection, the human also approves the intended folder in **Settings → Agents**
   or with `vaultos agents grant NAME --roots /absolute/project`. This replaces
@@ -175,9 +178,18 @@ Claude Code uses `~/.claude.json` (`mcpServers.vaultos`) and
 `~/.claude/settings.json` (`env`), or both files inside `CLAUDE_CONFIG_DIR`.
 Codex uses `config.toml` under `CODEX_HOME` or `~/.codex`
 (`[mcp_servers.vaultos]` and `[shell_environment_policy.set]`).
+VaultOS preserves symlinks to user-owned config files and folders. The
+resolved file and its folder must have no group or other write access.
+Backups go beside the resolved file. The limit is 64 MiB for `.claude.json`
+and 8 MiB for each other config file.
 The tool receives absolute `VAULTOS_DATA_DIR` and `VAULTOS_AGENT_TOKEN_FILE`
 paths. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. Restart the tool
 and [verify the connection](#verify-connection). The owner must be unlocked.
+
+To populate a project from a file, have the human run
+`vaultos import PROJECT /absolute/project/.env` and confirm the new and
+overwritten names on the terminal. See [human imports](operations.md#human-imports)
+for the dry-run digest and noninteractive options.
 
 ## Manual setup for other clients
 

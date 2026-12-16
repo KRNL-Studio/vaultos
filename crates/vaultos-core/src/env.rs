@@ -128,8 +128,8 @@ pub fn read_import(path: &Path) -> Result<SecretString> {
     Ok(SecretString::new(text))
 }
 
-/// The desktop reviews this snapshot before committing. Item ids and revisions
-/// detect replacements during review and never need to leave the Rust process.
+/// Both human clients review this snapshot before committing. Item ids and
+/// revisions detect replacements and stay in the owner.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
@@ -139,9 +139,9 @@ pub struct ImportPreview {
     pub new_keys: Vec<String>,
     pub overwritten_keys: Vec<String>,
     #[serde(skip)]
-    project_id: Option<String>,
+    pub(crate) project_id: Option<String>,
     #[serde(skip)]
-    versions: Vec<(String, u64)>,
+    pub(crate) versions: Vec<(String, u64)>,
 }
 
 #[derive(Debug)]

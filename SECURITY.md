@@ -40,7 +40,7 @@ VaultOS 0.3 is written in Rust: the desktop app (a Tauri shell around the same p
 - The optional approval relay (`POST /pending/decide`) is off until a human stores the SHA-256 of a random relay secret with `vaultos approver set`. It requires the session token plus that secret (compared in constant time), never accepts agent tokens, and can only approve or remove records awaiting approval. Anyone holding the relay secret and able to reach the socket can approve agent-created keys, so keep its token file private to the relay.
 - Offline, `vaultos` claims exclusive ownership of the vault. With an unlocked owner, project, key, agent, access review and env import commands use `/human/admin`. GET reports only whether a Secret Key and desktop enrollment review are required. POST verifies the master password and any Secret Key for each operation under the store lock. Both methods require the session token and refuse any agent token header. Direct desktop enrollment uses the separate review route. The CLI writes tokens only to mode-0600 files and never prints them.
 - `vaultos connect` reuses an identity only with its matching private token. With the desktop serving the vault, a new token's hash stays in the encrypted pending request until approval in the desktop. The token cannot authenticate in that state. Headless and offline enrollment starts with no project grants. Approval rechecks each displayed request, credential, project ID and name, scopes, folders and command list. A changed request aborts the whole decision. Neither agent credentials nor the key approval relay can authorize these decisions.
-- Tool configuration receives paths to the binaries, vault directory and private token file. VaultOS creates private backups before replacing existing files. These backups may contain credentials from the original settings. Protect them like the originals.
+- Tool configuration receives paths to the binaries, vault directory and private token file. For symlinked configs, VaultOS checks ownership and write permissions on the resolved file and folder, then backs up and atomically replaces the target. Private backups may contain credentials from the original settings. Protect them like the originals.
 - File exports use private permissions, bounded serialization and atomic replacement. Agent paths must stay within approved canonical folders and cannot traverse observed symlinks. Shell export quotes values as data; dotenv output must be parsed as dotenv, not sourced as shell.
 - Passwords are not put in command-line arguments. Optional desktop remembering uses the macOS Keychain through the Security framework, or libsecret's `secret-tool` over stdin on Linux, and never falls back to a plaintext password file. Both use the preview's separate service namespace. Linux desktop background access requires a usable Secret Service. The headless service has a [separate opt-in policy](#linux-server-unlock).
 
@@ -109,10 +109,15 @@ endpoint. Their fixed messages omit secret values, item names and sync errors.
 **Imports.** 1Password, Bitwarden and CSV exports are read and parsed in the Rust process, at most 64 MB, with bounded ZIP and CSV parsing; nothing in them runs. The export file itself is plaintext and stays where it was: delete it once the import is done.
 
 For a human `.env` import, the CLI reads a regular UTF-8 file of at most 1 MiB
-and sends the contents over the private owner socket. Only the human admin
-route allows the extra space for JSON escaping. The CLI requires explicit
-`--overwrite` to replace keys. The desktop keeps the parsed values in Rust,
-shows key names, and rechecks the project and item versions on confirmation.
+once. With a running owner, it sends the contents over the private socket.
+Only the human admin route allows the extra space for JSON escaping. The CLI
+shows the new and overwritten names and asks for confirmation on `/dev/tty`.
+The owner checks a vault-keyed digest of the input and reviewed target before
+saving. With `--password-stdin`, `--expect DIGEST` binds a separate run to
+that review. The alternative `--overwrite KEY,...` requires the exact set of
+existing keys but allows new keys and any values in the supplied file.
+The desktop keeps the parsed values in Rust, shows key names, and rechecks
+the project and item versions on confirmation.
 Cancel and lock discard the pending import. Neither path returns values in a
 preview or result. The source file remains in place.
 

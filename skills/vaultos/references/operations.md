@@ -198,10 +198,15 @@ human supplies. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
 the password with `rotate-password` still require exclusive access.
 
-For a human import, use **Import .env…** in the desktop project or have the
-human preview `vaultos import PROJECT /absolute/project/.env --dry-run`.
-Review `newKeys` and `overwrittenKeys`. Remove `--dry-run` to save new keys.
-If any key exists, the CLI saves nothing unless the human adds `--overwrite`.
+### Human imports
+
+Use **Import .env…** in the desktop project or have the human run
+`vaultos import PROJECT /absolute/project/.env`. The human reviews `newKeys`
+and `overwrittenKeys` on the terminal and confirms that same snapshot.
+With `--password-stdin`, saving requires `--expect DIGEST` from a reviewed
+`--dry-run` or an exact replacement list such as `--overwrite API_KEY,DB_URL`.
+Prefer the digest, which also checks new keys, file contents and the vault
+target. The list form imports any new keys present at the time of the run.
 The file must be regular UTF-8 text up to 1 MiB. Never display the contents.
 Agent `import_env` still requires the appropriate scope, project and folder.
 

@@ -44,10 +44,14 @@ the main window submit the selected reviews to the same store operation.
 It compares them against current requests before saving any decision.
 
 `vaultos-core/src/env.rs` parses a bounded env import and separates key names
-from values. For a CLI import the owner reviews and saves under one store
-lock. The desktop holds a single parsed import in Rust between the native
-picker and confirmation. `renderer/reviews.js` receives an opaque ID and
-key lists. A changed target, a new preview or a lock invalidates the old review.
+from values. The CLI reads the file once. The owner returns a preview with
+an HMAC over the file bytes, project identity, key lists and item revisions,
+using a key derived from the Vault Key for this purpose. On confirmation the
+CLI submits the same bytes and digest. The owner recomputes the digest and
+saves under one store lock. The desktop holds a single parsed import in Rust
+between the native picker and confirmation. `renderer/reviews.js` receives an
+opaque ID and key lists. A changed target, a new preview or a lock invalidates
+the old review.
 
 ## Desktop
 
