@@ -356,9 +356,9 @@ fn the_daemon_serves_the_agent_cli() {
         "{}",
         status["sync"]
     );
-    let busy = env.admin(&["projects"]);
-    assert_eq!(busy.code, 1);
-    assert!(busy.stderr.contains("--stop-backend"), "{}", busy.stderr);
+    let locked = env.admin(&["projects"]);
+    assert_eq!(locked.code, 4);
+    assert!(locked.stderr.contains("locked"), "{}", locked.stderr);
     assert_eq!(env.agent(&["whoami"], "", &token).code, 4, "locked");
     assert_eq!(env.admin(&["unlock"]).json()["locked"], false);
 
@@ -1133,6 +1133,19 @@ fn live_enrollment_requires_review_and_saves_private_tokens() {
         "codex"
     );
 
+    // The password route cannot bypass a desktop enrollment decision.
+    let refused = human
+        .owner(
+            "POST",
+            "/human/admin",
+            Some(&json!({
+                "password": PW, "command": {"enroll": {"name": "codex"}}
+            })),
+        )
+        .unwrap_err();
+    assert_eq!(refused.status, Some(403));
+    assert_eq!(env.agent(&["whoami"], "", second.expose()).code, 0);
+
     // An agent credential or a caller-supplied approval cannot authorize enrollment.
     let agent = Client::with_token(env.data.clone(), Some(second.clone()));
     let error = agent
@@ -1397,4 +1410,153 @@ fn the_agent_execs_with_values_only_in_its_environment() {
     assert_eq!(env.human(&["lock"], "").json()["locked"], true);
     assert_eq!(env.admin(&["--stop-backend", "projects"]).code, 0);
     daemon.join().unwrap().unwrap();
+}
+
+#[test]
+fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
+    use vaultos_daemon::server::run_embedded;
+    let env = Env::with_vault();
+    let before = env.admin(&["projects"]);
+    assert_eq!(before.code, 0);
+    let cfg = Config {
+        data_dir: env.data.clone(),
+        idle_lock: None,
+        wait_for_owner: false,
+        sync_repo: None,
+        confirm: None,
+    };
+    let (ready, handle) = std::sync::mpsc::channel();
+    let daemon = std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()))
+    });
+    let handle = handle.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(env.admin(&["unlock"]).code, 0);
+    assert_eq!(env.admin(&["projects"]).stdout, before.stdout);
+    let refused = env.human(
+        &["--password-stdin", "project", "create", "Live"],
+        "wrong\n",
+    );
+    assert_eq!(refused.code, 1);
+    let project = env.admin(&["project", "create", "Live"]).json();
+    let file = env.path("tokens/live.token");
+    let enrolled = env.admin(&[
+        "agents",
+        "enroll",
+        "live",
+        "--token-file",
+        &file,
+        "--projects",
+        "Example App",
+        "--scopes",
+        "read,inject,add",
+    ]);
+    assert_eq!(enrolled.json()["reissued"], false);
+    assert_eq!(mode(Path::new(&file)), 0o600);
+    let token = vaultos_client::read_token_file(Path::new(&file)).unwrap();
+    assert!(!enrolled.stdout.contains(token.expose()));
+    let agent = |args: &[&str]| env.agent(args, "", token.expose());
+    let put = |verb: &str, value: &str| {
+        env.human(
+            &["--password-stdin", verb, "Live", "NEW", "--note", "example"],
+            &format!("{PW}\n{value}\n"),
+        )
+    };
+    assert_eq!(put("edit", VALUE).code, 1);
+    assert_eq!(put("add", VALUE).json()["createdProject"], false);
+    assert_eq!(put("edit", "synthetic-edit").json()["stored"], "NEW");
+    let shown = env.admin(&["show", "Live", "NEW"]);
+    assert_eq!(shown.json()["note"], "example");
+    assert!(!shown.stdout.contains("synthetic-edit"));
+    assert_eq!(env.admin(&["keys", "Live"]).json()[0], shown.json());
+    assert_ne!(agent(&["keys", "Live"]).code, 0);
+    let grant = env
+        .admin(&["agents", "grant", "live", "--projects", "Live"])
+        .json();
+    assert_eq!(grant["scopes"], enrolled.json()["scopes"]);
+    assert_eq!(agent(&["keys", "Live"]).json()[0]["key"], "NEW");
+    assert_eq!(
+        env.admin(&["project", "rename", "Live", "Next"]).json()["id"],
+        project["id"]
+    );
+    assert_eq!(
+        env.admin(&["project", "show", "Next"]).json()["id"],
+        project["id"]
+    );
+    assert_eq!(agent(&["keys", "Next"]).json()[0]["key"], "NEW");
+    assert_eq!(
+        env.agent(&["add", "Next", "PENDING"], VALUE, token.expose())
+            .code,
+        0
+    );
+    assert_eq!(env.admin(&["pending", "list"]).json()[0]["key"], "PENDING");
+    assert_eq!(
+        env.admin(&["pending", "approve", "Next", "PENDING"]).code,
+        0
+    );
+    assert_eq!(
+        env.admin(&["remove", "Next", "PENDING"]).json()["removed"],
+        "PENDING"
+    );
+    assert_eq!(env.admin(&["show", "Next", "PENDING"]).code, 1);
+    assert_eq!(env.admin(&["project", "delete", "Example App"]).code, 2);
+    assert_eq!(
+        env.admin(&["project", "delete", "Example App", "--yes"])
+            .code,
+        0
+    );
+    assert_eq!(
+        env.admin(&["agents", "revoke", "live"]).json()["revoked"],
+        true
+    );
+    assert_ne!(agent(&["whoami"]).code, 0);
+    let listed = env.admin(&["agents", "list"]);
+    assert_eq!(listed.json()[0]["revoked"], true);
+    assert!(!listed.stdout.contains(token.expose()));
+    handle.with_store(|store| {
+        assert!(store.reveal("Next", "NEW", "human").unwrap().value.expose() == "synthetic-edit");
+    });
+    let key = vaultos_core::SecretKey::generate();
+    let kit = env.path("test-key");
+    vaultos_core::fs_safe::atomic_write(Path::new(&kit), key.display().expose().as_bytes())
+        .unwrap();
+    handle.with_store(|s| {
+        s.set_secret_key(&SecretString::new(PW), None, Some(&key))
+            .unwrap()
+    });
+    assert_eq!(env.admin(&["projects"]).code, 2);
+    let client = Client::with_token(env.data.clone(), None);
+    let missing = client
+        .owner(
+            "POST",
+            "/human/admin",
+            Some(&json!({
+                "password": PW, "command": "projects"
+            })),
+        )
+        .unwrap_err();
+    assert_eq!(missing.status, Some(401));
+    assert_eq!(env.admin(&["--secret-key-file", &kit, "projects"]).code, 0);
+    handle.with_store(|s| {
+        s.set_secret_key(&SecretString::new(PW), Some(&key), None)
+            .unwrap()
+    });
+    // Only the running owner wrote the vault. Reopen independently after it releases the lock.
+    handle.shutdown();
+    daemon.join().unwrap().unwrap();
+    assert_eq!(env.admin(&["agents", "list"]).stdout, listed.stdout);
+    assert_eq!(env.admin(&["projects"]).json().as_array().unwrap().len(), 1);
+    assert_eq!(env.admin(&["show", "Next", "NEW"]).json(), shown.json());
+    let log = actions(&env.data, PW);
+    for action in [
+        "enrol_agent",
+        "grant_agent",
+        "approve_inject",
+        "revoke_agent",
+    ] {
+        assert!(log.iter().any(|a| a == action));
+    }
+    assert_eq!(env.admin(&["remove", "Next", "NEW"]).code, 0);
+    assert_eq!(env.admin(&["keys", "Next"]).json(), json!([]));
 }

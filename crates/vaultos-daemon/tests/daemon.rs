@@ -353,3 +353,68 @@ fn browser_requests_and_bad_bodies_are_refused() {
     assert_eq!(send(&auth, "POST", "/projects", Some(&big)), 413);
     assert_eq!(send(&auth, "GET", "/whoami", None), 200);
 }
+
+#[test]
+fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_header() {
+    let f = setup(&vaultos_core::agents::ALL_SCOPES);
+    let owner = f.owner();
+    let route = "/human/admin";
+    let post = |body: Value| owner.owner("POST", route, Some(&body));
+    let change = json!({"createProject": {"name": "Private"}});
+    let body = json!({"password": PW, "command": change});
+    assert_eq!(refused(post(body.clone())).1, Some(423));
+    f.unlock();
+    let session = Session::read(&f.data).unwrap();
+    let no_session = vaultos_client::http::request(
+        &session.socket,
+        "GET",
+        route,
+        &[],
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(no_session.status, 401);
+    let agent = f.agent();
+    assert_eq!(refused(agent.request("GET", route, None)).1, Some(403));
+    for command in [
+        json!("projects"),
+        json!("agents"),
+        change.clone(),
+        json!({"enroll":{"name":"Other"}}),
+        json!({"grant":{"name":"Test Agent","projects":"all"}}),
+        json!({"revoke":{"name":"Test Agent"}}),
+        json!({"remove":{"project":"Example App","key":"HUMAN_KEY"}}),
+    ] {
+        let request = json!({"password": PW, "command": command});
+        assert_eq!(
+            refused(agent.request("POST", route, Some(&request))).1,
+            Some(403)
+        );
+    }
+    assert_eq!(refused(post(json!({"command": change}))).1, Some(400));
+    assert_eq!(
+        refused(post(json!({"password": "wrong", "command": change}))).1,
+        Some(401)
+    );
+    assert_eq!(post(body).unwrap()["name"], "Private");
+    for delete in [
+        json!({"project": "Private"}),
+        json!({"project": "Private", "confirmed": false}),
+    ] {
+        assert_eq!(
+            refused(post(
+                json!({"password": PW, "command": {"deleteProject": delete}})
+            ))
+            .1,
+            Some(400)
+        );
+    }
+    assert_eq!(
+        post(json!({"password": PW, "command": {"project": {"project": "Private"}}})).unwrap()
+            ["name"],
+        "Private"
+    );
+    assert_eq!(refused(post(json!({"command":"projects"}))).1, Some(400));
+    assert!(agent.request("GET", "/projects", None).is_ok());
+}
