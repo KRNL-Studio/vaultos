@@ -37,16 +37,7 @@ keep it set for all clients. The installer records that path in both services.
 Use the same config home as the user manager. Avoid running the desktop service
 and this unit against the same vault.
 
-For a new vault, the human runs these commands before starting the service.
-The prompts hide the password and test value. Enrollment saves a private token.
-Use explicit project grants. Add a folder grant only if the agent needs to write
-to a project folder.
-
-```sh
-vaultos init
-vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll worker --projects "Example App" --scopes read,inject
-```
+For a new vault, run `vaultos init` before starting the service.
 
 ## Choose how to unlock
 
@@ -81,7 +72,19 @@ if the start limit was reached.
 up after logout. Host policy may require administrator approval. Neither option
 remembers a password.
 
-Once startup completes, verify the owner and the agent without printing a value.
+Once the service is unlocked, the human can add a test key and enroll an
+agent. Each command asks for the master password and any required Secret Key.
+The prompts hide the password and test value. Enrollment saves a private token.
+Use explicit project grants. Add a folder grant only if the agent needs to write
+to a project folder.
+
+```sh
+vaultos add "Example App" EXAMPLE_API_KEY
+vaultos agents enroll worker --projects "Example App" --scopes read,inject
+```
+
+Use `vaultos agents grant` to change access while the service runs. The new
+grants apply on the next request. Verify the owner and agent without printing a value.
 
 ```sh
 vaultos status --json
@@ -93,7 +96,7 @@ vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAM
 
 For MCP, configure the absolute path to `~/.local/bin/vaultos-mcp` and set
 `VAULTOS_AGENT=worker` in its environment. Follow [agent setup](AGENTS.md)
-for custom tokens, grants and the temporary file used by `exec`.
+for custom tokens, grants and the optional temporary file used by `exec --file`.
 
 ### Alternatives when user credentials are unavailable
 
@@ -119,7 +122,7 @@ With unattended unlock configured, `vaultos lock` blocks future startup unlocks
 until the human runs `vaultos unlock` against the running service. A desktop
 lock marker is also respected and only the desktop clears it. The headless
 owner has no screen lock or default idle timeout. Stop the unit for exclusive
-CLI operations such as enrollment changes and `vaultos rotate-password`.
+CLI operations such as `vaultos rotate-password`.
 After rotation, rerun the chosen enable command with the new password.
 
 `auto-unlock status` describes the files on disk. Apply changes with

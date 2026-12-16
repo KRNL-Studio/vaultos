@@ -81,7 +81,8 @@ requires Touch ID for human actions and it is unavailable, enroll in Settings â†
 Agents with the master password. The request expires after two minutes. Dismiss
 an expired dialog before asking again. Denying it, letting it expire, or locking the vault during
 review prevents issuance. The headless service and standalone `vaultosd` cannot
-approve live requests.
+approve `vaultos-agent request-enroll`. The human can use `vaultos agents enroll`
+with the master password while either owner is unlocked.
 
 Both commands save the token to `<data directory>/agents/NAME.token` with mode
 0600 and never print it. Use a plain agent name for the default path or pass an
@@ -127,9 +128,21 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 ## Human CLI: `vaultos`
 
-`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). Commands that read or change the vault directly ask for the master password at a hidden prompt (or read it from stdin with `--password-stdin`) and claim the vault, so lock or close the desktop window first (VaultOS may stay in the menu bar, locked, without owning the vault); `--stop-backend` first asks a running owner (`vaultosd` or the background service) to stop. Keychain-only authorization is deliberately not offered, because any process running as you could use it to grant itself access. With a Secret Key, pass `--secret-key-file PATH` to every command that opens the vault.
+`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
+
+The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, bulk imports, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
 
 ```sh
+vaultos projects
+vaultos project show "Example App"
+vaultos project create Sandbox
+vaultos project rename Sandbox Staging
+vaultos add Staging API_KEY                         # hidden value prompt
+vaultos keys Staging
+vaultos show Staging API_KEY                        # metadata only
+vaultos edit Staging API_KEY                        # requires an existing key
+vaultos remove Staging API_KEY                      # move to Trash
+vaultos project delete Staging --yes                # delete the project and its items
 vaultos agents list
 vaultos agents enroll NAME --token-file /absolute/private/NAME.token --scopes read,inject --projects "Example App" --roots /absolute/project
 vaultos agents grant NAME --all-projects             # or --projects A,B | --no-projects, --roots | --any-root | --no-roots, --scopes
@@ -156,29 +169,32 @@ vaultos ssh keys                                     # public keys the app's SSH
 
 `read`, `render`, `run` and `scan --update-index` or `--names` open the vault themselves when nothing owns it; while the app owns it they ask it, and the app confirms each request with Touch ID (or the CLI asks for the master password). For a pre-commit hook, put `vaultos scan --staged` in `.git/hooks/pre-commit`: it exits 1 when a staged file contains one of the vault's values and needs no password, only the saved index.
 
-With a running desktop owner, `agents enroll` uses [desktop approval](#request-enrollment-in-the-running-desktop) unless you pass `--stop-backend`. When no owner is running, the human unlocks the vault at the CLI prompt. `agents list` and the human `projects` command still require the owner lock. `grant` replaces only the dimensions you name. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+Project renames keep the project ID and existing grants. Sync sends records and uses the project name when creating a project on another device. Renaming a project does not rename an existing project on a peer.
+
+`grant` replaces only the dimensions you name. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
 
 ### Without the desktop
 
 On Linux, the [server package](LINUX-SERVER.md) installs
 `vaultos-agent` and `vaultos-mcp` in `~/.local/bin` by default. Use the absolute
-bridge path and the same token selectors as above. With systemd, enroll
-while the owner is stopped and use `systemctl --user start vaultosd.service`
-in place of `vaultos start`. The service starts locked unless the human opts
-in to unattended unlock. Use `vaultos status --json` for the owner's summary
-and [`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
+bridge path and the same token selectors as above. With systemd, use
+`systemctl --user start vaultosd.service` in place of `vaultos start`. The human
+can enroll agents and change grants while the service is unlocked.
+The service starts locked unless the human opts in to unattended unlock.
+Use `vaultos status --json` for the owner's summary and
+[`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
 
 The same tools run a vault with no window, for a server or a terminal-only setup. The human runs these; each password prompt is hidden.
 
 ```sh
 vaultos init                                  # add --new-secret-key-file /absolute/private/vault.secret-key to require a Secret Key
-vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 vaultos start
 vaultos unlock
+vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
+vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 ```
 
-`vaultos add` reads the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password; it refuses a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. Both create the project if it does not exist, and keys a human adds need no approval before injection.
+`vaultos add` and `vaultos edit` read the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password. Both refuse a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. `add` and `import` create the project if it does not exist, and keys a human adds need no approval before injection.
 
 `vaultos start` runs `vaultosd` in the background and sends its messages (never values) to `vaultosd.log` (mode 0600) in the data directory. `vaultos status`, `lock` and `stop` talk to it. `vaultosd --idle-lock-minutes N` locks after N minutes without a request.
 

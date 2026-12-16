@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod admin;
 pub mod agents;
 pub mod approvals;
 pub mod audit;

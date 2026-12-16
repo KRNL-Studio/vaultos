@@ -660,6 +660,11 @@ impl Store {
         Ok(self.pending.as_ref().unwrap_or(&open.state))
     }
 
+    /// Whether a password confirmation for this open vault also needs the Secret Key.
+    pub fn uses_secret_key(&self) -> Result<bool> {
+        Ok(self.open()?.keys.secret_key.is_some())
+    }
+
     pub fn vault_id(&self) -> Result<&str> {
         Ok(&self.open()?.keys.vault_id)
     }
@@ -1108,6 +1113,67 @@ impl Store {
                 None,
             )?;
             Ok((id, name.clone()))
+        })
+    }
+
+    /// Rename in place. The project ID, encryption keys and agent grants stay the same.
+    pub fn rename_project(
+        &mut self,
+        project: &str,
+        name: &str,
+        actor: &str,
+    ) -> Result<(String, String)> {
+        forbidden_unless_human(actor, "renaming a project")?;
+        validate::text(name, "project name", 256, false)?;
+        let name = name.trim();
+        self.mutate(|k, st| {
+            let pi = st.project(project)?;
+            if st.project_index(name).is_some_and(|other| other != pi) {
+                return Err(Error::Conflict("Project already exists".into()));
+            }
+            let p = &mut st.projects[pi];
+            let id = p.id.clone();
+            let before = std::mem::replace(&mut p.meta.name, name.to_owned());
+            p.meta.updated_at = now_iso();
+            p.sealed_meta = None;
+            // Item versions and Undo look up the project by name. Keep the history
+            // for this project together, stopping at a previous use of the name.
+            // Adjust the recorded JSON sizes so a longer name still respects the history cap.
+            let old_len = json!(before).to_string().len() as u64;
+            let new_len = json!(name).to_string().len() as u64;
+            let rename = |field: &mut Option<String>, size: &mut u64| {
+                *field = Some(name.to_owned());
+                if *size != 0 {
+                    *size = size.saturating_sub(old_len).saturating_add(new_len);
+                }
+            };
+            for entry in st.history.iter_mut().rev() {
+                if entry.project.as_deref() == Some(&before) {
+                    if entry.action == "delete_project" {
+                        break;
+                    }
+                    rename(&mut entry.project, &mut entry.size);
+                    if entry.action == "create_project" {
+                        break;
+                    }
+                }
+                if entry.action == "move_secret" && entry.reference.as_deref() == Some(&before) {
+                    rename(&mut entry.reference, &mut entry.size);
+                }
+            }
+            k.history_entry(
+                st,
+                actor,
+                "rename_project",
+                Some(name),
+                None,
+                Payload {
+                    before: Some(json!({"id": id, "name": before})),
+                    after: Some(json!({"id": id, "name": name})),
+                },
+                None,
+            )?;
+            Ok((id, name.to_owned()))
         })
     }
 

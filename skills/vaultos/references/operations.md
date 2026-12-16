@@ -37,9 +37,10 @@ locks. Do not ask repeatedly or for more scopes or time than the task needs.
 
 Existing projects must be approved for this agent. `edit:delegated` additionally
 requires explicit record delegation; scope alone does not grant ownership.
-Agent-created records need human approval before injection. Enrollment, scope and
-folder changes, approval, delegation, adoption, revocation, settings, and history
-undo are desktop operations; there are no MCP tools to self-approve them.
+Agent-created records need human approval before injection. The human can
+enroll agents, change grants, approve pending records and revoke access in the
+desktop or through the human CLI. Delegation, adoption, settings and history
+undo remain human operations. MCP tools cannot self-approve access.
 
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
@@ -95,7 +96,7 @@ The CLI saves the token to a private file and reports its path.
 ## Access and locking
 
 Use `whoami` to diagnose missing access. Have the human change only the necessary
-grant in Settings → Agents when the requested task requires it. `allProjects` and
+grant in Settings → Agents or with `vaultos agents grant`. `allProjects` and
 `anyRoot` in `whoami` are human-granted all-access options; do not ask for them
 when a specific project or folder grant would do. Reissuing a token
 requires updating its private file and reconnecting the bridge. Revocation stops
@@ -146,7 +147,7 @@ window, not agent tokens or the API.
 | Enroll/configure-token error | Check private token file existence/mode and configured path without reading it; ask the human to enroll/reissue if needed, then reconnect. |
 | Locked | The vault is running but locked. Ask the human to unlock the correct preview app (or run `vaultos unlock` for a headless vault). |
 | Not running | Nothing owns the vault: the app is closed and no background service is serving. Match data directories; ask the human to open and unlock the app. |
-| No projects / permission denied | Inspect `whoami`; check scopes, project IDs, and canonical folder grants in the desktop. Do not switch to privileged CLI access. |
+| No projects / permission denied | Inspect `whoami`; check scopes, project IDs, and canonical folder grants with the human. Do not switch to privileged CLI access. |
 | Keys held for approval | Use `list_pending`; human approval is needed before injection. |
 | Output path refused | Choose an ordinary file inside an approved folder, spelled as `whoami` shows the folder (symbolic links resolved, such as `/private/var` rather than `/var` on macOS). Do not weaken path validation or target the vault directory. |
 | Another process owns the vault / stale writer | Identify the exact preview process and data directory; close it normally and unlock again. Never kill unrelated apps or delete live lock files. |
@@ -184,10 +185,12 @@ rewrite fails; retain both until outcomes are verified. External backups do not
 rotate automatically. The human uses the CLI's hidden local password prompt;
 do not put real passwords into chat, tool arguments, or shell pipelines.
 
-The CLI's `agents`, `pending`, `approver` and `rotate-password` commands are the
-human's headless equivalents of desktop grants and approvals (see the connection
-guide). They need the master password, which only the human types. Never run them
-to grant your own access or approve your own records.
+With an unlocked headless owner, the human can use `projects`, `project`,
+`keys`, `show`, `add`, `edit`, `remove`, `agents` and `pending` without stopping service.
+Each command requires the master password and any Secret Key, which only the
+human supplies. Never use these commands to grant your own access or approve
+your own records. Configuring the approval relay with `approver` and rotating
+the password with `rotate-password` still require exclusive access.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.
 In particular, CLI `inject` replaces the destination (`merge: false`), unlike the

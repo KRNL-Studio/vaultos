@@ -97,18 +97,19 @@ extract `vaultos-headless-<version>-linux-<arch>.tar.gz` and run its
 `./install.sh`. Tools default to `~/.local/bin` (`--prefix` for another absolute
 binary directory). Use the installed absolute `vaultos-mcp` path. The user
 units are initially inactive. Keep the same absolute test data override for
-the installer and clients. The human creates the vault and enrolls agents
-while the owner is stopped, using hidden prompts.
+the installer and clients. The human initializes a new vault before starting
+the owner and can enroll agents after unlocking it.
 
 The tools from the desktop package can also run independently. Keep
-`vaultosd` next to `vaultos` or on `PATH`. For manual startup:
+`vaultosd` next to `vaultos` or on `PATH`. For manual startup with a new vault,
+the human runs the following commands.
 
 ```sh
 vaultos init
-vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 vaultos start
 vaultos unlock
+vaultos add "Example App" EXAMPLE_API_KEY
+vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
 ```
 
 `vaultos add` creates the project and asks for the value at a hidden prompt (or
@@ -116,9 +117,13 @@ reads it from a pipe); the human types or pipes it, never an agent, and never as
 argument. `vaultos init --new-secret-key-file PATH` also requires a Secret Key; then
 every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
-key, to a new 0600 file. Commands that
-change the vault directly need it to themselves (`--stop-backend`, then `start` and
-`unlock` again). A manual `vaultos start` logs to `vaultosd.log` in the data directory.
+key, to a new 0600 file. The human can manage projects, keys, agents (including
+enrollment and grants) and pending approvals through an unlocked `vaultosd`.
+Each command requires the master password and any Secret Key. With no owner,
+the CLI opens the vault itself. Password rotation still needs exclusive access.
+For a manually started daemon, use `--stop-backend` for that operation, then
+`vaultos start` and `vaultos unlock` again. No agent client starts the daemon.
+A manual `vaultos start` logs to `vaultosd.log` in the data directory.
 
 For a requested systemd service, use `./install.sh --enable-service` in place
 of `vaultos start`. Use `--enable-linger` only if requested for operation without

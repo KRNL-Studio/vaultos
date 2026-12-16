@@ -488,6 +488,29 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     if !authorized {
         return Reply::error(401, "Unauthorized");
     }
+    if target == "/human/admin" {
+        // Reject even an empty or non-text agent header before parsing credentials.
+        if req.headers().contains_key("x-vault-agent-token") {
+            return Reply::error(403, "Agents cannot administer the vault");
+        }
+        let request = match method.as_str() {
+            "GET" => None,
+            "POST" => {
+                let body = match read_body(req).await {
+                    Ok(b) => Zeroizing::new(b),
+                    Err(r) => return r,
+                };
+                let Ok(request) = serde_json::from_slice(&body) else {
+                    return Reply::error(400, "Invalid admin request");
+                };
+                Some(request)
+            }
+            _ => return Reply::error(405, "Method not allowed"),
+        };
+        return tokio::task::spawn_blocking(move || human_admin(&shared, request))
+            .await
+            .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+    }
     let agent_token = header(&req, "x-vault-agent-token");
     if method == "POST" && target == "/shutdown" {
         if agent_token.is_some() {
@@ -737,6 +760,62 @@ impl Drop for Confirming<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::SeqCst);
     }
+}
+
+/// GET supplies prompt requirements only. POST always verifies fresh credentials
+/// and executes under the same store lock, even if the caller skipped GET.
+fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -> Reply {
+    use vaultos_core::admin::Admin;
+    shared
+        .with_store(|store| {
+            api::ready(store)?;
+            let desktop = shared
+                .enrollment_review
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some();
+            let Some(request) = request else {
+                let required = store.uses_secret_key().map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(serde_json::json!({
+                    "secretKeyRequired": required, "desktopEnrollment": desktop
+                })));
+            };
+            let key = if request.secret_key.is_empty() {
+                None
+            } else {
+                Some(
+                    vaultos_core::SecretKey::parse(request.secret_key.expose())
+                        .map_err(|e| Reply::from_error(&e))?,
+                )
+            };
+            if let Err(e) = store.verify_password(&request.password, key.as_ref()) {
+                if matches!(e, Error::Unlock | Error::SecretKeyRequired) {
+                    std::thread::sleep(FAILED_UNLOCK_DELAY);
+                }
+                return Err(Reply::from_error(&e));
+            }
+            let command = request.command;
+            if desktop && matches!(command, Admin::Enroll(_)) {
+                return Err(Reply::error(
+                    403,
+                    "Request enrollment through desktop approval",
+                ));
+            }
+            let changes = command.changes_store();
+            let end_access = matches!(command, Admin::Enroll(_) | Admin::Revoke { .. });
+            let result = command.execute(store).map_err(|e| Reply::from_error(&e))?;
+            if end_access {
+                if let Some(id) = result["id"].as_str() {
+                    shared.access.end(id, None);
+                }
+            }
+            shared.touch();
+            if changes {
+                shared.autosync.poke();
+            }
+            Ok(Reply::ok(result))
+        })
+        .unwrap_or_else(|reply| reply)
 }
 
 /// `POST /human/values`: confirmed with the password, else by the app (Touch ID); see

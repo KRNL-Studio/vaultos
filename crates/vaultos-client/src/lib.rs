@@ -481,7 +481,7 @@ impl Client {
         let body = serde_json::to_value(enrollment).map_err(|_| {
             ClientError::new(Code::Usage, "The enrollment request could not be encoded")
         })?;
-        let mut reply = self.owner("POST", "/agents/enroll", Some(&body)).map_err(|mut error| {
+        let reply = self.owner("POST", "/agents/enroll", Some(&body)).map_err(|mut error| {
             match (error.status, error.message.as_str()) {
                 (Some(403), "An enrolled, active agent token is required") => {
                     error.message = "This VaultOS owner does not support live enrollment. Use Settings → Agents or open a newer VaultOS desktop app.".into();
@@ -493,8 +493,14 @@ impl Client {
             }
             error
         })?;
-        if let Some(Value::String(token)) =
-            reply.as_object_mut().and_then(|obj| obj.remove("token"))
+        Self::take_enrollment(reply)
+    }
+
+    /// Separate the one-time credential from the printable enrollment summary.
+    pub fn take_enrollment(mut reply: Value) -> Result<(SecretString, Value)> {
+        if let Some(Value::String(token)) = reply
+            .as_object_mut()
+            .and_then(|obj| obj.shift_remove("token"))
         {
             let token = Zeroizing::new(token);
             if token_ok(&token) {

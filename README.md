@@ -44,6 +44,19 @@ Use **Lock** when finished. While the desktop is running, Lock, system sleep, sc
 
 The menu bar item shows whether the vault is locked, how many agent records await approval, and sync health, and opens Quick Access, the window, Lock and Settings. Press **⇧⌘Space** anywhere to open Quick Access: type part of a key, project, username or website, then **⏎** copies the value, **⌘C** the username, **⌘O** opens the website and **⌘⏎** shows the key in VaultOS. Quick Access never receives values; the main process copies them. In the window, **⌘K** searches every project. **Settings → Menu bar & Quick Access** changes the shortcut, turns the menu bar item off, opens VaultOS at login (in the menu bar, locked) and turns on notifications for pending approvals and expiring keys. On Linux the tray icon is off by default (**Settings → Tray & Quick Access**), works only where the desktop shows tray icons, and the shortcut is **Ctrl+Shift+Space**.
 
+### Manage a running vault from the CLI
+
+Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. Each command asks for your master password and, if configured, your Secret Key. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
+
+```sh
+vaultos projects
+vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
+vaultos keys "Example App"              # metadata only
+vaultos agents grant NAME --projects "Example App"
+```
+
+`--projects` replaces that agent's project list. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+
 ### Secrets for programs and SSH
 
 `vaultos run --project "Example App" -- npm start` starts a program with that project's values in its environment and masks them in its output; `vaultos read "vault://Example App/DB_URL"` prints one value and `vaultos render config.tmpl -o config.yml` fills a template. While the app is unlocked each of these asks for Touch ID. `vaultos scan --staged` in a pre-commit hook stops a commit that contains one of your values (`vaultos scan --update-index` once first).
