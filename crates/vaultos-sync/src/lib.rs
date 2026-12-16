@@ -571,6 +571,9 @@ struct Checked {
     frozen: BTreeMap<String, String>,
     /// Verified entry for each actual file, including files we cannot open.
     files: BTreeMap<String, Entry>,
+    /// Retiring one of these writers here would discard the only verifiable
+    /// copy of a file handed to a project this device cannot access.
+    needed_writers: BTreeSet<String>,
     problems: Vec<String>,
     latest: BTreeMap<String, u64>,
     /// Devices removed from sync, with the last push of each that its remover had accepted.
@@ -649,8 +652,10 @@ struct Index {
     authority: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     confirmed: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    membership: Option<pairing::Membership>,
+    // Pin an old holder's one permitted re-encryption. A newer manifest
+    // cannot reuse that counter to change the contents again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    relayed: BTreeMap<String, Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Scopes::is_empty")]
@@ -699,6 +704,69 @@ struct RemoteTomb {
     by: String,
 }
 
+struct OpenedFile {
+    plain: Zeroizing<Vec<u8>>,
+    payload: BoundFile,
+}
+
+enum BoundFile {
+    Record(Box<Payload>),
+    Tombstone(String, RemoteTomb),
+}
+
+impl BoundFile {
+    /// Pulls and every recipient rotation check the same bindings. In
+    /// particular, a signed copy of opaque bytes is not evidence that those
+    /// bytes belong to the writer's claimed project or path.
+    fn parse(rel: &str, entry: &Entry, p: &Value) -> Result<Self> {
+        let reference = str_of(p, "ref").to_owned();
+        let name = format!("{}.age", opaque(&reference));
+        let format_ok = p.get("format").and_then(Value::as_u64) == Some(FORMAT);
+        if let Some(file) = rel.strip_prefix("records/") {
+            let binding = || SyncError::plain("Invalid record binding");
+            let record = Record::deserialize(&p["record"]).map_err(|_| binding())?;
+            let project_id = str_of(p, "projectId").to_owned();
+            if !format_ok
+                || file != name
+                || reference != format!("{project_id}:{}", record.id)
+                || project_id == "project"
+                || vaultos_core::format::check_id(&project_id).is_err()
+                || (!entry.project.is_empty() && entry.project != project_tag(&project_id))
+                || record_hash(&record) != str_of(p, "hash")
+            {
+                return Err(binding());
+            }
+            check_record(&record)?;
+            return Ok(Self::Record(Box::new(Payload {
+                reference,
+                project_id,
+                project_name: str_of(p, "projectName").to_owned(),
+                hash: str_of(p, "hash").to_owned(),
+                pushed_by: str_of(p, "pushedBy").to_owned(),
+                pushed_at: str_of(p, "pushedAt").to_owned(),
+                record,
+            })));
+        }
+        let by = str_of(p, "by");
+        if !format_ok
+            || rel.strip_prefix("tombstones/") != Some(name.as_str())
+            || !valid_reference(&reference)
+            || (!entry.project.is_empty() && entry.project != scope::tomb_tag(&reference)?)
+            || ms(str_of(p, "deletedAt")).is_none()
+            || validate::text(by, "tombstone author", 256, true).is_err()
+        {
+            return Err(SyncError::plain("Invalid tombstone binding"));
+        }
+        Ok(Self::Tombstone(
+            reference,
+            RemoteTomb {
+                deleted_at: str_of(p, "deletedAt").to_owned(),
+                by: by.to_owned(),
+            },
+        ))
+    }
+}
+
 /// The repository's records and tombstones by reference, and the files that would not decrypt.
 type Decoded = (
     BTreeMap<String, Payload>,
@@ -714,6 +782,7 @@ pub struct Plan {
     pub deleted: Vec<String>,
     pub conflicts: Vec<Value>,
     pub unchanged: usize,
+    pub pending_rotation: usize,
     pub unreadable: Vec<Value>,
     pub deleted_projects: Vec<(String, String)>,
 }
@@ -733,6 +802,7 @@ impl Plan {
             "updated": self.updated.len(),
             "deleted": self.deleted.len(),
             "conflicts": self.conflicts,
+            "pendingRotation": self.pending_rotation,
         })
     }
 
@@ -750,6 +820,7 @@ impl Plan {
             "deletedProjects": self.deleted_projects.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
             "conflicts": self.conflicts,
             "unreadable": self.unreadable,
+            "pendingRotation": self.pending_rotation,
         })
     }
 }
@@ -1124,15 +1195,23 @@ impl Sync {
         Ok(out)
     }
 
-    fn decrypt(keys: &Keys, file: &Path, entry: &Entry) -> Result<Option<Value>> {
-        let bytes = read_regular(file, MAX_SYNC_FILE)?;
+    fn decrypt(&self, keys: &Keys, rel: &str, entry: &Entry) -> Result<Option<OpenedFile>> {
+        let bytes = read_regular(&self.rel(rel), MAX_SYNC_FILE)?;
         if sha256_hex(&bytes) != entry.digest {
             return Err(SyncError::refusal(&["Modified ciphertext".into()]));
         }
         match age::decrypt(&keys.age, &bytes) {
-            Ok(bytes) => serde_json::from_slice(&Zeroizing::new(bytes))
-                .map(Some)
-                .map_err(|_| SyncError::plain("Invalid sync payload")),
+            Ok(bytes) => {
+                let plain = Zeroizing::new(bytes);
+                let mut value = serde_json::from_slice(&plain)
+                    .map_err(|_| SyncError::plain("Invalid sync payload"))?;
+                let payload = BoundFile::parse(rel, entry, &value);
+                vaultos_core::secret::scrub_json(&mut value);
+                Ok(Some(OpenedFile {
+                    plain,
+                    payload: payload?,
+                }))
+            }
             // A device awaiting the next re-encryption has no stanza yet.
             Err(age::DecryptError::NoMatchingKeys) => Ok(None),
             Err(_) => Err(SyncError::new(
@@ -1155,26 +1234,26 @@ impl Sync {
     /// `excused` names the files an unfinished push of this device left: the push that
     /// finishes it rewrites or removes each, so they are neither checked nor read.
     fn check(&self, store: &Store, remember: bool, excused: &BTreeSet<String>) -> Result<Checked> {
-        self.check_version(store, remember, excused, MARKER_VERSION)
+        self.check_version(store, &self.keys(store)?, remember, excused, MARKER_VERSION)
     }
 
     fn check_version(
         &self,
         store: &Store,
+        keys: &Keys,
         remember: bool,
         excused: &BTreeSet<String>,
         version: u64,
     ) -> Result<Checked> {
-        let keys = self.keys(store)?;
-        let mut idx = self.read_index(&keys)?;
-        if idx.transition.is_some() || idx.membership.is_some() {
+        let mut idx = self.read_index(keys)?;
+        if idx.transition.is_some() {
             return Err(scope_error(
                 "Interrupted sync update. Finish with vaultos sync push",
             ));
         }
         let authority = if version == MARKER_VERSION {
-            let auth = self.authority(&keys)?;
-            auth.require_member(&keys)?;
+            let auth = self.authority(keys)?;
+            auth.require_member(keys)?;
             Some(auth)
         } else {
             if keys.group.is_some()
@@ -1218,7 +1297,7 @@ impl Sync {
         };
         // The public recipient list is redundant. It must agree exactly with
         // the verified device records, including on pull and during migration.
-        self.recipients(&keys, &trusted)?;
+        self.recipients(keys, &trusted)?;
         for (id, pin) in &trusted {
             let machine = read_json(&self.dir("machines").join(format!("{id}.json")), MAX_SMALL)?;
             if identity_entry(&machine) != *pin || machine.get("role").is_some() {
@@ -1385,6 +1464,7 @@ impl Sync {
             m.get(rel).is_some_and(|v| v.iter().any(|e| e.digest == h))
         };
         let mut files = BTreeMap::new();
+        let mut needed_writers = BTreeSet::new();
         for dir in ["records", "tombstones"] {
             for file in list_dir(&self.dir(dir)) {
                 let rel = format!("{dir}/{file}");
@@ -1404,16 +1484,25 @@ impl Sync {
                     Ok(h) if listed(&valid, &rel, &h) => {
                         let mut matches = valid[&rel].iter().filter(|e| e.digest == h);
                         if let Some(e) = matches.next() {
-                            // Continuing a retired writer's entry needs a live
-                            // member's signed copy and the signed retirement bound.
-                            let vouched = accepted.iter().any(|a| {
-                                a.files.get(&rel) == Some(e)
-                                    && (a.id == e.by
-                                        || (scopes.allows(&e.project, &a.id)
-                                            && retired
-                                                .get(&e.by)
-                                                .is_some_and(|last| e.counter <= *last)))
+                            let rotation = authority
+                                .as_ref()
+                                .and_then(|auth| auth.rotations.get(&e.project));
+                            // A retired writer needs a member's signed copy
+                            // and the signed retirement bound. A pending
+                            // transfer freezes the old holders' exact entry.
+                            let witnessed = accepted.iter().any(|a| {
+                                (scopes.allows(&e.project, &a.id)
+                                    || rotation.is_some_and(|r| r.needs_holder(&rel, e, &a.id)))
+                                    && a.files.get(&rel) == Some(e)
                             });
+                            if !witnessed && !scopes.allows(&e.project, &keys.machine_id) {
+                                needed_writers.insert(e.by.clone());
+                            }
+                            let vouched = accepted
+                                .iter()
+                                .any(|a| a.id == e.by && a.files.get(&rel) == Some(e))
+                                || (witnessed
+                                    && retired.get(&e.by).is_some_and(|last| e.counter <= *last));
                             if version != 2
                                 && (matches.next().is_some()
                                     || e.project.is_empty()
@@ -1424,6 +1513,16 @@ impl Sync {
                                     || !vouched)
                             {
                                 problem("Unauthorized sync writer or stale project scope".into());
+                            }
+                            if let Some(rotation) = rotation {
+                                if rotation.is_relay(&rel, e, &scopes) {
+                                    if idx.relayed.get(&rel).is_some_and(|old| {
+                                        old.project == e.project && old.epoch == e.epoch && old != e
+                                    }) {
+                                        problem("Reused final project transfer".into());
+                                    }
+                                    idx.relayed.insert(rel.clone(), e.clone());
+                                }
                             }
                             files.insert(rel, e.clone());
                         }
@@ -1466,6 +1565,8 @@ impl Sync {
         }
         if problems.is_empty() && remember {
             idx.sync_version = Some(MARKER_VERSION);
+            idx.relayed
+                .retain(|_, e| e.epoch == scopes.epoch(&e.project));
             idx.scopes = scopes.clone();
             idx.authority = authority.as_ref().map(|auth| auth.head().to_owned());
             for a in &accepted {
@@ -1478,12 +1579,13 @@ impl Sync {
                     },
                 );
             }
-            self.write_index(&keys, &mut idx)?;
+            self.write_index(keys, &mut idx)?;
         }
         Ok(Checked {
             authority,
             problems,
             files,
+            needed_writers,
             scopes,
             frozen,
             latest,
@@ -1516,8 +1618,11 @@ impl Sync {
                 checked.problems.join("; "),
             ));
         }
+        let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
+        let previous = self.read_index(&keys)?.recipients_hash;
+        let changed = previous.is_some() && previous != recipients_hash;
         let rotated = if leftover.is_empty() {
-            self.rotate_waiting(&keys, &mut checked)?
+            self.rotate_waiting(&keys, &mut checked, changed)?
         } else {
             0
         };
@@ -1538,15 +1643,10 @@ impl Sync {
             .as_ref()
             .ok_or_else(authority::owner_required)?;
         let recipients = self.recipients(&keys, &auth.trusted())?;
-        let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
-        let changed = idx.recipients_hash.is_some() && idx.recipients_hash != recipients_hash;
-        // Taken before a recipient change clears the index, so a record deleted here still
-        // has its file removed rather than left encrypted to the old recipients.
+        // A recipient refresh changes only the encryption of the remote
+        // payload. Keep the local merge baseline so stale copies cannot
+        // overwrite a more recent remote edit during that refresh.
         let had: Vec<String> = idx.records.keys().cloned().collect();
-        if changed {
-            idx.records.clear();
-            idx.tombstones.clear();
-        }
         let mut wrote = Wrote {
             written: rotated,
             reencrypted_for_new_recipients: changed,
@@ -1621,9 +1721,7 @@ impl Sync {
         let mut opaque_files = BTreeSet::new();
         for rel in &pending {
             if let Some(entry) = checked.files.get(rel) {
-                if !allowed(&entry.project)
-                    || Self::decrypt(&keys, &self.rel(rel), entry)?.is_none()
-                {
+                if !allowed(&entry.project) || self.decrypt(&keys, rel, entry)?.is_none() {
                     opaque_files.insert(rel.clone());
                 }
             }
@@ -2088,13 +2186,10 @@ impl Sync {
         let mut tombs = BTreeMap::new();
         let mut unreadable = Vec::new();
         for (rel, entry) in &checked.files {
-            let Some(f) = rel.strip_prefix("records/") else {
-                continue;
-            };
             if !checked.scopes.allows(&entry.project, &keys.machine_id) {
                 continue;
             }
-            let Some(p) = Self::decrypt(keys, &self.rel(rel), entry)? else {
+            let Some(opened) = self.decrypt(keys, rel, entry)? else {
                 if entry.project.is_empty() {
                     unreadable.push(
                         json!({"file": rel, "error": "No matching recipient during migration"}),
@@ -2102,71 +2197,14 @@ impl Sync {
                 }
                 continue;
             };
-            let binding = || SyncError::plain("Invalid record binding");
-            let record: Record = p
-                .get("record")
-                .cloned()
-                .and_then(|r| serde_json::from_value(r).ok())
-                .ok_or_else(binding)?;
-            let reference = str_of(&p, "ref").to_owned();
-            let project_id = str_of(&p, "projectId").to_owned();
-            if p.get("format").and_then(Value::as_u64) != Some(FORMAT)
-                || f != format!("{}.age", opaque(&reference))
-                || reference != format!("{project_id}:{}", record.id)
-                || project_id == "project"
-                || vaultos_core::format::check_id(&project_id).is_err()
-                || (!entry.project.is_empty() && entry.project != project_tag(&project_id))
-                || record_hash(&record) != str_of(&p, "hash")
-            {
-                return Err(binding());
-            }
-            check_record(&record)?;
-            remote.insert(
-                reference.clone(),
-                Payload {
-                    reference,
-                    project_id,
-                    project_name: str_of(&p, "projectName").to_owned(),
-                    hash: str_of(&p, "hash").to_owned(),
-                    pushed_by: str_of(&p, "pushedBy").to_owned(),
-                    pushed_at: str_of(&p, "pushedAt").to_owned(),
-                    record,
-                },
-            );
-        }
-        for (rel, entry) in &checked.files {
-            let Some(f) = rel.strip_prefix("tombstones/") else {
-                continue;
-            };
-            if !checked.scopes.allows(&entry.project, &keys.machine_id) {
-                continue;
-            }
-            let Some(p) = Self::decrypt(keys, &self.rel(rel), entry)? else {
-                if entry.project.is_empty() {
-                    unreadable.push(
-                        json!({"file": rel, "error": "No matching recipient during migration"}),
-                    );
+            match opened.payload {
+                BoundFile::Record(record) => {
+                    remote.insert(record.reference.clone(), *record);
                 }
-                continue;
-            };
-            let reference = str_of(&p, "ref").to_owned();
-            let by = str_of(&p, "by");
-            if p.get("format").and_then(Value::as_u64) != Some(FORMAT)
-                || f != format!("{}.age", opaque(&reference))
-                || !valid_reference(&reference)
-                || (!entry.project.is_empty() && entry.project != scope::tomb_tag(&reference)?)
-                || ms(str_of(&p, "deletedAt")).is_none()
-                || validate::text(by, "tombstone author", 256, true).is_err()
-            {
-                return Err(SyncError::plain("Invalid tombstone binding"));
+                BoundFile::Tombstone(reference, tomb) => {
+                    tombs.insert(reference, tomb);
+                }
             }
-            tombs.insert(
-                reference,
-                RemoteTomb {
-                    deleted_at: str_of(&p, "deletedAt").to_owned(),
-                    by: by.to_owned(),
-                },
-            );
         }
         Ok((remote, tombs, unreadable))
     }
@@ -2198,6 +2236,11 @@ impl Sync {
             |reference: &str, hash: &str| base.get(&opaque(reference)) == Some(&keys.keyed(hash));
         let mut plan = Plan {
             unreadable,
+            pending_rotation: checked
+                .files
+                .values()
+                .filter(|e| e.epoch != checked.scopes.epoch(&e.project))
+                .count(),
             ..Plan::default()
         };
         for (reference, rp) in &remote {
@@ -2572,9 +2615,9 @@ impl Sync {
     pub fn status(&self, store: &mut Store) -> Result<Value> {
         let keys = self.keys(store)?;
         let local = store.sync_records()?;
-        let (plan, error) = match self.pull(store, false, false) {
-            Ok(p) => (Some(p), None),
-            Err(e) => (None, Some(e.message)),
+        let (plan, error, code) = match self.pull(store, false, false) {
+            Ok(p) => (Some(p), None, None),
+            Err(e) => (None, Some(e.message), Some(e.code)),
         };
         let idx = self.read_index(&keys)?;
         let outgoing = plan.as_ref().map(|_| {
@@ -2605,7 +2648,9 @@ impl Sync {
             "outgoing": outgoing,
             "conflicts": plan.as_ref().map_or_else(Vec::new, |p| p.conflicts.clone()),
             "unreadable": plan.as_ref().map_or_else(Vec::new, |p| p.unreadable.clone()),
+            "pendingRotation": plan.as_ref().map(|p| p.pending_rotation),
             "error": error,
+            "code": code,
         }))
     }
 
@@ -2683,7 +2728,12 @@ impl Sync {
             _ => {}
         }
         if let Some(e) = out.get("error").and_then(Value::as_str).map(str::to_owned) {
-            state(&mut out, "SIGNATURE_INVALID", Some(e));
+            let code = match str_of(&out, "code") {
+                "PAIRING_REQUIRED" => "PAIRING_REQUIRED",
+                "UNSUPPORTED_REPOSITORY" => "UNSUPPORTED_REPOSITORY",
+                _ => "SIGNATURE_INVALID",
+            };
+            state(&mut out, code, Some(e));
             return Ok(out);
         }
         let unreadable: Vec<String> = out["unreadable"]
@@ -2714,7 +2764,16 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
-        if drift != 0 {
+        if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
+            state(
+                &mut out,
+                "ROTATION_PENDING",
+                Some(
+                    "A previous recipient must pull and push to finish changing project access"
+                        .into(),
+                ),
+            );
+        } else if drift != 0 {
             state(&mut out, "RECORDS_OUT_OF_SYNC", None);
         } else if !problems.is_empty() {
             state(&mut out, "PEER_STALLED", Some(problems.join("; ")));
@@ -2946,7 +3005,7 @@ mod tests {
             .status()
             .expect("git init")
             .success());
-        git::prepare(&repo, remote.to_str().expect("path")).expect("checkout");
+        git::prepare(&repo, remote.to_str().expect("path"), false).expect("checkout");
         let (mut store, sync, _) = device(root.path(), "a", &repo, "A");
         let keys = sync.keys(&store).expect("keys");
         let marker = repo.join(MARKER);
@@ -2957,7 +3016,11 @@ mod tests {
 
         // The migration saved its signed snapshot in the index and stopped
         // after writing the manifest, with the old marker still in the checkout.
-        let signed = Checked::default().sign(&keys, 1, Map::new(), 0);
+        let signed = Checked {
+            authority: Some(sync.read_history().expect("signed devices")),
+            ..Checked::default()
+        }
+        .sign(&keys, 1, Map::new(), 0);
         let mut idx = sync.read_index(&keys).expect("index");
         idx.transition = Some(
             serde_json::from_value(json!({

@@ -156,6 +156,16 @@ impl Authority {
         &self.root
     }
 
+    pub fn last_change(&self) -> &Change {
+        &self
+            .history
+            .0
+            .last()
+            .expect("verified history")
+            .record
+            .change
+    }
+
     pub fn starter(&self) -> &str {
         &self.history.0[0].record.by
     }

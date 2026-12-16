@@ -19,7 +19,7 @@ struct Device {
 }
 
 impl Device {
-    fn setup(root: &Path, name: &str) -> Self {
+    fn unconfigured(root: &Path, name: &str) -> Self {
         let home = root.join(name);
         std::fs::create_dir(&home).expect("home");
         let data = home.join("data");
@@ -28,13 +28,17 @@ impl Device {
             .create(&SecretString::new(PASSWORD), None, KdfParams::FLOOR)
             .expect("create");
         let repo = home.join("checkout");
-        let mut d = Self {
+        Self {
             home,
             data,
             repo,
             id: String::new(),
             code: String::new(),
-        };
+        }
+    }
+
+    fn setup(root: &Path, name: &str) -> Self {
+        let mut d = Self::unconfigured(root, name);
         let remote = root.join("remote.git");
         let joined = d.sync(&["setup", remote.to_str().expect("path"), name]);
         d.id = joined["identity"]["id"]
@@ -199,6 +203,60 @@ fn group() -> tempfile::TempDir {
         .expect("bare remote")
         .success());
     dir
+}
+
+#[test]
+fn noninteractive_pairing_verifies_the_intended_group_and_restricts_before_admission() {
+    let root = group();
+    let root = root.path();
+    let owner = Device::unconfigured(root, "Owner");
+    let server = Device::unconfigured(root, "Server");
+    let remote = root.join("remote.git");
+    let url = remote.to_str().expect("url");
+    let setup = ["pair", "--non-interactive", "--repo", url, "--label"];
+    let failed = server.run(
+        &[&["sync"][..], &setup, &["Server", "--code", "wrong"]].concat(),
+        "",
+    );
+    assert!(!failed.status.success());
+    assert!(server.store().sync_keys().expect("keys").is_none());
+    assert!(!server.repo.join(".git").exists());
+
+    let first = owner.sync(&[&setup[..], &["Owner"]].concat());
+    assert_eq!(first["delivered"], true);
+    assert_eq!(first["identity"]["role"], "owner");
+    let code = first["identity"]["code"].as_str().expect("owner code");
+    owner.put("Personal", "EXAMPLE", "synthetic-private");
+    owner.put("Logins", "EXAMPLE", "synthetic-private");
+    owner.put("Work", "EXAMPLE", "synthetic-shared");
+    owner.push();
+    let request = server.sync(&[&setup[..], &["Server", "--code", code]].concat());
+    assert_eq!(request["pending"], true);
+    let id = request["identity"]["id"].as_str().expect("request id");
+    let peer = request["identity"]["code"].as_str().expect("request code");
+    let verify = ["pair", id, "--non-interactive", "--code", peer];
+    let missing = owner.run(&[&["sync"][..], &verify].concat(), "");
+    assert!(!missing.status.success(), "the owner must choose a role");
+    let flags = [
+        "--role",
+        "agent-server",
+        "--restrict",
+        "Personal",
+        "--restrict",
+        "Logins",
+    ];
+    let out = owner.sync(&[&verify[..], &flags].concat());
+    assert_eq!(out["delivered"], true);
+    assert_eq!(out["approval"]["role"], "agent-server");
+    server.pull();
+    server.read("Work", "EXAMPLE", "synthetic-shared");
+    assert_eq!(server.store().list_projects().expect("projects").len(), 1);
+    let records: Vec<_> = std::fs::read_dir(server.repo.join("records"))
+        .expect("records")
+        .map(|e| e.expect("entry").path())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(server.decryptable(&records), 1);
 }
 
 #[test]

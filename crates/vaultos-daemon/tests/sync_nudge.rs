@@ -165,6 +165,14 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
     let receiver = Running::start(&server, &port.to_string());
     let first = receiver.wait_for_round(&Value::Null, 15);
     assert_eq!(first["intervalSeconds"], 30);
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback sender");
+    for bad in [&[][..], &[0], &[1, 2], &[1; 1024]] {
+        socket.send_to(bad, port).expect("bad frame");
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    let after_bad = receiver.status();
+    assert_eq!(after_bad["lastAttemptAt"], first["lastAttemptAt"]);
+    assert_eq!(after_bad["running"], false);
     let sender = Running::start(&primary, &port.to_string());
     let started = Instant::now();
     sender.push("IMMEDIATE");
@@ -179,10 +187,8 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
     );
     drop(sender);
 
-    // A malformed packet cannot trigger a pull. A burst of valid signals
-    // causes at most one further pull in the following five seconds.
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback sender");
-    socket.send_to(&[1, 2], port).expect("bad frame");
+    // A burst of valid signals causes at most one further pull in the
+    // following five seconds.
     for _ in 0..8 {
         socket.send_to(&[1], port).expect("notification");
     }
@@ -203,6 +209,43 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
     );
     assert_eq!(poll["received"]["added"], 1);
     drop(sender);
+
+    // Anyone able to send the one-byte nudge could also send it when the
+    // remote has been tampered with. The normal signed pull must still halt.
+    let checkout = primary.join("repo");
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(&checkout)
+            .env("HOME", &primary)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success());
+    };
+    git(&["pull", "-q", "--ff-only", "origin", "main"]);
+    let rel = format!("records/{}.age", "0".repeat(64));
+    std::fs::write(checkout.join(&rel), b"unsigned").expect("unsigned file");
+    git(&["add", "--", &rel]);
+    git(&["commit", "-qm", "synthetic unsigned record"]);
+    git(&["push", "-q", "origin", "HEAD:main"]);
+    socket.send_to(&[1], port).expect("notification");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = receiver.status();
+        if s["halted"] == true {
+            assert_eq!(s["state"], "SIGNATURE_INVALID");
+            assert_eq!(s["lastSyncAt"], poll["lastSyncAt"]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "invalid data did not halt autosync"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(sa.git.head(), sb.git.head(), "no push after rejection");
     drop(receiver);
     let mut verified = Store::new(server.join("data")).expect("synthetic store");
     verified

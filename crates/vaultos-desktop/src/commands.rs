@@ -772,17 +772,18 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             app.gate("add a device to sync").await?;
             let code = a.str(1, "device code")?;
             let tags = a.strings(3, "project selection")?;
+            let reviewed = a.strings(4, "reviewed projects")?;
             let identity = (channel == "syncTrust").then(|| a.get(0).clone());
             let id = match &identity {
                 Some(peer) => peer["id"].as_str().ok_or("Invalid device identity")?.to_owned(),
                 None => a.str(0, "device id")?,
             };
             sync_call(app, move |sync, s| {
-                if !tags.is_empty() {
-                    sync.restrict_before_pairing(s, &id, &code, &tags)?;
-                }
                 match &identity {
                     Some(peer) => sync.trust(s, peer, &code, role),
+                    None if role == vaultos_sync::Role::AgentServer => {
+                        sync.pair_server(s, &id, &code, &reviewed, &tags)
+                    }
                     None => sync.approve_role(s, &id, &code, role),
                 }
             })

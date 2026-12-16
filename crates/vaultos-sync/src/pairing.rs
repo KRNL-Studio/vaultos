@@ -49,15 +49,6 @@ pub(super) fn compare(expected: &str, confirmed: &str) -> Result<()> {
     Ok(())
 }
 
-/// Recovery state for an owner changing membership. The index MAC covers
-/// the exact old history head and the replacement history.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct Membership {
-    before: String,
-    history: History,
-    removed: Option<String>,
-}
-
 impl Sync {
     pub fn init(&self, store: &mut Store, label: &str) -> Result<Value> {
         let _held = self.try_hold()?;
@@ -155,6 +146,10 @@ impl Sync {
         if keys.anchor.is_some() {
             auth.verify_pin(&keys, &self.read_index(&keys)?)?;
             out["role"] = json!(auth.devices.get(&keys.machine_id).map(|d| d.role));
+            if auth.origin() < MARKER_VERSION && auth.starter() == keys.machine_id {
+                // The initiator can show the code again after an interrupted delivery.
+                out["migrationCode"] = json!(code(auth.root()));
+            }
         }
         let fp = fingerprint(&out, group);
         out["code"] = json!(code(&fp));
@@ -164,11 +159,23 @@ impl Sync {
     }
 
     pub fn setup(&self, store: &mut Store, url: &str, label: &str) -> Result<Value> {
+        self.prepare_pairing(store, url, label, false)
+    }
+
+    /// Supplying a sponsor's id or code means joining an existing group.
+    /// An empty remote must never turn that into a first-owner data push.
+    pub fn prepare_pairing(
+        &self,
+        store: &mut Store,
+        url: &str,
+        label: &str,
+        require_group: bool,
+    ) -> Result<Value> {
         validate::text(label, "machine label", 100, false)?;
         if store.sync_keys()?.is_some() {
             return Err(SyncError::plain("This vault already has a sync identity"));
         }
-        let joined = git::prepare(&self.repo, url).map_err(SyncError::plain)?;
+        let joined = git::prepare(&self.repo, url, require_group).map_err(SyncError::plain)?;
         if joined && !self.dir(MARKER).exists() {
             return Err(SyncError::plain("Expected an existing sync repository"));
         }
@@ -243,10 +250,21 @@ impl Sync {
         confirmed: &str,
         role: Role,
     ) -> Result<Value> {
+        self.approve_checked(store, id, confirmed, role, None)
+    }
+
+    pub(super) fn approve_checked(
+        &self,
+        store: &mut Store,
+        id: &str,
+        confirmed: &str,
+        role: Role,
+        reviewed: Option<&BTreeSet<String>>,
+    ) -> Result<Value> {
         let _held = self.try_hold()?;
         let mut keys = self.keys(store)?;
         self.ensure_dirs()?;
-        let mut auth = self.read_history()?;
+        let auth = self.read_history()?;
         if keys.group.as_deref() != Some(auth.root()) || id == keys.machine_id {
             return Err(SyncError::plain("Wrong sync group or device"));
         }
@@ -267,15 +285,29 @@ impl Sync {
             store.set_sync_keys(keys.to_value())?;
             self.remember_admission(&keys, &auth)?;
         } else {
-            self.check(store, true, &BTreeSet::new())?.require_clean()?;
-            let before = auth.head().to_owned();
-            auth.append(
-                &keys,
-                Change::Pair {
-                    device: Device::new(&identity, role)?,
-                },
-            )?;
-            self.save_membership(&keys, before, auth, None)?;
+            let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
+            if let Some(tags) = reviewed {
+                if checked
+                    .project_names(store)?
+                    .keys()
+                    .any(|tag| checked.scopes.open(tag) && !tags.contains(tag))
+                {
+                    return Err(scope_error(
+                        "Project access changed during pairing. Review the projects again before approving",
+                    ));
+                }
+            }
+            checked
+                .authority
+                .as_mut()
+                .ok_or_else(authority::owner_required)?
+                .append(
+                    &keys,
+                    Change::Pair {
+                        device: Device::new(&identity, role)?,
+                    },
+                )?;
+            self.save_membership(&keys, &checked)?;
         }
         store.audit(
             "sync_trust",
@@ -381,53 +413,33 @@ impl Sync {
         Ok(atomic_write(&self.dir("recipients.txt"), text.as_bytes())?)
     }
 
-    fn save_membership(
-        &self,
-        keys: &Keys,
-        before: String,
-        auth: Authority,
-        removed: Option<String>,
-    ) -> Result<()> {
-        let mut idx = self.read_index(keys)?;
-        if idx.transition.is_some() || idx.membership.is_some() || self.journal_path().exists() {
-            return Err(SyncError::plain("Finish the interrupted push first"));
-        }
-        idx.membership = Some(Membership {
-            before,
-            history: auth.history,
-            removed,
-        });
-        self.write_index(keys, &mut idx)?;
-        self.finish_membership(keys, idx)
+    /// The same authenticated transition that publishes the device change
+    /// signs the verified snapshot. Otherwise deleting the only manifest
+    /// that saw a retiring device's last push would orphan those files.
+    fn save_membership(&self, keys: &Keys, checked: &Checked) -> Result<()> {
+        self.stage_control(keys, checked, BTreeMap::new())?;
+        self.finish_transition(keys)
     }
 
-    pub(super) fn finish_membership(&self, keys: &Keys, mut idx: Index) -> Result<()> {
-        let Some(update) = idx.membership.take() else {
-            return Ok(());
-        };
-        let current = self.authority(keys)?;
-        let auth = update.history.verify()?;
-        auth.verify_pin(keys, &idx)?;
-        if current.head() != update.before && current.head() != auth.head() {
-            return Err(SyncError::plain(
-                "Device history changed during interrupted update",
-            ));
-        }
-        write_json(&self.dir(AUTHORITY), &auth.history)?;
-        if let Some(id) = update.removed {
-            for dir in ["machines", "manifests", "peers"] {
-                match std::fs::remove_file(self.dir(dir).join(format!("{id}.json"))) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(SyncError::plain("Cannot remove retired device files")),
+    pub(super) fn finish_membership(&self, auth: &Authority, idx: &mut Index) -> Result<()> {
+        match auth.last_change() {
+            Change::Pair { .. } => {}
+            Change::Remove { id, .. } => {
+                for dir in ["machines", "manifests", "peers"] {
+                    match std::fs::remove_file(self.dir(dir).join(format!("{id}.json"))) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            return Err(SyncError::plain("Cannot remove retired device files"))
+                        }
+                    }
                 }
+                idx.seen_manifests.remove(id);
+                idx.confirmed.insert(id.clone());
             }
-            idx.seen_manifests.remove(&id);
-            idx.confirmed.insert(id);
+            _ => return Ok(()),
         }
-        self.write_recipients(&auth)?;
-        idx.authority = Some(auth.head().to_owned());
-        self.write_index(keys, &mut idx)
+        self.write_recipients(auth)
     }
 
     /// Assign a role without changing the encryption audience.
@@ -463,6 +475,11 @@ impl Sync {
     /// Only an owner may authorize a removal. Other devices can acknowledge
     /// the signed removal locally without signing any group changes.
     pub fn untrust(&self, store: &mut Store, id: &str) -> Result<Value> {
+        let _held = self.try_hold()?;
+        self.remove_or_confirm(store, id)
+    }
+
+    fn remove_or_confirm(&self, store: &mut Store, id: &str) -> Result<Value> {
         let keys = self.keys(store)?;
         if !is_hex(id, 16) || id == keys.machine_id {
             return Err(SyncError::plain(
@@ -488,9 +505,22 @@ impl Sync {
             .ok_or_else(|| SyncError::plain("No device with that id"))?
             .label
             .clone();
-        let checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
-        let before = auth.head().to_owned();
-        let last = checked.latest.get(id).copied().unwrap_or_default();
+        let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
+        if checked.files.iter().any(|(path, entry)| {
+            auth.rotations
+                .get(&entry.project)
+                .is_some_and(|r| r.needs_holder(path, entry, id))
+        }) {
+            return Err(scope_error(
+                "Finish pending project rotations before removing a previous recipient",
+            ));
+        }
+        if checked.needed_writers.contains(id) {
+            return Err(scope_error(
+                "Have a current recipient pull and push the transferred project before removing its last writer",
+            ));
+        }
+        let last = checked.latest.remove(id).unwrap_or_default();
         auth.append(
             &keys,
             Change::Remove {
@@ -498,7 +528,10 @@ impl Sync {
                 last,
             },
         )?;
-        self.save_membership(&keys, before, auth, Some(id.to_owned()))?;
+        checked.retired.insert(id.to_owned(), last);
+        checked.frozen.remove(id);
+        checked.authority = Some(auth);
+        self.save_membership(&keys, &checked)?;
         Ok(json!({"id":id, "label":label, "removed":true, "confirmedRemovalFrom":null}))
     }
 
@@ -510,7 +543,7 @@ impl Sync {
         } else {
             None
         };
-        let mut out = self.untrust(store, id)?;
+        let mut out = self.remove_or_confirm(store, id)?;
         if out["confirmedRemovalFrom"].is_null() {
             let staged = self.stage_push(store, Some("vault sync: removed device"))?;
             out["push"] = self.deliver(&staged);

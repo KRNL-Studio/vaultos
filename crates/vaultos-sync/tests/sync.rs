@@ -427,12 +427,12 @@ fn refuses_ciphertext_a_later_push_replaced_even_when_a_stale_manifest_signs_it(
 fn the_push_counter_continues_after_the_index_is_lost() {
     let (root, _repo, mut a, mut b) = pair();
     a.set("Example", "KEY", "synthetic");
-    a.push();
-    a.push();
-    assert_eq!(a.push().counter, 3);
+    let first = a.push().counter;
+    assert_eq!(a.push().counter, first + 1);
+    assert_eq!(a.push().counter, first + 2);
     b.pull();
     std::fs::remove_file(root.path().join("a/sync-index.json")).unwrap();
-    assert_eq!(a.push().counter, 4);
+    assert_eq!(a.push().counter, first + 3);
     assert!(b.pull().conflicts.is_empty());
 }
 
@@ -1064,6 +1064,9 @@ fn a_device_being_removed_cannot_remove_the_others() {
     let recipients = std::fs::read(repo.join("recipients.txt")).unwrap();
     let machine = std::fs::read(repo.join("machines").join(format!("{aid}.json"))).unwrap();
     let manifest = std::fs::read(repo.join("manifests").join(format!("{aid}.json"))).unwrap();
+    let marker = std::fs::read(repo.join("vaultos-sync.json")).unwrap();
+    let c_manifest = repo.join("manifests").join(format!("{cid}.json"));
+    assert!(!c_manifest.exists());
     // C, lost or stolen, removes A.
     c.sync.untrust(&mut c.store, &aid).unwrap();
     let e = b.sync.pull(&mut b.store, true, false).unwrap_err();
@@ -1072,6 +1075,8 @@ fn a_device_being_removed_cannot_remove_the_others() {
     // trusted prior history before B can remove it. B never silently
     // accepts C's removal as a side effect of issuing a different one.
     assert!(b.sync.untrust(&mut b.store, &cid).is_err());
+    std::fs::remove_file(c_manifest).unwrap();
+    std::fs::write(repo.join("vaultos-sync.json"), marker).unwrap();
     std::fs::write(repo.join("devices.json"), before).unwrap();
     std::fs::write(repo.join("recipients.txt"), recipients).unwrap();
     std::fs::write(repo.join("machines").join(format!("{aid}.json")), machine).unwrap();

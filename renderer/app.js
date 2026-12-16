@@ -1945,7 +1945,17 @@ const SYNC_STATES = {
     IN_SYNC: {
         label: "In sync",
         tone: "ok",
-        say: "Both machines hold the same records, and everything here has reached the remote."
+        say: "This device is up to date for its projects."
+    },
+    ROTATION_PENDING: {
+        label: "Project transfer pending",
+        tone: "warn",
+        say: "Sync a previous recipient to finish re-encrypting the project."
+    },
+    PAIRING_REQUIRED: {
+        label: "Pairing required",
+        tone: "warn",
+        say: "Compare codes on the two devices and approve the request on an owner device."
     },
     RECORDS_OUT_OF_SYNC: {
         label: "Records differ",
@@ -2122,7 +2132,7 @@ async function renderSync() {
             add.onclick = () => busy(add, "Verifying…", async () => {
                 const restricted = role.value === "agent-server" ? checks.filter(([box]) => box.checked).map(([,tag]) => tag) : [];
                 if (!joining) await window.vault.syncPull(false);
-                await human("syncApprove", d.id, code.value, role.value, restricted);
+                await human("syncApprove", d.id, code.value, role.value, restricted, open.map(p => p.tag));
                 const result = await window.vault.syncPush();
                 if (!result.delivered) throw new Error("Could not publish pairing. Retry Push under Manual tools.");
                 announce(joining ? "Request sent. Compare this device’s code on the owner." : "Paired. Sync on the other device.");
@@ -2167,7 +2177,9 @@ async function renderSync() {
         for (const n of [ row, state, err ]) devices_.appendChild(n);
         window.vault.syncStatus().then(st => {
             const words = {
-                IN_SYNC: "Every device has the same records.",
+                IN_SYNC: "This device is up to date for its projects.",
+                ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
+                PAIRING_REQUIRED: "Pairing still needs approval.",
                 CONFLICTS_PENDING: "Two devices changed the same record. Review it under Manual tools."
             };
             state.textContent = words[st.state] || `State: ${String(st.state || "unknown").toLowerCase().replaceAll("_", " ")}`;
@@ -2195,7 +2207,7 @@ async function renderSync() {
     identity.onclick = () => run(() => window.vault.syncIdentity());
     const peer = el('<textarea placeholder="Paste verified peer identity JSON" rows="6"></textarea>');
     const peerCode = el('<input autocomplete="off" spellcheck="false" />');
-    const trust = el('<button class="btn ghost">Verify peer code</button>');
+    const trust = el('<button class="btn ghost">Verify code and trust peer</button>');
     trust.onclick = () => run(() => human("syncTrust", JSON.parse(peer.value), peerCode.value, "agent-server", []));
     const devices = el('<button class="btn ghost">List trusted devices</button>');
     devices.onclick = () => run(() => window.vault.syncDevices());
@@ -2226,7 +2238,7 @@ async function renderSync() {
     const peers = group("Peers");
     for (const n of [ el('<p class="note">An owner using this manual option adds an agent server with access to all open projects. Use Devices above to choose a role or restrict private projects first.</p>'), labeled("Peer identity", peer), labeled("Code from the other device", peerCode), trust ]) peers.appendChild(n);
     const removal = group("Remove a device");
-    for (const n of [ el('<p class="note">For a lost or retired device, or to confirm a removal made on another device. It stops being a recipient and the next push encrypts every record again. It keeps what it already had, so change any secret that matters.</p>'), devices, labeled("Device to remove", removeId), remove ]) removal.appendChild(n);
+    for (const n of [ el('<p class="note">An owner can remove a lost or retired device after taking it off explicit project lists. Other devices can confirm the signed removal here. The removed device keeps earlier copies, so rotate any secrets it received.</p>'), devices, labeled("Device to remove", removeId), remove ]) removal.appendChild(n);
     const records = group("Move records");
     const moveRow = el('<div class="btnrow halves"></div>');
     moveRow.appendChild(push);

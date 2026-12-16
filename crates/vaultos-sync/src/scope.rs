@@ -66,6 +66,10 @@ impl Scopes {
         self.0.get(tag).is_none_or(|s| s.permits(id))
     }
 
+    pub(super) fn open(&self, tag: &str) -> bool {
+        self.0.get(tag).is_none_or(|s| s.devices == Devices::All)
+    }
+
     pub(super) fn epoch(&self, tag: &str) -> u64 {
         self.0.get(tag).map_or(0, |s| s.epoch)
     }
@@ -172,18 +176,42 @@ impl Scopes {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Rotation {
-    pub waiting: BTreeMap<String, Entry>,
+    waiting: BTreeMap<String, Pending>,
     handoff: BTreeMap<String, Entry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    entry: Entry,
+    // If owners change the audience twice while a holder is offline, it
+    // is still the first audience that can open these exact bytes.
+    holders: BTreeSet<String>,
     relay: BTreeMap<String, u64>,
 }
 
 impl Rotation {
-    pub(super) fn permits(&self, path: &str, entry: &Entry, scopes: &Scopes) -> bool {
-        self.waiting.get(path) == Some(entry)
-            || self.handoff.get(path) == Some(entry)
-            || (self.waiting.contains_key(path)
+    fn pending(&self, path: &str, entry: &Entry) -> Option<&Pending> {
+        self.waiting.get(path).filter(|p| p.entry == *entry)
+    }
+
+    pub(super) fn needs_holder(&self, path: &str, entry: &Entry, id: &str) -> bool {
+        self.pending(path, entry)
+            .is_some_and(|p| p.holders.contains(id))
+    }
+
+    pub(super) fn is_relay(&self, path: &str, entry: &Entry, scopes: &Scopes) -> bool {
+        self.waiting.get(path).is_some_and(|pending| {
+            pending.entry.project == entry.project
                 && entry.epoch == scopes.epoch(&entry.project)
-                && self.relay.get(&entry.by) == Some(&entry.counter))
+                && pending.relay.get(&entry.by) == Some(&entry.counter)
+        })
+    }
+
+    pub(super) fn permits(&self, path: &str, entry: &Entry, scopes: &Scopes) -> bool {
+        self.pending(path, entry).is_some()
+            || self.handoff.get(path) == Some(entry)
+            || self.is_relay(path, entry, scopes)
     }
 }
 
@@ -321,17 +349,8 @@ impl Sync {
         let _lock = self.try_hold()?;
         let checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let id = self.keys(store)?.machine_id;
-        let mut tags: BTreeMap<_, _> = checked
-            .scopes
-            .0
-            .keys()
-            .chain(checked.files.values().map(|e| &e.project))
-            .map(|tag| (tag.clone(), None))
-            .collect();
-        for p in store.list_projects()? {
-            tags.insert(project_tag(&p.id), Some(p.name));
-        }
-        let projects: Vec<_> = tags
+        let projects: Vec<_> = checked
+            .project_names(store)?
             .into_iter()
             .map(|(tag, name)| checked.scope_info(&tag, name.as_deref(), &id))
             .collect();
@@ -358,26 +377,32 @@ impl Sync {
         self.change_scope(store, name, Some(devices))
     }
 
-    /// Pairing can only narrow a currently open project to the current
-    /// owners. Recheck after fetching so a stale preview cannot widen it.
-    pub fn restrict_before_pairing(
+    /// The reviewed project list is an upper bound on the initial audience.
+    /// Recheck each restriction after fetching and again at admission, even
+    /// if other owners published changes while the person was deciding.
+    pub fn pair_server(
         &self,
         store: &mut Store,
         id: &str,
         code: &str,
-        tags: &[String],
-    ) -> Result<()> {
+        reviewed: &[String],
+        restrict: &[String],
+    ) -> Result<Value> {
         self.verify_request(store, id, code)?;
-        for tag in tags.iter().collect::<BTreeSet<_>>() {
-            if !is_hex(tag, 64) {
-                return Err(scope_error("Invalid project tag"));
+        let mut permitted: BTreeSet<_> = reviewed.iter().cloned().collect();
+        let selected: BTreeSet<_> = restrict.iter().collect();
+        for tag in &selected {
+            if !is_hex(tag, 64) || !permitted.remove(*tag) {
+                return Err(scope_error("Choose projects from the pairing review"));
             }
+        }
+        for tag in selected {
             let result = self.change_scope(store, &format!("tag:{tag}"), None)?;
             if result["delivered"] != true || result["pendingRotation"] != 0 {
                 return Err(scope_error("Pairing stopped before admission. Finish and verify the project restriction first"));
             }
         }
-        Ok(())
+        self.approve_checked(store, id, code, Role::AgentServer, Some(&permitted))
     }
 
     fn change_scope(
@@ -402,12 +427,7 @@ impl Sync {
         let selected = if let Some(list) = devices {
             resolve(list, &auth.trusted())?
         } else {
-            if checked
-                .scopes
-                .0
-                .get(&tag)
-                .is_some_and(|s| s.devices != Devices::All)
-            {
+            if !checked.scopes.open(&tag) {
                 return Err(scope_error(
                     "The project is already restricted. Review its membership before pairing",
                 ));
@@ -428,38 +448,52 @@ impl Sync {
         let audience = next.recipients(&tag, &recipients)?;
         let mut rotation = Rotation::default();
         let mut old = BTreeMap::new();
-        // Verify decrypted references and project bindings before rewrapping.
-        self.decode(&keys, &checked)?;
         for (path, entry) in &mut checked.files {
             if entry.project != tag {
                 continue;
             }
             let original = entry.digest.clone();
-            if !previous.allows(&tag, &keys.machine_id)
-                || !self.rewrap(&keys, path, entry, &audience, counter, next.epoch(&tag))?
-            {
-                rotation.waiting.insert(path.clone(), entry.clone());
+            let pending = auth
+                .rotations
+                .get(&tag)
+                .and_then(|r| r.pending(path, entry));
+            let holder = pending.map_or_else(
+                || previous.allows(&tag, &keys.machine_id),
+                |p| p.holders.contains(&keys.machine_id),
+            );
+            if !holder || !self.rewrap(&keys, path, entry, &audience, counter, next.epoch(&tag))? {
+                let mut holders = pending.map(|p| p.holders.clone()).unwrap_or_else(|| {
+                    auth.devices
+                        .keys()
+                        .filter(|id| previous.allows(&tag, id))
+                        .cloned()
+                        .collect()
+                });
+                holders.retain(|id| auth.devices.contains_key(id));
+                // A disjoint transfer needs one final re-encryption from
+                // an old holder, confined to this path and the next push.
+                let mut relay = BTreeMap::new();
+                if !holders.iter().any(|id| next.allows(&tag, id)) {
+                    for id in &holders {
+                        if let Some(n) = checked.latest.get(id).copied().unwrap_or(0).checked_add(1)
+                        {
+                            relay.insert(id.clone(), n);
+                        }
+                    }
+                }
+                rotation.waiting.insert(
+                    path.clone(),
+                    Pending {
+                        entry: entry.clone(),
+                        holders,
+                        relay,
+                    },
+                );
                 continue;
             }
             old.insert(path.clone(), original);
             if !next.allows(&tag, &keys.machine_id) {
                 rotation.handoff.insert(path.clone(), entry.clone());
-            }
-        }
-        if !rotation.waiting.is_empty() {
-            // Only when no previous member remains can a previous member
-            // rotate after leaving. Never permit a general write or deletion.
-            let holders: Vec<_> = auth
-                .devices
-                .keys()
-                .filter(|id| previous.allows(&tag, id))
-                .collect();
-            if !holders.iter().any(|id| next.allows(&tag, id)) {
-                for id in holders {
-                    if let Some(n) = checked.latest.get(id).copied().unwrap_or(0).checked_add(1) {
-                        rotation.relay.insert(id.clone(), n);
-                    }
-                }
             }
         }
         let waiting = rotation.waiting.len();
@@ -517,7 +551,7 @@ impl Sync {
         }
         self.ensure_version(version)?;
         let mut checked = self
-            .check_version(store, false, &BTreeSet::new(), version)?
+            .check_version(store, &keys, false, &BTreeSet::new(), version)?
             .require_clean()?;
         let owners = checked.scopes.migration_owners(&keys.machine_id)?;
         let devices: Vec<_> = store
@@ -621,9 +655,15 @@ impl Sync {
         auth.require_member(&keys)?;
         keys.group = Some(auth.root().to_owned());
         keys.anchor = Some(auth.head().to_owned());
+        // Check the proposed pin against the complete snapshot and the old
+        // local counters before persisting it. A bad checkout must leave
+        // this device able to retry confirmation with its legacy identity.
+        let checked = self
+            .check_version(store, &keys, false, &BTreeSet::new(), MARKER_VERSION)?
+            .require_clean()?;
+        self.decode(&keys, &checked)?;
         store.audit("sync_migrate", "confirmed signed device history", "human")?;
         store.set_sync_keys(keys.to_value())?;
-        self.remember_admission(&keys, &auth)?;
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
         Ok(json!({"confirmed":true, "role":auth.devices[&keys.machine_id].role}))
     }
@@ -636,27 +676,12 @@ impl Sync {
         action: &str,
         old: BTreeMap<String, String>,
     ) -> Result<Value> {
-        if self.journal_path().exists() {
-            return Err(scope_error(
-                "Finish the interrupted push before changing sync settings",
-            ));
-        }
-        let mut idx = self.read_index(keys)?;
-        let counter = checked.next_counter(keys, &idx)?;
-        let files = checked
-            .files
-            .iter()
-            .map(|(p, e)| (p.clone(), e.to_json()))
-            .collect();
-        let signed = checked.sign(keys, counter, files, self.sync_files("records").len());
         let wrote = Wrote {
-            counter,
             written: old.len(),
             reencrypted_for_new_recipients: action == "sync_scope",
+            counter: self.stage_control(keys, checked, old)?,
             ..Wrote::default()
         };
-        let history = checked.authority.as_ref().map(|auth| auth.history.clone());
-        self.stage_transition(keys, &mut idx, signed, old, history)?;
         if action == "sync_migrate" {
             store.set_sync_keys(keys.to_value())?;
         }
@@ -664,6 +689,48 @@ impl Sync {
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let staged = self.commit_push(store, Some(action), wrote)?;
         Ok(self.deliver(&staged))
+    }
+
+    pub(super) fn stage_control(
+        &self,
+        keys: &Keys,
+        checked: &Checked,
+        old: BTreeMap<String, String>,
+    ) -> Result<u64> {
+        let mut idx = self.read_index(keys)?;
+        if idx.transition.is_some() || self.journal_path().exists() {
+            return Err(scope_error(
+                "Finish the interrupted push before changing sync settings",
+            ));
+        }
+        let auth = checked
+            .authority
+            .as_ref()
+            .ok_or_else(authority::owner_required)?;
+        if idx.recipients_hash.is_none() {
+            idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
+        }
+        let counter = checked.next_counter(keys, &idx)?;
+        // A disjoint transfer is authorized at exactly the next counter.
+        // Signing a different change first would strand the old ciphertext.
+        if checked.files.iter().any(|(path, entry)| {
+            auth.rotations
+                .get(&entry.project)
+                .and_then(|r| r.pending(path, entry))
+                .is_some_and(|p| p.relay.get(&keys.machine_id) == Some(&counter))
+        }) {
+            return Err(scope_error(
+                "Run vaultos sync push to finish a pending project transfer before changing sync settings",
+            ));
+        }
+        let files = checked
+            .files
+            .iter()
+            .map(|(p, e)| (p.clone(), e.to_json()))
+            .collect();
+        let signed = checked.sign(keys, counter, files, self.sync_files("records").len());
+        self.stage_transition(keys, &mut idx, signed, old, Some(auth.history.clone()))?;
+        Ok(counter)
     }
 
     fn stage_transition(
@@ -705,16 +772,10 @@ impl Sync {
         counter: u64,
         epoch: u64,
     ) -> Result<bool> {
-        let bytes = read_regular(&self.rel(path), MAX_SYNC_FILE)?;
-        if sha256_hex(&bytes) != e.digest {
-            return Err(scope_error("Ciphertext modified during rotation"));
-        }
-        let plain = match age::decrypt(&keys.age, &bytes) {
-            Ok(bytes) => Zeroizing::new(bytes),
-            Err(age::DecryptError::NoMatchingKeys) => return Ok(false),
-            Err(_) => return Err(scope_error("Cannot open a file for rotation")),
+        let Some(opened) = self.decrypt(keys, path, e)? else {
+            return Ok(false);
         };
-        let encrypted = Self::encrypt(audience, &plain)?;
+        let encrypted = Self::encrypt(audience, &opened.plain)?;
         let staged = self.data_dir.join("sync-rotation");
         vaultos_core::fs_safe::private_dir(&staged)?;
         e.digest = sha256_hex(&encrypted);
@@ -725,14 +786,20 @@ impl Sync {
         Ok(true)
     }
 
-    /// Finish an owner's pending re-encryption using the verified remote
-    /// bytes (including remote-only tombstones), never a stale local copy.
-    pub(super) fn rotate_waiting(&self, keys: &Keys, checked: &mut Checked) -> Result<usize> {
+    /// Rewrap the verified remote bytes on a recipient change or an
+    /// outstanding scope rotation. This includes files, such as deletion
+    /// markers, which may only exist in the checkout.
+    pub(super) fn rotate_waiting(
+        &self,
+        keys: &Keys,
+        checked: &mut Checked,
+        refresh: bool,
+    ) -> Result<usize> {
         let auth = checked
             .authority
             .as_ref()
             .ok_or_else(authority::owner_required)?;
-        if !auth.rotations.values().any(|r| !r.waiting.is_empty()) {
+        if !refresh && !auth.rotations.values().any(|r| !r.waiting.is_empty()) {
             return Ok(0);
         }
         let mut idx = self.read_index(keys)?;
@@ -741,13 +808,15 @@ impl Sync {
         let mut old = BTreeMap::new();
         for (path, entry) in &mut checked.files {
             let tag = entry.project.clone();
-            let Some(rotation) = auth.rotations.get(&tag) else {
-                continue;
-            };
-            if rotation.waiting.get(path) != Some(entry)
-                || !(checked.scopes.allows(&tag, &keys.machine_id)
-                    || rotation.relay.get(&keys.machine_id) == Some(&counter))
-            {
+            let pending = auth
+                .rotations
+                .get(&tag)
+                .and_then(|r| r.pending(path, entry))
+                .is_some_and(|p| {
+                    checked.scopes.allows(&tag, &keys.machine_id)
+                        || p.relay.get(&keys.machine_id) == Some(&counter)
+                });
+            if !(pending || refresh && checked.scopes.open(&tag)) {
                 continue;
             }
             let audience = checked.scopes.recipients(&tag, &recipients)?;
@@ -780,7 +849,7 @@ impl Sync {
     pub(super) fn finish_transition(&self, keys: &Keys) -> Result<()> {
         let mut idx = self.read_index(keys)?;
         let Some(t) = idx.transition.take() else {
-            return self.finish_membership(keys, idx);
+            return Ok(());
         };
         // Recovery can run before the normal version check, including on
         // either side of the migration's marker write. Recheck path safety.
@@ -840,6 +909,7 @@ impl Sync {
         }
         if let Some(history) = &t.history {
             write_json(&self.dir(AUTHORITY), history)?;
+            self.finish_membership(&auth, &mut idx)?;
         }
         idx.authority = next.authority;
         write_json(&target, &t.signed)?;
@@ -867,15 +937,26 @@ impl Sync {
 }
 
 impl Checked {
+    pub(super) fn project_names(&self, store: &Store) -> Result<BTreeMap<String, Option<String>>> {
+        let mut tags: BTreeMap<_, _> = self
+            .scopes
+            .0
+            .keys()
+            .chain(self.files.values().map(|e| &e.project))
+            .map(|tag| (tag.clone(), None))
+            .collect();
+        for p in store.list_projects()? {
+            tags.insert(project_tag(&p.id), Some(p.name));
+        }
+        for tomb in store.tombstones()? {
+            tags.entry(tomb_tag(&tomb.reference)?).or_default();
+        }
+        Ok(tags)
+    }
+
     fn tag(&self, store: &Store, name: &str) -> Result<String> {
         if let Some(tag) = name.strip_prefix("tag:").filter(|tag| is_hex(tag, 64)) {
-            if self.scopes.0.contains_key(tag)
-                || self.files.values().any(|e| e.project == tag)
-                || store
-                    .list_projects()?
-                    .iter()
-                    .any(|p| project_tag(&p.id) == tag)
-            {
+            if self.project_names(store)?.contains_key(tag) {
                 return Ok(tag.to_owned());
             }
             return Err(scope_error("Unknown project tag"));

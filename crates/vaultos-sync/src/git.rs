@@ -256,7 +256,7 @@ fn ssh_reuse_env(repo: &Path, remote: &str) -> Vec<(String, String)> {
 /// Makes `dir` a checkout of the sync repository at `url`: a clone when the remote already
 /// has a branch, otherwise a new repository on `main` with `origin` set. Says whether it
 /// cloned. Commits need an author, so one is set for this checkout when Git has none.
-pub fn prepare(dir: &Path, url: &str) -> Result<bool, String> {
+pub fn prepare(dir: &Path, url: &str, require_group: bool) -> Result<bool, String> {
     let url = url.trim();
     if url.is_empty() || url.len() > 2000 || url.starts_with('-') || url.contains(char::is_control)
     {
@@ -279,6 +279,12 @@ pub fn prepare(dir: &Path, url: &str) -> Result<bool, String> {
         return Err(format!("Cannot reach the sync repository: {}", heads.error));
     }
     let cloned = !heads.out.is_empty();
+    if require_group && !cloned {
+        return Err(
+            "Expected a sync group to join, but this remote is empty. Check the repository address"
+                .into(),
+        );
+    }
     let made = if cloned {
         run(
             parent,

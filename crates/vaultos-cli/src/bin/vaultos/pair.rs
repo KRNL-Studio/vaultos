@@ -121,7 +121,7 @@ fn number(text: &str, len: usize) -> Result<usize> {
         .ok_or_else(|| Fail::usage("Choose a number from the list"))
 }
 
-fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> Result<()> {
+fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> Result<Value> {
     // Fetch and merge first, so a project created on another device is
     // included in the review. Conflicts and verification failures stop here.
     sync.pull_remote(store, false)?;
@@ -178,15 +178,21 @@ fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> 
                 .ok_or_else(|| Fail::new("Invalid project tag"))
         })
         .collect::<Result<_>>()?;
-    if !tags.is_empty() {
-        sync.restrict_before_pairing(store, id, code, &tags)?;
-    }
-    Ok(())
+    let reviewed: Vec<_> = open
+        .iter()
+        .filter_map(|p| p["tag"].as_str().map(str::to_owned))
+        .collect();
+    Ok(sync.pair_server(store, id, code, &reviewed, &tags)?)
 }
 
 pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Value> {
     let interactive = !args.non_interactive;
     if store.sync_keys()?.is_none() {
+        if args.role.is_some() || !args.restrict.is_empty() || args.skip_restrictions {
+            return Err(Fail::usage(
+                "Choose the role and restrictions on the approving owner device",
+            ));
+        }
         let url = required(
             args.repo.take(),
             interactive,
@@ -199,11 +205,19 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
             "Name of this device",
             "--label",
         )?;
-        let setup = sync.setup(store, &url, &label)?;
+        let setup = sync.prepare_pairing(
+            store,
+            &url,
+            &label,
+            args.id.is_some() || args.code.is_some(),
+        )?;
         store.audit("sync_init", &label, HUMAN)?;
         if setup["joined"] != true {
             let mut out = sync.push_remote(store, None)?;
             out["identity"] = setup["identity"].clone();
+            if interactive && out["delivered"] == true {
+                eprintln!("This is the first owner device. Run vaultos sync pair on the next device and enter this owner's code there.");
+            }
             return Ok(out);
         }
     } else if args.repo.is_some() || args.label.is_some() {
@@ -243,7 +257,7 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
         );
     }
     let grant = if joining {
-        if args.role.is_some() || !args.restrict.is_empty() {
+        if args.role.is_some() || !args.restrict.is_empty() || args.skip_restrictions {
             return Err(Fail::usage(
                 "Choose the role and restrictions on the approving owner device",
             ));
@@ -266,17 +280,19 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
         "Enter the pairing code displayed on that device",
         "--code",
     )?;
-    if !joining {
+    let approval = if joining {
+        sync.approve_role(store, &id, &code, grant)?
+    } else {
         sync.verify_request(store, &id, &code)?;
         if grant == Role::AgentServer {
-            review(sync, store, &args, &id, &code)?;
-        } else if !args.restrict.is_empty() {
-            return Err(Fail::usage("--restrict is for a new agent server"));
+            review(sync, store, &args, &id, &code)?
+        } else if !args.restrict.is_empty() || args.skip_restrictions {
+            return Err(Fail::usage("Project review is for a new agent server"));
         } else {
             sync.pull_remote(store, false)?;
+            sync.approve_role(store, &id, &code, grant)?
         }
-    }
-    let approval = sync.approve_role(store, &id, &code, grant)?;
+    };
     let mut out = sync.push_remote(store, None)?;
     out["approval"] = approval;
     if joining {
