@@ -1,0 +1,289 @@
+//! Both ends use the same command. A joining machine verifies its sponsor
+//! and submits a public request. Only an enrolled owner gets the role and
+//! project choices. Each chosen restriction must arrive before admission.
+
+use super::*;
+use std::io::{BufRead, Read};
+use vaultos_sync::Sync;
+
+#[derive(Debug, clap::Args)]
+pub(super) struct Pair {
+    /// Pending device id (or an existing owner's id when joining)
+    id: Option<String>,
+    /// Set up a new device with this private repository address
+    #[arg(long)]
+    repo: Option<String>,
+    /// Public label to use during setup
+    #[arg(long)]
+    label: Option<String>,
+    /// Role to grant the new device, on the approving owner
+    #[arg(long, value_parser = role, value_name = "owner|agent-server")]
+    role: Option<Role>,
+    /// Pairing code read from the other device over a trusted channel
+    #[arg(long)]
+    code: Option<String>,
+    /// Limit this currently open project to current owners before pairing (repeatable)
+    #[arg(long, value_name = "PROJECT", conflicts_with = "skip_restrictions")]
+    restrict: Vec<String>,
+    /// Leave the existing project device lists unchanged
+    #[arg(long)]
+    skip_restrictions: bool,
+    /// Never prompt for pairing choices. Omitted restrictions mean no changes
+    #[arg(long)]
+    non_interactive: bool,
+}
+
+pub(super) fn role(value: &str) -> std::result::Result<Role, String> {
+    match value {
+        "owner" => Ok(Role::Owner),
+        "agent-server" => Ok(Role::AgentServer),
+        _ => Err("Choose owner or agent-server".into()),
+    }
+}
+
+fn line() -> Result<Zeroizing<String>> {
+    let mut line = Zeroizing::new(String::with_capacity(8193));
+    let n = std::io::stdin()
+        .lock()
+        .take(8193)
+        .read_line(&mut line)
+        .map_err(|_| Fail::new("Cannot read pairing input"))?;
+    if n == 0 || n > 8192 {
+        return Err(Fail::new("Pairing input ended or was too long"));
+    }
+    Ok(line)
+}
+
+pub(super) fn password_line() -> Result<SecretString> {
+    let line = line()?;
+    let text = line.trim_end_matches(['\r', '\n']);
+    if text.is_empty() {
+        return Err(Fail::new("Expected the password on the first line"));
+    }
+    Ok(SecretString::new(text))
+}
+
+fn ask(prompt: &str) -> Result<String> {
+    eprint!("{prompt} ");
+    std::io::stderr()
+        .flush()
+        .map_err(|_| Fail::new("Cannot display prompt"))?;
+    Ok(line()?.trim().to_owned())
+}
+
+fn required(value: Option<String>, interactive: bool, prompt: &str, flag: &str) -> Result<String> {
+    match value {
+        Some(s) => Ok(s),
+        None if interactive => ask(prompt),
+        None => Err(Fail::usage(format!(
+            "Supply {flag} for non-interactive pairing"
+        ))),
+    }
+}
+
+fn choose_device(args: &Pair, waiting: &Value) -> Result<String> {
+    let candidates = waiting["pending"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            Fail::new("No pending device. Run vaultos sync pair on the joining device first")
+        })?;
+    if let Some(id) = &args.id {
+        if candidates.iter().any(|p| p["id"] == *id) {
+            return Ok(id.clone());
+        }
+        return Err(Fail::new("That device is not waiting for approval"));
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates[0]["id"].as_str().unwrap_or_default().to_owned());
+    }
+    if args.non_interactive {
+        return Err(Fail::usage(
+            "More than one device is waiting. Specify its device id",
+        ));
+    }
+    for (n, p) in candidates.iter().enumerate() {
+        eprintln!("  {}. {} ({})", n + 1, p["label"], p["id"]);
+    }
+    let i = number(
+        &ask("Choose the number of the other device")?,
+        candidates.len(),
+    )?;
+    Ok(candidates[i]["id"].as_str().unwrap_or_default().to_owned())
+}
+
+fn number(text: &str, len: usize) -> Result<usize> {
+    text.trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .filter(|i| *i < len)
+        .ok_or_else(|| Fail::usage("Choose a number from the list"))
+}
+
+fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> Result<()> {
+    // Fetch and merge first, so a project created on another device is
+    // included in the review. Conflicts and verification failures stop here.
+    sync.pull_remote(store, false)?;
+    let projects = sync.scope_list(store)?;
+    let open: Vec<_> = projects["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["devices"] == "all")
+        .collect();
+    let mut selected = Vec::new();
+    if !args.non_interactive {
+        eprintln!("This agent server will receive these projects, plus new projects by default.");
+        for (i, p) in open.iter().enumerate() {
+            let label = p["project"]
+                .as_str()
+                .or_else(|| p["tag"].as_str())
+                .unwrap_or_default();
+            let suggestion = if matches!(
+                label.to_ascii_lowercase().as_str(),
+                "logins" | "personal" | "private"
+            ) {
+                " (consider keeping private)"
+            } else {
+                ""
+            };
+            eprintln!("  {}. {label:?}{suggestion}", i + 1);
+        }
+        if open.is_empty() {
+            eprintln!("  No current projects.");
+        } else if args.restrict.is_empty() && !args.skip_restrictions {
+            let answer = ask("Limit private projects to current owners. Enter numbers separated by commas, or press Enter to skip.")?;
+            if !answer.is_empty() {
+                for choice in answer.split(',') {
+                    selected.push(open[number(choice, open.len())?]["tag"].clone());
+                }
+            }
+        }
+    }
+    for name in &args.restrict {
+        let info = sync.scope_show(store, name)?;
+        if !open.iter().any(|p| p["tag"] == info["tag"]) {
+            return Err(Fail::usage(
+                "Only an all-devices project can be restricted during pairing",
+            ));
+        }
+        selected.push(info["tag"].clone());
+    }
+    let tags: Vec<_> = selected
+        .iter()
+        .map(|t| {
+            t.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Fail::new("Invalid project tag"))
+        })
+        .collect::<Result<_>>()?;
+    if !tags.is_empty() {
+        sync.restrict_before_pairing(store, id, code, &tags)?;
+    }
+    Ok(())
+}
+
+pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Value> {
+    let interactive = !args.non_interactive;
+    if store.sync_keys()?.is_none() {
+        let url = required(
+            args.repo.take(),
+            interactive,
+            "Private Git repository address",
+            "--repo",
+        )?;
+        let label = required(
+            args.label.take(),
+            interactive,
+            "Name of this device",
+            "--label",
+        )?;
+        let setup = sync.setup(store, &url, &label)?;
+        store.audit("sync_init", &label, HUMAN)?;
+        if setup["joined"] != true {
+            let mut out = sync.push_remote(store, None)?;
+            out["identity"] = setup["identity"].clone();
+            return Ok(out);
+        }
+    } else if args.repo.is_some() || args.label.is_some() {
+        return Err(Fail::usage("Already set up. Omit --repo and --label"));
+    }
+    if sync.git.is_repo() {
+        sync.fetch()?;
+    }
+    let waiting = sync.pending(store)?;
+    if waiting["awaitingApproval"] == true {
+        let mut out = sync.push_remote(store, None)?;
+        out["identity"] = sync.identity(store)?;
+        return Ok(out);
+    }
+    let joining = waiting["joining"] == true;
+    let me = sync.identity(store)?;
+    if !joining && me["role"] != "owner" {
+        return Err(Fail::new("Only an owner device can approve a pairing"));
+    }
+    if interactive {
+        eprintln!(
+            "This device is {}. Its pairing code is {}.",
+            me["label"], me["code"]
+        );
+    }
+    let id = choose_device(&args, &waiting)?;
+    if interactive {
+        let peer = waiting["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["id"] == id)
+            .ok_or_else(|| Fail::new("Device no longer waiting"))?;
+        eprintln!(
+            "Verify {} ({id}) directly on the other device.",
+            peer["label"]
+        );
+    }
+    let grant = if joining {
+        if args.role.is_some() || !args.restrict.is_empty() {
+            return Err(Fail::usage(
+                "Choose the role and restrictions on the approving owner device",
+            ));
+        }
+        Role::Owner
+    } else if let Some(role) = args.role {
+        role
+    } else if interactive {
+        match ask("Grant owner access [o] or pair an agent server [a, default]?")?.as_str() {
+            "o" | "owner" => Role::Owner,
+            "a" | "agent-server" | "" => Role::AgentServer,
+            _ => return Err(Fail::usage("Choose o or a")),
+        }
+    } else {
+        return Err(Fail::usage("Supply --role owner or --role agent-server"));
+    };
+    let code = required(
+        args.code.take(),
+        interactive,
+        "Enter the pairing code displayed on that device",
+        "--code",
+    )?;
+    if !joining {
+        sync.verify_request(store, &id, &code)?;
+        if grant == Role::AgentServer {
+            review(sync, store, &args, &id, &code)?;
+        } else if !args.restrict.is_empty() {
+            return Err(Fail::usage("--restrict is for a new agent server"));
+        } else {
+            sync.pull_remote(store, false)?;
+        }
+    }
+    let approval = sync.approve_role(store, &id, &code, grant)?;
+    let mut out = sync.push_remote(store, None)?;
+    out["approval"] = approval;
+    if joining {
+        out["identity"] = me;
+        if interactive {
+            eprintln!("Run vaultos sync pair on the owner, compare this device's code, then run vaultos sync pull here.");
+        }
+    }
+    Ok(out)
+}

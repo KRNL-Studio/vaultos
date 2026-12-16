@@ -3225,6 +3225,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -6251,6 +6252,7 @@ name = "vaultos-sync"
 version = "0.3.0-preview.5"
 dependencies = [
  "age",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",

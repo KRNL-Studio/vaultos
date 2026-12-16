@@ -623,6 +623,7 @@ impl GitRepo {
                         tip,
                         "--",
                         super::MARKER,
+                        super::AUTHORITY,
                         "recipients.txt",
                     ])
                     .ok

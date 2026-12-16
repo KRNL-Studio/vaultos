@@ -1,12 +1,17 @@
-//! End-to-end encrypted Git sync, repository format 3 (vault format 4).
+//! End-to-end encrypted Git sync, repository format 4 (vault format 4).
 //!
 //! Every device signs a snapshot, including opaque files belonging to other projects.
 //! Only the originating writer can authorize a new ciphertext. See `scope` for the
-//! membership rules, scope rotations and the explicit upgrade from repository format 2.
+//! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
+mod authority;
 mod git;
+pub mod nudge;
+mod pairing;
 mod scope;
 
+pub use authority::Role;
+use authority::{Authority, Change, Device, History, AUTHORITY};
 pub use git::GitRepo;
 use scope::{project_tag, scope_error, Scopes, Transition};
 
@@ -31,7 +36,7 @@ use zeroize::Zeroizing;
 
 const APP: &str = "VaultOS-Preview";
 const MARKER: &str = "vaultos-sync.json";
-const MARKER_VERSION: u64 = 3;
+const MARKER_VERSION: u64 = 4;
 const FORMAT: u64 = 4;
 const DIRS: [&str; 6] = [
     "records",
@@ -45,7 +50,8 @@ const MAX_SYNC_FILE: u64 = 4 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 const MAX_SMALL: u64 = 64 * 1024;
 const LEGACY_MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest\0";
-const MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/3\0";
+const SCOPED_MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/3\0";
+const MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/4\0";
 const HEARTBEAT_CONTEXT: &[u8] = b"vaultos/v4/sync-heartbeat\0";
 const REVOCATION_CONTEXT: &[u8] = b"vaultos/v4/sync-revocation\0";
 /// The local sync index, in the data folder.
@@ -176,7 +182,7 @@ pub fn opaque(reference: &str) -> String {
 /// .DS_Store, an editor's backup, an interrupted write's temporary file) is not sync's: it is
 /// never signed, decrypted, committed or deleted.
 fn sync_file(rel: &str) -> bool {
-    if rel == "recipients.txt" || rel == MARKER {
+    if matches!(rel, "recipients.txt" | MARKER | AUTHORITY) {
         return true;
     }
     let Some((dir, file)) = rel.split_once('/') else {
@@ -292,6 +298,9 @@ struct Keys {
     label: String,
     age: age::x25519::Identity,
     seed: Key32,
+    // The group and the exact state verified at admission live inside the vault.
+    group: Option<String>,
+    anchor: Option<String>,
 }
 
 impl std::fmt::Debug for Keys {
@@ -309,6 +318,8 @@ impl Keys {
             label: label.to_owned(),
             age: age::x25519::Identity::generate(),
             seed: Key32::from_bytes(random_array()),
+            group: None,
+            anchor: None,
         }
     }
 
@@ -329,6 +340,8 @@ impl Keys {
             label: str_of(v, "label").to_owned(),
             age,
             seed,
+            group: v.get("group").and_then(Value::as_str).map(str::to_owned),
+            anchor: v.get("anchor").and_then(Value::as_str).map(str::to_owned),
         })
     }
 
@@ -339,6 +352,8 @@ impl Keys {
             "label": self.label,
             "ageIdentity": self.age.to_string().expose_secret(),
             "signingSeed": b64(self.seed.expose()),
+            "group": self.group,
+            "anchor": self.anchor,
         }))
     }
 
@@ -374,10 +389,10 @@ impl Keys {
 // A format 2 client must reject a scoped manifest even if the remote
 // downgrades the unsigned repository marker.
 fn manifest_context(m: &Value) -> &'static [u8] {
-    if m.get("syncVersion").is_none() {
-        LEGACY_MANIFEST_CONTEXT
-    } else {
-        MANIFEST_CONTEXT
+    match m.get("syncVersion") {
+        None => LEGACY_MANIFEST_CONTEXT,
+        Some(v) if v == 3 => SCOPED_MANIFEST_CONTEXT,
+        _ => MANIFEST_CONTEXT,
     }
 }
 
@@ -409,7 +424,8 @@ struct Seen {
 
 /// One file as a manifest lists it: its digest and the push (device and counter) that wrote
 /// that ciphertext.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     project: String,
     epoch: u64,
@@ -428,7 +444,8 @@ impl Entry {
 /// it had accepted when it was made, and its files.
 #[derive(Debug)]
 struct Accepted {
-    legacy: bool,
+    version: u64,
+    authority: Option<String>,
     scopes: Scopes,
     frozen: BTreeMap<String, String>,
     id: String,
@@ -454,13 +471,27 @@ impl Accepted {
         let push = |by: &str, c: Option<u64>| {
             c.filter(|c| *c >= 1 && is_hex(by, 16) && (by != id || *c <= counter))
         };
-        let legacy = match m.get("syncVersion") {
-            None => true,
-            Some(n) if n.as_u64() == Some(MARKER_VERSION) => false,
+        let version = match m.get("syncVersion") {
+            None => 2,
+            Some(n) if n.as_u64() == Some(3) => 3,
+            Some(n) if n.as_u64() == Some(MARKER_VERSION) => MARKER_VERSION,
             _ => return Err("Unsupported sync manifest version"),
         };
+        let legacy = version == 2;
+        let authority = if version == MARKER_VERSION {
+            Some(
+                m["authority"]
+                    .as_str()
+                    .filter(|h| is_hex(h, 64))
+                    .ok_or("Invalid signed device history reference")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
         let mut a = Accepted {
-            legacy,
+            version,
+            authority,
             scopes: if legacy {
                 Scopes::default()
             } else {
@@ -535,6 +566,7 @@ impl Accepted {
 /// and each device's newest accepted counter.
 #[derive(Debug, Default)]
 struct Checked {
+    authority: Option<Authority>,
     scopes: Scopes,
     frozen: BTreeMap<String, String>,
     /// Verified entry for each actual file, including files we cannot open.
@@ -546,6 +578,14 @@ struct Checked {
 }
 
 impl Checked {
+    fn require_clean(self) -> Result<Self> {
+        if self.problems.is_empty() {
+            Ok(self)
+        } else {
+            Err(SyncError::refusal(&self.problems))
+        }
+    }
+
     fn sign(
         &self,
         keys: &Keys,
@@ -567,6 +607,7 @@ impl Checked {
         frozen.remove(&keys.machine_id);
         let manifest = json!({
             "syncVersion": MARKER_VERSION,
+            "authority": self.authority.as_ref().map(Authority::head),
             "scopes": self.scopes,
             "frozen": frozen,
             "format": FORMAT,
@@ -604,6 +645,12 @@ struct Journal {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    confirmed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    membership: Option<pairing::Membership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Scopes::is_empty")]
@@ -727,6 +774,7 @@ pub struct Staged {
     no_git: bool,
     failed: Option<String>,
     commit: Option<git::Commit>,
+    nudges: Option<nudge::Targets>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -790,6 +838,19 @@ impl Sync {
         repo_lock(&self.repo)
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The desktop already holds the store here. Autosync takes the
+    /// checkout first and then the store, so waiting here would deadlock.
+    pub fn try_hold(&self) -> Result<MutexGuard<'static, ()>> {
+        match repo_lock(&self.repo).try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(SyncError::new(
+                "VAULT_BUSY",
+                "Another sync round is running. Try again when it finishes",
+            )),
+        }
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -868,17 +929,15 @@ impl Sync {
         }
         match m.get("version").and_then(Value::as_u64) {
             Some(v) if v == version => {}
-            Some(2) => {
-                return Err(SyncError::new(
-                    "UNSUPPORTED_REPOSITORY",
-                    "Sync format 2 requires an explicit upgrade. Pause and update all devices, \
+            Some(2 | 3) => return Err(SyncError::new(
+                "UNSUPPORTED_REPOSITORY",
+                "Sync formats 2 and 3 require an explicit upgrade. Pause and update all devices, \
                      then run `vaultos sync migrate` on one fully synced device. See docs/SYNC.md",
-                ))
-            }
+            )),
             Some(MARKER_VERSION) => {
                 return Err(SyncError::new(
                     "UNSUPPORTED_REPOSITORY",
-                    "This repository already uses sync format 3",
+                    "This repository already uses sync format 4",
                 ))
             }
             Some(1) => {
@@ -908,204 +967,7 @@ impl Sync {
         Ok(())
     }
 
-    // ── Identity and trust ──────────────────────────────────────────────────────────────
-
-    /// Enrols this device: keys (made once, kept in the vault), its public identity in
-    /// `machines/`, its age key in `recipients.txt`, and trust in itself.
-    pub fn init(&self, store: &mut Store, label: &str) -> Result<Value> {
-        validate::text(label, "machine label", 100, false)?;
-        if label.contains(['\r', '\n']) {
-            return Err(SyncError::plain("Invalid machine label"));
-        }
-        self.ensure_dirs()?;
-        let mut keys = match store.sync_keys()? {
-            Some(v) => Keys::from_value(&v.open())?,
-            None => Keys::generate(label),
-        };
-        let enrolling = store.sync_keys()?.is_none();
-        if enrolling || keys.label != label {
-            keys.label = label.to_owned();
-            store.set_sync_keys(keys.to_value())?;
-        }
-        // An index already here was not written with these keys: VaultOS 0.2 leaves its own
-        // behind, and it would stop every push as invalid. It is kept under another name.
-        if enrolling && self.index_path().exists() {
-            std::fs::rename(
-                self.index_path(),
-                self.data_dir.join("sync-index.before-enrolment.json"),
-            )
-            .map_err(|e| SyncError::plain(format!("cannot set aside the old sync index: {e}")))?;
-        }
-        let public = keys.age_public();
-        let recipients_path = self.dir("recipients.txt");
-        let recipients = match regular_file(&recipients_path, true, MAX_SMALL)? {
-            Some(_) => {
-                String::from_utf8_lossy(&read_regular(&recipients_path, MAX_SMALL)?).into_owned()
-            }
-            None => String::new(),
-        };
-        if !recipients.lines().any(|l| l.trim() == public) {
-            atomic_write(
-                &recipients_path,
-                format!("{recipients}# {label}\n{public}\n").as_bytes(),
-            )?;
-        }
-        let identity = json!({
-            "id": keys.machine_id,
-            "label": label,
-            "signingPublicKey": keys.signing_public(),
-            "agePublicKey": public,
-        });
-        let mut machine = identity.clone();
-        if let Value::Object(m) = &mut machine {
-            m.insert("format".into(), json!(FORMAT));
-            m.insert("enrolledAt".into(), json!(now_iso()));
-        }
-        write_json(
-            &self
-                .dir("machines")
-                .join(format!("{}.json", keys.machine_id)),
-            &machine,
-        )?;
-        self.trust(store, &identity)?;
-        Ok(identity)
-    }
-
-    /// This device's public identity, to verify and trust on the others.
-    pub fn identity(&self, store: &Store) -> Result<Value> {
-        let keys = self.keys(store)?;
-        let trust = store.sync_trust()?;
-        let Some(peer) = trust.get(&keys.machine_id) else {
-            return Err(SyncError::plain("Initialize this machine first"));
-        };
-        let mut out = peer.clone();
-        if let Value::Object(m) = &mut out {
-            let fingerprint = sha256_hex(canonical_json(peer).as_bytes());
-            m.insert("code".into(), json!(code(&fingerprint)));
-            m.insert("fingerprint".into(), json!(fingerprint));
-        }
-        Ok(out)
-    }
-
-    /// Sets this device up from a repository address alone: makes the checkout (a clone when
-    /// other devices already use the repository) and enrols. `joined` says whether other
-    /// devices were found; they are in [`Sync::pending`] until approved here.
-    pub fn setup(&self, store: &mut Store, url: &str, label: &str) -> Result<Value> {
-        validate::text(label, "machine label", 100, false)?;
-        let joined = git::prepare(&self.repo, url).map_err(SyncError::plain)?;
-        self.init(store, label)?;
-        Ok(json!({ "joined": joined, "identity": self.identity(store)? }))
-    }
-
-    /// The devices enrolled in the repository that this vault does not trust yet, each with
-    /// the code to compare against the one that device shows for itself.
-    pub fn pending(&self, store: &Store) -> Result<Value> {
-        let trusted = store.sync_trust()?;
-        let mut out = Vec::new();
-        for file in list_dir(&self.dir("machines")) {
-            if !named(&file, 16, ".json") {
-                continue;
-            }
-            let Ok(machine) = read_json(&self.dir("machines").join(&file), MAX_SMALL) else {
-                continue;
-            };
-            let entry = identity_entry(&machine);
-            let id = str_of(&entry, "id");
-            if file != format!("{id}.json") || trusted.contains_key(id) {
-                continue;
-            }
-            let label: String = str_of(&entry, "label")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(100)
-                .collect();
-            out.push(json!({
-                "id": id,
-                "label": label,
-                "code": code(&sha256_hex(canonical_json(&entry).as_bytes())),
-            }));
-        }
-        Ok(json!({ "pending": out }))
-    }
-
-    /// Trusts a pending device once a human has compared its code. The code is checked again
-    /// here, against the identity being trusted, so a file swapped in between is refused.
-    pub fn approve(&self, store: &mut Store, id: &str, confirmed: &str) -> Result<Value> {
-        if !is_hex(id, 16) {
-            return Err(SyncError::plain("Invalid device id"));
-        }
-        let machine = read_json(&self.dir("machines").join(format!("{id}.json")), MAX_SMALL)
-            .map_err(|_| SyncError::plain("That device is not waiting for approval"))?;
-        let entry = identity_entry(&machine);
-        let plain = |s: &str| {
-            s.chars()
-                .filter(|c| !c.is_whitespace())
-                .collect::<String>()
-                .to_ascii_uppercase()
-        };
-        let shown = code(&sha256_hex(canonical_json(&entry).as_bytes()));
-        if str_of(&entry, "id") != id || plain(&shown) != plain(confirmed) {
-            return Err(SyncError::plain(
-                "That code is not this device's. Compare it again with the one the other device shows",
-            ));
-        }
-        self.trust(store, &entry)
-    }
-
-    /// Trusts a device's identity (from its `machines/` file or `vaultos sync identity`),
-    /// after a human compared its fingerprint out of band.
-    pub fn trust(&self, store: &mut Store, identity: &Value) -> Result<Value> {
-        let invalid = || SyncError::plain("Invalid peer identity");
-        let id = str_of(identity, "id");
-        let label = str_of(identity, "label");
-        let age_key = str_of(identity, "agePublicKey");
-        let signing = str_of(identity, "signingPublicKey");
-        if !is_hex(id, 16)
-            || !age_key
-                .parse::<age::x25519::Recipient>()
-                .is_ok_and(|k| k.to_string() == age_key)
-        {
-            return Err(invalid());
-        }
-        validate::text(label, "machine label", 100, false)?;
-        if label.contains(['\r', '\n']) {
-            return Err(invalid());
-        }
-        if unb64_array::<32>(signing, "key").is_err() {
-            return Err(SyncError::plain("Expected an Ed25519 signing key"));
-        }
-        let mut trusted = store.sync_trust()?;
-        if trusted.iter().any(|(other, v)| {
-            other != id
-                && (str_of(v, "agePublicKey") == age_key
-                    || str_of(v, "signingPublicKey") == signing)
-        }) {
-            return Err(SyncError::plain("Another device already uses this key"));
-        }
-        if let Some(current) = trusted.get(id) {
-            if str_of(current, "signingPublicKey") != signing
-                || str_of(current, "agePublicKey") != age_key
-            {
-                return Err(SyncError::plain(
-                    "Peer key changed; this machine id is already trusted with other keys",
-                ));
-            }
-        }
-        let entry = json!({
-            "id": id,
-            "label": label,
-            "signingPublicKey": signing,
-            "agePublicKey": age_key,
-        });
-        let fingerprint = sha256_hex(canonical_json(&entry).as_bytes());
-        if trusted.get(id) != Some(&entry) {
-            trusted.insert(id.to_owned(), entry);
-            store.set_sync_trust(trusted)?;
-        }
-        Ok(json!({ "id": id, "fingerprint": fingerprint }))
-    }
-
-    // ── Removing a device ───────────────────────────────────────────────────────────────
+    // ── Format 2/3 removal verification, used only during migration ───────────────────
 
     /// The removals in `revoked/` that a device in `trusted` signed, by removed device.
     fn revocations(&self, trusted: &Map<String, Value>) -> BTreeMap<String, Revocation> {
@@ -1154,180 +1016,6 @@ impl Sync {
             );
         }
         out
-    }
-
-    fn write_revocation(&self, keys: &Keys, id: &str, label: &str, last: u64) -> Result<()> {
-        let r = json!({
-            "format": FORMAT,
-            "machineId": id,
-            "label": label,
-            "revokedBy": keys.machine_id,
-            "revokedAt": now_iso(),
-            "lastCounter": last,
-        });
-        let signed = json!({ "revocation": r, "signature": keys.sign(REVOCATION_CONTEXT, &r) });
-        write_json(&self.dir("revoked").join(format!("{id}.json")), &signed)
-    }
-
-    /// The devices this vault trusts, and the ones removed from sync.
-    pub fn devices(&self, store: &Store) -> Result<Value> {
-        let keys = self.keys(store)?;
-        let trusted = store.sync_trust()?;
-        let devices: Vec<Value> = trusted
-            .iter()
-            .map(|(id, peer)| {
-                json!({
-                    "id": id,
-                    "label": str_of(peer, "label"),
-                    "fingerprint": sha256_hex(canonical_json(peer).as_bytes()),
-                    "code": code(&sha256_hex(canonical_json(peer).as_bytes())),
-                    "thisDevice": *id == keys.machine_id,
-                })
-            })
-            .collect();
-        let removed: Vec<Value> = self
-            .revocations(&trusted)
-            .iter()
-            .map(|(id, r)| {
-                json!({
-                    "id": id,
-                    "label": r.label,
-                    "removedOn": r.by_label,
-                    "confirmedHere": !trusted.contains_key(id),
-                })
-            })
-            .collect();
-        Ok(json!({ "devices": devices, "removed": removed }))
-    }
-
-    /// Removes a device from sync: it is trusted no more, it is no longer a recipient, its
-    /// manifest, identity and heartbeat leave the repository, and a signed removal tells the
-    /// other devices, which each confirm it the same way. The next push refreshes
-    /// eligible records for the devices that remain. Local only; [`Sync::untrust_remote`] sends it.
-    ///
-    /// What the removed device could already decrypt, in its own copy or in the repository's
-    /// history, it still can: change any secret that matters after removing a lost device.
-    pub fn untrust(&self, store: &mut Store, id: &str) -> Result<Value> {
-        let keys = self.keys(store)?;
-        if !is_hex(id, 16) {
-            return Err(SyncError::plain(
-                "Expected a device id of 16 hexadecimal characters; list them with: vaultos sync devices",
-            ));
-        }
-        if id == keys.machine_id {
-            return Err(SyncError::plain(
-                "A device cannot remove itself from sync; remove it from another device",
-            ));
-        }
-        self.ensure_dirs()?;
-        let mut trusted = store.sync_trust()?;
-        let revoked = self.revocations(&trusted);
-        let existing = revoked.get(id).cloned();
-        let Some(peer) = trusted.get(id).cloned() else {
-            return match existing {
-                Some(_) => Ok(json!({ "id": id, "removed": true, "alreadyRemoved": true })),
-                None => Err(SyncError::plain(
-                    "No trusted device has that id; list them with: vaultos sync devices",
-                )),
-            };
-        };
-        let label = str_of(&peer, "label").to_owned();
-        let mut idx = self.read_index(&keys)?;
-        let checked = self.check(store, false, &BTreeSet::new())?;
-        checked.scopes.check_removal(id, &idx.scopes)?;
-        // The newest push of the device that this one can vouch for: later manifests carry
-        // it, so everything that device wrote stays superseded once it is rewritten.
-        let in_repository = read_json(
-            &self.dir("manifests").join(format!("{id}.json")),
-            MAX_MANIFEST,
-        )
-        .ok()
-        .and_then(|signed| {
-            let m = signed.get("manifest").cloned().unwrap_or(Value::Null);
-            verify_signed(
-                str_of(&peer, "signingPublicKey"),
-                manifest_context(&m),
-                &m,
-                str_of(&signed, "signature"),
-            )
-            .then(|| Accepted::parse(id, &m).ok().map(|a| a.counter))
-            .flatten()
-        })
-        .unwrap_or(0);
-        let last = in_repository
-            .max(idx.seen_manifests.get(id).map_or(0, |s| s.counter))
-            .max(existing.as_ref().map_or(0, |r| r.last_counter));
-        // The repository first and trust last: stopped half way, the signed removal is there
-        // while the device is still trusted, and sync says to run this again.
-        let recipients_path = self.dir("recipients.txt");
-        if regular_file(&recipients_path, true, MAX_SMALL)?.is_some() {
-            let text =
-                String::from_utf8_lossy(&read_regular(&recipients_path, MAX_SMALL)?).into_owned();
-            let key = str_of(&peer, "agePublicKey");
-            let lines: Vec<&str> = text.lines().collect();
-            let mut kept: Vec<&str> = Vec::new();
-            for (i, line) in lines.iter().enumerate() {
-                let comment_of_removed = line.trim_start().starts_with('#')
-                    && lines.get(i + 1).is_some_and(|next| next.trim() == key);
-                if line.trim() != key && !comment_of_removed {
-                    kept.push(line);
-                }
-            }
-            if kept.len() != lines.len() {
-                let mut out = kept.join("\n");
-                out.push('\n');
-                atomic_write(&recipients_path, out.as_bytes())?;
-            }
-        }
-        for dir in ["manifests", "machines", "peers"] {
-            let _ = std::fs::remove_file(self.dir(dir).join(format!("{id}.json")));
-        }
-        if existing.is_none() {
-            self.write_revocation(&keys, id, &label, last)?;
-        }
-        // A removal the departing device signed stops counting once it is not trusted. One
-        // this vault had already confirmed is signed again here, so it keeps holding; one it
-        // had not (the departing device removing another) is refused by deleting it.
-        for (other, r) in &revoked {
-            if r.by != id {
-                continue;
-            }
-            if trusted.contains_key(other) || *other == keys.machine_id {
-                let _ = std::fs::remove_file(self.dir("revoked").join(format!("{other}.json")));
-            } else {
-                self.write_revocation(&keys, other, &r.label, r.last_counter)?;
-            }
-        }
-        idx.seen_manifests.remove(id);
-        self.write_index(&keys, &mut idx)?;
-        trusted.remove(id);
-        store.set_sync_trust(trusted)?;
-        Ok(json!({
-            "id": id,
-            "label": label,
-            "removed": true,
-            "confirmedRemovalFrom": existing.map(|r| r.by_label),
-        }))
-    }
-
-    /// Removes a device and sends the removal, holding the store throughout (the CLI's way).
-    /// It starts from the remote's newest state when that can be reached, and removes the
-    /// device here even when it cannot; the next sync round then sends it.
-    pub fn untrust_remote(&self, store: &mut Store, id: &str) -> Result<Value> {
-        let _held = self.hold();
-        let fetch_error = if self.git.is_repo() {
-            let _ = self.commit_leftovers(store);
-            self.fetch().err().map(|e| e.message)
-        } else {
-            None
-        };
-        let mut out = self.untrust(store, id)?;
-        let staged = self.stage_push(store, Some(&format!("vault sync: removed device {id}")))?;
-        out["push"] = self.deliver(&staged);
-        if let Some(e) = fetch_error {
-            out["fetchError"] = json!(e);
-        }
-        Ok(out)
     }
 
     // ── The push journal ────────────────────────────────────────────────────────────────
@@ -1381,18 +1069,17 @@ impl Sync {
     }
 
     /// Match the public list to the private trust pins before selecting project recipients.
-    fn recipients(&self, store: &Store) -> Result<scope::Recipients> {
+    fn recipients(&self, keys: &Keys, trusted: &Map<String, Value>) -> Result<scope::Recipients> {
         let path = self.dir("recipients.txt");
         if regular_file(&path, true, MAX_SMALL)?.is_none() {
             return Err(SyncError::plain(
                 "no recipients.txt. Run: vaultos sync init <machine-label>",
             ));
         }
-        let trusted = store.sync_trust()?;
         let count = trusted.len();
         let approved: BTreeMap<String, String> = trusted
-            .into_iter()
-            .map(|(id, v)| (str_of(&v, "agePublicKey").to_owned(), id))
+            .iter()
+            .map(|(id, v)| (str_of(v, "agePublicKey").to_owned(), id.clone()))
             .collect();
         let text = String::from_utf8_lossy(&read_regular(&path, MAX_SMALL)?).into_owned();
         let lines: Vec<&str> = text
@@ -1402,10 +1089,14 @@ impl Sync {
             .collect();
         let unapproved =
             || SyncError::plain("Unapproved encryption recipient; verify and trust the peer first");
-        if approved.len() != count || lines.iter().any(|l| !approved.contains_key(*l)) {
+        if approved.len() != count
+            || lines.len() != count
+            || lines.iter().copied().collect::<BTreeSet<_>>().len() != count
+            || lines.iter().any(|l| !approved.contains_key(*l))
+        {
             return Err(unapproved());
         }
-        if !lines.contains(&self.keys(store)?.age_public().as_str()) {
+        if !lines.contains(&keys.age_public().as_str()) {
             return Err(scope_error("This device is missing from recipients.txt"));
         }
         lines
@@ -1464,7 +1155,7 @@ impl Sync {
     /// `excused` names the files an unfinished push of this device left: the push that
     /// finishes it rewrites or removes each, so they are neither checked nor read.
     fn check(&self, store: &Store, remember: bool, excused: &BTreeSet<String>) -> Result<Checked> {
-        self.check_version(store, remember, excused, false)
+        self.check_version(store, remember, excused, MARKER_VERSION)
     }
 
     fn check_version(
@@ -1472,47 +1163,68 @@ impl Sync {
         store: &Store,
         remember: bool,
         excused: &BTreeSet<String>,
-        migrating: bool,
+        version: u64,
     ) -> Result<Checked> {
         let keys = self.keys(store)?;
         let mut idx = self.read_index(&keys)?;
-        let trusted = store.sync_trust()?;
-        if idx.transition.is_some() {
+        if idx.transition.is_some() || idx.membership.is_some() {
             return Err(scope_error(
                 "Interrupted sync update. Finish with vaultos sync push",
             ));
         }
-        if migrating && idx.sync_version.is_some() {
-            return Err(scope_error(
-                "ROLLBACK: this device already accepted sync format 3",
-            ));
-        }
-        // A removal a trusted device signed stops sync here until a human confirms it on this
-        // device too: one device must not be able to end another's trust on its own.
-        let revoked = self.revocations(&trusted);
-        let notices: Vec<String> = revoked
-            .iter()
-            .filter_map(|(id, r)| {
-                if *id == keys.machine_id {
-                    Some(format!(
-                        "This device was removed from sync on {}. If you did that, sync has ended for this device and its vault keeps its records. If you did not, that device may be compromised; see docs/SYNC.md",
-                        r.by_label
-                    ))
-                } else if trusted.contains_key(id) {
-                    Some(format!(
-                        "{} ({id}) was removed from sync on {}. If you did that, confirm it on this device: vaultos sync untrust {id}. If you did not, {} may be compromised; see docs/SYNC.md",
-                        r.label, r.by_label, r.by_label
-                    ))
-                } else {
-                    None
+        let authority = if version == MARKER_VERSION {
+            let auth = self.authority(&keys)?;
+            auth.require_member(&keys)?;
+            Some(auth)
+        } else {
+            if keys.group.is_some()
+                || idx.authority.is_some()
+                || idx.sync_version.is_some_and(|v| v > version)
+            {
+                return Err(scope_error(
+                    "ROLLBACK: this device has already accepted a newer sync format",
+                ));
+            }
+            None
+        };
+        let trusted = match &authority {
+            Some(auth) => auth.trusted(),
+            None => store.sync_trust()?,
+        };
+        let mut problems = Vec::new();
+        let retired = if let Some(auth) = &authority {
+            for (id, r) in &auth.removed {
+                if !idx.confirmed.contains(id) {
+                    problems.push(format!(
+                        "{} ({id}) was removed from sync on {}. If you did that, confirm it on this device: vaultos sync untrust {id}",
+                        r.label, r.by_label
+                    ));
                 }
-            })
-            .collect();
-        let retired: BTreeMap<String, u64> = revoked
-            .iter()
-            .map(|(id, r)| (id.clone(), r.last_counter))
-            .collect();
-        let mut problems = notices;
+            }
+            auth.retired.clone()
+        } else {
+            self.revocations(&trusted)
+                .into_iter()
+                .map(|(id, r)| {
+                    if trusted.contains_key(&id) {
+                        problems.push(format!(
+                            "Resolve the removal signed by {} before migration",
+                            r.by
+                        ));
+                    }
+                    (id, r.last_counter)
+                })
+                .collect()
+        };
+        // The public recipient list is redundant. It must agree exactly with
+        // the verified device records, including on pull and during migration.
+        self.recipients(&keys, &trusted)?;
+        for (id, pin) in &trusted {
+            let machine = read_json(&self.dir("machines").join(format!("{id}.json")), MAX_SMALL)?;
+            if identity_entry(&machine) != *pin || machine.get("role").is_some() {
+                problems.push("Changed device identity or unsigned role".into());
+            }
+        }
         let mut accepted: Vec<Accepted> = Vec::new();
         let mut present = BTreeSet::new();
         // Sync never reads a file under a name it does not write. If only this checkout has
@@ -1622,10 +1334,15 @@ impl Sync {
                 }
             }
         }
-        let scopes = scope::verify(&accepted, &idx, migrating, &mut problem);
+        let scopes = if let Some(auth) = &authority {
+            auth.verify_snapshots(&accepted, &idx, &mut problem);
+            auth.scopes.clone()
+        } else {
+            scope::verify_legacy(&accepted, &idx, version == 2, &mut problem)
+        };
         let frozen = accepted
             .iter()
-            .filter(|a| a.legacy)
+            .filter(|a| a.version != MARKER_VERSION)
             .map(|a| (a.id.clone(), a.hash.clone()))
             .collect();
         // A file's entry is current unless a manifest that saw the push which wrote it lists
@@ -1641,7 +1358,16 @@ impl Sync {
                 let replaced = accepted.iter().any(|b| {
                     b.saw(&e.by, e.counter)
                         && b.files.get(name) != Some(e)
-                        && (migrating || scopes.allows(&e.project, &b.id))
+                        && (version == 2
+                            || scopes.allows(&e.project, &b.id)
+                            || b.files.get(name).is_some_and(|new| {
+                                new.by == b.id
+                                    && new.project == e.project
+                                    && new.epoch > e.epoch
+                                    && authority
+                                        .as_ref()
+                                        .is_some_and(|auth| auth.authorizes(name, new))
+                            }))
                 });
                 let list = if replaced {
                     &mut superseded
@@ -1688,10 +1414,13 @@ impl Sync {
                                                 .get(&e.by)
                                                 .is_some_and(|last| e.counter <= *last)))
                             });
-                            if !migrating
+                            if version != 2
                                 && (matches.next().is_some()
                                     || e.project.is_empty()
-                                    || !scopes.authorized(e)
+                                    || !authority.as_ref().map_or_else(
+                                        || scopes.authorized(e),
+                                        |auth| auth.authorizes(&rel, e),
+                                    )
                                     || !vouched)
                             {
                                 problem("Unauthorized sync writer or stale project scope".into());
@@ -1738,6 +1467,7 @@ impl Sync {
         if problems.is_empty() && remember {
             idx.sync_version = Some(MARKER_VERSION);
             idx.scopes = scopes.clone();
+            idx.authority = authority.as_ref().map(|auth| auth.head().to_owned());
             for a in &accepted {
                 idx.seen_manifests.insert(
                     a.id.clone(),
@@ -1751,6 +1481,7 @@ impl Sync {
             self.write_index(&keys, &mut idx)?;
         }
         Ok(Checked {
+            authority,
             problems,
             files,
             scopes,
@@ -1778,12 +1509,20 @@ impl Sync {
         // What a push that stopped half way was writing: this device's own output, never
         // signed. This push writes each of those again, or removes it.
         let leftover = self.read_journal(&keys);
-        let checked = self.check(store, true, &leftover)?;
+        let mut checked = self.check(store, true, &leftover)?;
         if !checked.problems.is_empty() {
             return Err(SyncError::new(
                 "SIGNATURE_INVALID",
                 checked.problems.join("; "),
             ));
+        }
+        let rotated = if leftover.is_empty() {
+            self.rotate_waiting(&keys, &mut checked)?
+        } else {
+            0
+        };
+        if rotated > 0 {
+            checked = self.check(store, true, &leftover)?.require_clean()?;
         }
         let mut idx = self.read_index(&keys)?;
         // A counter never goes back, even when the index was restored from an older backup
@@ -1794,7 +1533,11 @@ impl Sync {
         let allowed = |tag: &str| scopes.allows(tag, &keys.machine_id);
         let mut local = store.sync_records()?;
         local.retain(|r| allowed(&project_tag(&r.project_id)));
-        let recipients = self.recipients(store)?;
+        let auth = checked
+            .authority
+            .as_ref()
+            .ok_or_else(authority::owner_required)?;
+        let recipients = self.recipients(&keys, &auth.trusted())?;
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let changed = idx.recipients_hash.is_some() && idx.recipients_hash != recipients_hash;
         // Taken before a recipient change clears the index, so a record deleted here still
@@ -1805,6 +1548,7 @@ impl Sync {
             idx.tombstones.clear();
         }
         let mut wrote = Wrote {
+            written: rotated,
             reencrypted_for_new_recipients: changed,
             ..Wrote::default()
         };
@@ -2042,6 +1786,7 @@ impl Sync {
             no_git: !self.git.is_repo(),
             failed: None,
             commit: None,
+            nudges: None,
             wrote,
         };
         if staged.no_git {
@@ -2069,7 +1814,7 @@ impl Sync {
         // hides a file sync wrote from `git status`. Committed without it, this device's
         // manifest would sign a file no peer receives, and every peer would refuse.
         let mut roots: Vec<&str> = DIRS.to_vec();
-        roots.extend(["recipients.txt", MARKER]);
+        roots.extend(["recipients.txt", MARKER, AUTHORITY]);
         let ignored = self.git.ignored_paths(&roots).map_err(|e| {
             SyncError::plain(format!("cannot list the sync repository's files: {e}"))
         })?;
@@ -2102,6 +1847,7 @@ impl Sync {
             .collect();
         let commit = self.git.commit_paths(&own, &msg, &untrack);
         self.publish_heartbeat(store)?;
+        staged.nudges = nudge::Targets::verified(self, store);
         let beat = self.git.commit_paths(
             &[format!("peers/{}.json", keys.machine_id)],
             &format!("heartbeat: {}", keys.machine_id),
@@ -2196,6 +1942,9 @@ impl Sync {
             ]);
             return out;
         }
+        if let Some(nudges) = &staged.nudges {
+            nudges.send();
+        }
         let head = self.git.head();
         set(vec![
             ("transport", json!("ok")),
@@ -2211,7 +1960,7 @@ impl Sync {
 
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
     pub fn push_remote(&self, store: &Store, message: Option<&str>) -> Result<Value> {
-        let _held = self.hold();
+        let _held = self.try_hold()?;
         // A manual push must not stage new files for a stale audience.
         // Autosync already fetches and verifies immediately before staging.
         if self.git.is_repo() && self.git.remote_head().is_some() {
@@ -2225,6 +1974,14 @@ impl Sync {
                     "Pull and verify the latest sync state before pushing",
                 ));
             }
+        }
+        let keys = self.keys(store)?;
+        self.finish_transition(&keys)?;
+        let auth = self.authority(&keys)?;
+        if !auth.devices.contains_key(&keys.machine_id)
+            && !auth.retired.contains_key(&keys.machine_id)
+        {
+            return self.publish_request(store, &keys);
         }
         let staged = self.stage_push(store, message)?;
         Ok(self.deliver(&staged))
@@ -2261,13 +2018,15 @@ impl Sync {
         if !changes.unrelated.is_empty() || changes.own.is_empty() {
             return Ok(());
         }
-        let id = self.keys(store)?.machine_id;
-        let trusted = store.sync_trust()?;
+        let keys = self.keys(store)?;
+        let trusted = self.authority(&keys)?.trusted();
+        let id = keys.machine_id;
         // This device's own output: its manifest, heartbeat and ciphertext, and what removing
         // a device leaves (the recipient list, the signed removal, and the files of a device
         // that is no longer trusted, deleted).
         let own = |f: &str| {
             f == MARKER
+                || f == AUTHORITY
                 || f == format!("manifests/{id}.json")
                 || f == format!("peers/{id}.json")
                 || f == "recipients.txt"
@@ -2620,6 +2379,11 @@ impl Sync {
         plan: &Plan,
     ) -> Result<()> {
         let mut idx = self.read_index(keys)?;
+        // A newly paired owner can approve the next device before its
+        // first push. Remember the audience of the files it just merged.
+        if idx.recipients_hash.is_none() {
+            idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
+        }
         let merged: BTreeMap<String, String> = store
             .sync_records()?
             .into_iter()
@@ -2659,7 +2423,7 @@ impl Sync {
 
     /// Fetches, then merges, holding the store throughout (the CLI's way).
     pub fn pull_remote(&self, store: &mut Store, accept_conflicts: bool) -> Result<Value> {
-        let _held = self.hold();
+        let _held = self.try_hold()?;
         if !self.git.is_repo() {
             let plan = self.pull(store, true, accept_conflicts)?;
             let mut out = plan.summary();
@@ -2701,7 +2465,14 @@ impl Sync {
         let idx = self.read_index(&keys)?;
         let repo = self.git.is_repo();
         let unsent = if repo { self.unsent() } else { None };
+        let nudge = (store
+            .settings()?
+            .get("autoSync")
+            .is_some_and(|a| a["enabled"] == true))
+        .then(nudge::local_address)
+        .flatten();
         let beat = json!({
+            "nudge": nudge,
             "format": FORMAT,
             "machineId": keys.machine_id,
             "at": now_iso(),
@@ -2719,8 +2490,9 @@ impl Sync {
 
     /// The other devices' heartbeats, verified against their trusted keys.
     pub fn read_peers(&self, store: &Store) -> Result<Vec<Value>> {
-        let own = self.keys(store)?.machine_id;
-        let trusted = store.sync_trust()?;
+        let keys = self.keys(store)?;
+        let trusted = self.authority(&keys)?.trusted();
+        let own = keys.machine_id;
         let mut out = Vec::new();
         for f in list_dir(&self.dir("peers")) {
             if !f.ends_with(".json") {
@@ -2731,7 +2503,7 @@ impl Sync {
             };
             let beat = signed.get("beat").cloned().unwrap_or(Value::Null);
             let id = str_of(&beat, "machineId").to_owned();
-            if !is_hex(&id, 16) || id == own {
+            if !is_hex(&id, 16) || id == own || f != format!("{id}.json") {
                 continue;
             }
             let mut label = id.clone();
@@ -2839,7 +2611,7 @@ impl Sync {
 
     /// The local view plus the remote's: fetches, then names one state for the whole.
     pub fn status_remote(&self, store: &mut Store) -> Result<Value> {
-        let _held = self.hold();
+        let _held = self.try_hold()?;
         let mut out = self.status(store)?;
         let set = |out: &mut Value, k: &str, v: Value| out[k] = v;
         if !self.git.is_repo() {
@@ -2976,6 +2748,9 @@ pub fn prune_backups(dir: &Path, now: i128) {
 }
 
 #[cfg(test)]
+mod role_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2991,7 +2766,12 @@ mod tests {
         assert!(!valid_reference("p1") && !valid_reference("a:b/c"));
     }
 
-    fn device(root: &Path, name: &str, repo: &Path, label: &str) -> (Store, Sync, Value) {
+    pub(super) fn device(
+        root: &Path,
+        name: &str,
+        repo: &Path,
+        label: &str,
+    ) -> (Store, Sync, Value) {
         let dir = root.join(name);
         let mut store = Store::new(&dir).unwrap_or_else(|e| panic!("{e}"));
         store
@@ -3032,8 +2812,10 @@ mod tests {
         let repo = root.path().join("repo");
         let (mut a, sa, ia) = device(root.path(), "a", &repo, "Machine A");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "Machine B");
-        sa.trust(&mut a, &ib).unwrap_or_else(|e| panic!("{e}"));
-        sb.trust(&mut b, &ia).unwrap_or_else(|e| panic!("{e}"));
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .unwrap_or_else(|e| panic!("{e}"));
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .unwrap_or_else(|e| panic!("{e}"));
         set(&mut a, "KEPT", "kept-synthetic");
         set(&mut a, "EDITED", "first-synthetic");
         set(&mut a, "DELETED", "to-delete-synthetic");
@@ -3138,7 +2920,7 @@ mod tests {
         assert_eq!(left.len(), 21, "{left:?}");
         assert!(left.contains(&"notes.txt".to_owned()));
     }
-    fn signed_by(sync: &Sync, keys: &Keys, m: &Value) {
+    pub(super) fn signed_by(sync: &Sync, keys: &Keys, m: &Value) {
         let file = sync
             .dir("manifests")
             .join(format!("{}.json", keys.machine_id));
@@ -3146,7 +2928,7 @@ mod tests {
         write_json(&file, &signed).expect("write manifest");
     }
 
-    fn manifest(sync: &Sync, keys: &Keys) -> Value {
+    pub(super) fn manifest(sync: &Sync, keys: &Keys) -> Value {
         let file = sync
             .dir("manifests")
             .join(format!("{}.json", keys.machine_id));
@@ -3207,8 +2989,10 @@ mod tests {
         let repo = root.path().join("repo");
         let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
-        sa.trust(&mut a, &ib).expect("trust");
-        sb.trust(&mut b, &ia).expect("trust");
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .expect("trust");
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .expect("trust");
         let ka = sa.keys(&a).expect("a");
         let kb = sb.keys(&b).expect("b");
         set(&mut a, "KEPT", "synthetic-kept");
@@ -3220,10 +3004,20 @@ mod tests {
         sb.push_local(&b).expect("initial push");
         // Same v4 vault, payloads, counters, keys and MAC as the old binary.
         // Reconstruct its exact manifest schema and index without v3 fields.
+        let pins = sa.read_history().expect("history").trusted();
+        let old_a = sa.keys(&a).expect("a");
+        let old_b = sb.keys(&b).expect("b");
+        for (store, mut keys) in [(&mut a, old_a), (&mut b, old_b)] {
+            keys.group = None;
+            keys.anchor = None;
+            store.set_sync_keys(keys.to_value()).expect("old keys");
+            store.set_sync_trust(pins.clone()).expect("old trust");
+        }
+        std::fs::remove_file(repo.join(AUTHORITY)).expect("old directory");
         for keys in [&ka, &kb] {
             let mut m = manifest(&sa, keys);
             let obj = m.as_object_mut().expect("manifest");
-            for k in ["scopes", "frozen", "syncVersion"] {
+            for k in ["authority", "scopes", "frozen", "syncVersion"] {
                 obj.remove(k);
             }
             for entry in obj["files"].as_object_mut().expect("files").values_mut() {
@@ -3236,6 +3030,7 @@ mod tests {
         for (sync, keys) in [(&sa, &ka), (&sb, &kb)] {
             let mut idx = sync.read_index(keys).expect("index");
             idx.sync_version = None;
+            idx.authority = None;
             for (id, seen) in &mut idx.seen_manifests {
                 let k = if id == &ka.machine_id { &ka } else { &kb };
                 seen.hash = sha256_hex(canonical_json(&manifest(sync, k)).as_bytes());
@@ -3257,8 +3052,13 @@ mod tests {
         assert!(sa.migrate(&mut a).is_err());
         assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 2);
         std::fs::write(&file, &before).expect("restore");
-        sa.migrate(&mut a).expect("verified migration");
-        assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 3);
+        let upgraded = sa.migrate(&mut a).expect("verified migration");
+        let migration_code = str_of(&upgraded, "migrationCode");
+        assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 4);
+        assert!(sb.pull(&mut b, true, false).is_err());
+        assert!(sb.confirm_migration(&mut b, "wrong").is_err());
+        sb.confirm_migration(&mut b, migration_code)
+            .expect("confirm");
         let upgraded = read_json(
             &sa.dir("manifests").join(format!("{}.json", ka.machine_id)),
             MAX_MANIFEST,
@@ -3304,8 +3104,10 @@ mod tests {
         let repo = root.path().join("repo");
         let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
-        sa.trust(&mut a, &ib).expect("trust");
-        sb.trust(&mut b, &ia).expect("trust");
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .expect("trust");
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .expect("trust");
         set(&mut a, "KEPT", "synthetic-original");
         sa.push_local(&a).expect("push");
         sb.pull(&mut b, true, false).expect("pull");
@@ -3348,8 +3150,10 @@ mod tests {
         let repo = root.path().join("repo");
         let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
-        sa.trust(&mut a, &ib).expect("trust");
-        sb.trust(&mut b, &ia).expect("trust");
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .expect("trust");
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .expect("trust");
         set(&mut a, "ONE", "synthetic");
         sa.push_local(&a).expect("push");
         sb.pull(&mut b, true, false).expect("pull");
@@ -3433,8 +3237,10 @@ mod tests {
         let repo = root.path().join("repo");
         let (mut a, sa, ia) = device(root.path(), "a", &repo, "A");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
-        sa.trust(&mut a, &ib).expect("trust");
-        sb.trust(&mut b, &ia).expect("trust");
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .expect("trust");
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .expect("trust");
         set(&mut a, "ONE", "synthetic");
         sa.push_local(&a).expect("push");
         let ka = sa.keys(&a).expect("device");
@@ -3481,8 +3287,10 @@ mod tests {
         let file = sa.dir("records").join(&sa.sync_files("records")[0]);
         let before = std::fs::read(&file).expect("file");
         let (mut b, sb, ib) = device(root.path(), "b", &repo, "B");
-        sb.trust(&mut b, &ia).expect("trust");
-        sa.trust(&mut a, &ib).expect("trust");
+        sb.trust(&mut b, &ia, str_of(&ia, "code"), Role::Owner)
+            .expect("trust");
+        sa.trust(&mut a, &ib, str_of(&ib, "code"), Role::AgentServer)
+            .expect("trust");
         assert!(!sb.pull(&mut b, true, false).expect("opaque pull").changes());
         sb.push_local(&b).expect("opaque push");
         assert_eq!(std::fs::read(&file).expect("same ciphertext"), before);

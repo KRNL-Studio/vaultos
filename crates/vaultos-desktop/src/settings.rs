@@ -6,7 +6,7 @@
 use serde_json::{json, Map, Value};
 
 /// Matches `vaultos-daemon`'s autosync default.
-const AUTO_SYNC_DEFAULT_SECONDS: u64 = 120;
+const AUTO_SYNC_DEFAULT_SECONDS: u64 = vaultos_sync::nudge::DEFAULT_INTERVAL;
 const KEYS: [&str; 5] = [
     "exportPassword",
     "rememberPassword",

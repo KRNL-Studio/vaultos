@@ -139,6 +139,7 @@ fn changes(channel: &str) -> bool {
             | "syncIdentity"
             | "syncDevices"
             | "syncPending"
+            | "syncScopes"
             | "confirmHuman"
             | "trash"
             | "generate"
@@ -749,34 +750,43 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         }
         "syncPending" => {
             sync_call(app, |sync, s| {
+                let _held = sync.try_hold()?;
                 // Offline, the devices already in the checkout are still listed.
                 let _ = sync.fetch();
                 sync.pending(s)
             })
             .await
         }
-        "syncApprove" => {
+        "syncScopes" => sync_call(app, |sync, s| sync.scope_list(s)).await,
+        "syncApprove" | "syncTrust" | "syncRole" => {
+            let role = match a.get(if channel == "syncRole" { 1 } else { 2 }).as_str() {
+                Some("owner") => vaultos_sync::Role::Owner,
+                Some("agent-server") => vaultos_sync::Role::AgentServer,
+                _ => return Err("Choose the role for this sync device".into()),
+            };
+            if channel == "syncRole" {
+                app.gate("change a sync device's role").await?;
+                let id = a.str(0, "device id")?;
+                return sync_call(app, move |sync, s| sync.set_role(s, &id, role)).await;
+            }
             app.gate("add a device to sync").await?;
-            let id = a.str(0, "device id")?;
             let code = a.str(1, "device code")?;
+            let tags = a.strings(3, "project selection")?;
+            let identity = (channel == "syncTrust").then(|| a.get(0).clone());
+            let id = match &identity {
+                Some(peer) => peer["id"].as_str().ok_or("Invalid device identity")?.to_owned(),
+                None => a.str(0, "device id")?,
+            };
             sync_call(app, move |sync, s| {
-                let pending = sync.pending(s)?;
-                let label = pending["pending"]
-                    .as_array()
-                    .and_then(|l| l.iter().find(|d| d["id"] == json!(id)))
-                    .and_then(|d| d["label"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let trusted = sync.approve(s, &id, &code)?;
-                let _ = s.audit("sync_trust", &format!("{label} ({id})"), HUMAN);
-                Ok(trusted)
+                if !tags.is_empty() {
+                    sync.restrict_before_pairing(s, &id, &code, &tags)?;
+                }
+                match &identity {
+                    Some(peer) => sync.trust(s, peer, &code, role),
+                    None => sync.approve_role(s, &id, &code, role),
+                }
             })
             .await
-        }
-        "syncTrust" => {
-            app.gate("trust a sync peer").await?;
-            let identity = a.get(0).clone();
-            sync_call(app, move |sync, s| sync.trust(s, &identity)).await
         }
         "syncDevices" => sync_call(app, |sync, s| sync.devices(s)).await,
         "syncUntrust" => {

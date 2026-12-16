@@ -19,5 +19,9 @@ time = "0.3"
 vaultos-core = { path = "../vaultos-core" }
 zeroize = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Read local interface addresses without running a shell or talking to a daemon.
+nix = { version = "0.32", features = ["net"] }
+
 [dev-dependencies]
 tempfile = "3"

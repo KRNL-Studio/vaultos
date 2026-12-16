@@ -710,7 +710,7 @@ fn sync_commands_enrol_report_and_refuse_without_printing_values() {
         br#"{"id":"0123456789abcdef","label":"Peer","agePublicKey":"age1nope","signingPublicKey":"AA=="}"#,
     )
     .unwrap();
-    let trust = env.admin(&["sync", "trust", bad.to_str().unwrap()]);
+    let trust = env.admin(&["sync", "trust", bad.to_str().unwrap(), "--code", "wrong"]);
     assert_eq!(trust.code, 1);
     assert!(
         trust.stderr.contains("Invalid peer identity"),

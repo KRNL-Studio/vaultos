@@ -1537,7 +1537,7 @@ git config --global commit.gpgsign true`;
     interval.value = String(s.autoSync.intervalSeconds);
     intervalField.appendChild(interval);
     scroll.appendChild(intervalField);
-    scroll.appendChild(el(`<p class="note">Off by default. Uses Git sync configured on this device: pulls and pushes on this interval and a few seconds after each change. It stops and waits for you on conflicts or verification errors, and never accepts conflicts itself.</p>`));
+    scroll.appendChild(el(`<p class="note">Off by default. Pulls on Tailscale notifications and syncs on this interval and a few seconds after each change. It stops and waits for you on conflicts or verification errors, and never accepts conflicts itself.</p>`));
     TOUCH_ID = (await window.vault.state()).touchId || TOUCH_ID;
     if (revision !== renderVersion) return;
     const t = s.touchId || {};
@@ -2023,15 +2023,17 @@ async function renderSync() {
             }
         }
     }));
-    const scroll = el('<div class="scroll"><h1 class="pageh">Encrypted sync</h1><p class="note">Optional. Keeps this vault the same on your own devices through a private Git repository you own. Everything in it is encrypted to your devices and signed by them.</p></div>');
+    const scroll = el('<div class="scroll"><h1 class="pageh">Encrypted sync</h1><p class="note">Sync through a private Git repository. Projects go to every paired device by default. Owners can pair devices and change roles and project access. Agent servers can only sync their assigned projects.</p></div>');
     $app.appendChild(scroll);
     const devices_ = panel(scroll, "Devices");
     devices_.classList.add("stack");
     const guide = async () => {
-        let me = null;
+        let me = null, identityError = "";
         try {
             me = await window.vault.syncIdentity();
-        } catch {}
+        } catch (e) {
+            identityError = cleanError(e);
+        }
         if (revision !== renderVersion) return;
         devices_.replaceChildren();
         const err = el('<div class="err" role="alert"></div>');
@@ -2052,56 +2054,109 @@ async function renderSync() {
             if (revision === renderVersion) await guide();
         };
         if (!me) {
+            if (identityError && !identityError.includes("Initialize sync on this device")) {
+                err.textContent = identityError;
+                devices_.appendChild(err);
+                return;
+            }
             const url = el('<input placeholder="git@github.com:you/vaultos-sync.git" autocomplete="off" spellcheck="false" />');
             const name = el('<input placeholder="MacBook" maxlength="100" />');
             const go = el('<button class="btn primary">Set up sync</button>');
             go.onclick = () => busy(go, "Setting up…", async () => {
                 const made = await window.vault.syncSetup(url.value, name.value);
-                if (!made.joined) await window.vault.syncPush();
-                announce(made.joined ? "This device joined the repository. Add the devices listed." : "Sync is set up on this device.");
+                if (!made.joined && !(await window.vault.syncPush()).delivered) throw new Error("Could not publish setup. Retry Push under Manual tools.");
+                announce(made.joined ? "Verify an existing owner to request pairing." : "This is the first owner device.");
             });
             for (const n of [ el('<p class="note">Create an empty private Git repository that holds nothing else, then enter its address here and on each of your other devices. Git signs in the way it already does on this computer; leave passwords and tokens out of the address.</p>'), labeled("Repository address", url), labeled("Name for this device (others can see it)", name), go, err ]) devices_.appendChild(n);
             return;
         }
-        const mine = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">This device. The others show this code when they ask to add it.</div></div><code class="devcode"></code></div>');
+        const mine = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">This device. Compare this code on the other device.</div></div><code class="devcode"></code></div>');
         mine.querySelector(".name").textContent = me.label;
         mine.querySelector(".devcode").textContent = me.code;
         devices_.appendChild(mine);
-        let waiting = [], known = [];
+        const roleName = role => role === "owner" ? "Owner device" : "Agent server";
+        const rolePicker = () => el('<select><option value="agent-server">Agent server</option><option value="owner">Owner device</option></select>');
+        let waiting = [], known = [], joining = false, open = [];
         try {
-            waiting = (await window.vault.syncPending()).pending;
-            known = (await window.vault.syncDevices()).devices.filter(d => !d.thisDevice);
+            const pending = await window.vault.syncPending();
+            me = await window.vault.syncIdentity();
+            waiting = pending.pending;
+            joining = pending.joining;
+            if (me.role) {
+                mine.querySelector(".name").textContent = me.label + " · " + roleName(me.role);
+                known = (await window.vault.syncDevices()).devices.filter(d => !d.thisDevice);
+                if (waiting.length) open = (await window.vault.syncScopes()).projects.filter(p => p.devices === "all");
+            } else if (pending.awaitingApproval) {
+                devices_.appendChild(el('<p class="note">Waiting for approval. Compare this code on an owner device, then choose Sync now here.</p>'));
+            }
         } catch (e) {
+            waiting = [];
             err.textContent = cleanError(e);
         }
         if (revision !== renderVersion) return;
         for (const d of waiting) {
-            const row = el('<div class="device attn"><div class="grow"><div class="name"></div><div class="note"></div></div><code class="devcode"></code><button class="btn primary sm">Codes match, add it</button></div>');
-            row.querySelector(".name").textContent = `${d.label} is waiting to be added`;
-            row.querySelector(".note").textContent = `Open Settings → Sync on ${d.label} and check that it shows this code for itself. Add it only if they are the same.`;
-            row.querySelector(".devcode").textContent = d.code;
-            const add = row.querySelector("button");
-            add.onclick = () => busy(add, "Adding…", async () => {
-                await human("syncApprove", d.id, d.code);
-                await window.vault.syncPush();
-                // Until the other device has added this one, there may be nothing here to read yet.
-                await window.vault.syncPull(false).catch(() => {});
-                announce(`${d.label} was added. Add this device there too, then choose Sync now on both.`);
+            const row = el('<div class="device attn"><div class="grow"><div class="name"></div><div class="note"></div></div></div>');
+            row.querySelector(".name").textContent = d.label;
+            row.querySelector(".note").textContent = joining
+                ? "Verify one existing owner. Ask its human to compare the code shown here before approving this device."
+                : "An owner can change access on every project and add more owners. Use Agent server for a machine you only want to sync.";
+            const form = el('<div class="pair-form"></div>');
+            const code = el('<input autocomplete="off" spellcheck="false" placeholder="Code from the other device" />');
+            const role = rolePicker();
+            const review = el('<div class="pair-projects"><p class="note">The server will receive the projects below and all new projects by default. Select any to limit to current owners first. Consider keeping Logins private.</p></div>');
+            const checks = open.map(p => {
+                const choice = el('<label class="toggle"><input type="checkbox" /></label>');
+                choice.appendChild(document.createTextNode("Keep private · " + (p.project || p.tag)));
+                review.appendChild(choice);
+                return [choice.querySelector("input"), p.tag];
             });
+            if (joining) role.value = "owner";
+            else {
+                form.appendChild(labeled("Role", role));
+                role.onchange = () => { review.hidden = role.value !== "agent-server"; };
+                if (checks.length) form.appendChild(review);
+            }
+            form.appendChild(labeled("Pairing code shown on " + d.label, code));
+            const add = el('<button class="btn primary sm"></button>');
+            add.textContent = joining ? "Verify owner and request pairing" : "Verify and pair device";
+            add.onclick = () => busy(add, "Verifying…", async () => {
+                const restricted = role.value === "agent-server" ? checks.filter(([box]) => box.checked).map(([,tag]) => tag) : [];
+                if (!joining) await window.vault.syncPull(false);
+                await human("syncApprove", d.id, code.value, role.value, restricted);
+                const result = await window.vault.syncPush();
+                if (!result.delivered) throw new Error("Could not publish pairing. Retry Push under Manual tools.");
+                announce(joining ? "Request sent. Compare this device’s code on the owner." : "Paired. Sync on the other device.");
+            });
+            form.appendChild(add);
+            row.appendChild(form);
             devices_.appendChild(row);
         }
         for (const d of known) {
-            const row = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">Added to sync</div></div><code class="devcode"></code></div>');
+            const row = el('<div class="device"><div class="grow"><div class="name"></div><div class="note"></div></div><code class="devcode"></code></div>');
             row.querySelector(".name").textContent = d.label;
+            row.querySelector(".note").textContent = roleName(d.role);
             row.querySelector(".devcode").textContent = d.code;
+            if (me.role === "owner") {
+                const select = rolePicker();
+                select.value = d.role;
+                select.setAttribute("aria-label", "Role for " + d.label);
+                const change = el('<button class="btn ghost sm" disabled>Save role</button>');
+                select.onchange = () => { change.disabled = select.value === d.role; };
+                change.onclick = () => busy(change, "Saving…", async () => {
+                    const result = await human("syncRole", d.id, select.value);
+                    if (!result.delivered) throw new Error("Role saved locally. Retry Push under Manual tools.");
+                    announce("Role updated.");
+                });
+                row.append(select, change);
+            }
             devices_.appendChild(row);
         }
-        if (!waiting.length && !known.length) devices_.appendChild(el('<p class="note">No other device yet. On the next one, open Settings → Sync and enter the same repository address. It will appear here to be added.</p>'));
+        if (!waiting.length && !known.length && me.role === "owner") devices_.appendChild(el('<p class="note">No other device yet. On the next one, open Settings → Sync and enter the same repository address. It will appear here to be added.</p>'));
         const state = el('<span class="note" role="status"></span>');
         const now = el('<button class="btn">Sync now</button>');
         now.onclick = () => busy(now, "Syncing…", async () => {
             await window.vault.syncPull(false);
-            await window.vault.syncPush();
+            if (!(await window.vault.syncPush()).delivered) throw new Error("Could not deliver the push. Check remote status under Manual tools.");
             announce("Synced.");
         });
         const check = el('<button class="btn ghost">Look for new devices</button>');
@@ -2139,8 +2194,9 @@ async function renderSync() {
     const identity = el('<button class="btn ghost">Show public identity</button>');
     identity.onclick = () => run(() => window.vault.syncIdentity());
     const peer = el('<textarea placeholder="Paste verified peer identity JSON" rows="6"></textarea>');
-    const trust = el('<button class="btn ghost">Trust verified peer</button>');
-    trust.onclick = () => run(() => human("syncTrust", JSON.parse(peer.value)));
+    const peerCode = el('<input autocomplete="off" spellcheck="false" />');
+    const trust = el('<button class="btn ghost">Verify peer code</button>');
+    trust.onclick = () => run(() => human("syncTrust", JSON.parse(peer.value), peerCode.value, "agent-server", []));
     const devices = el('<button class="btn ghost">List trusted devices</button>');
     devices.onclick = () => run(() => window.vault.syncDevices());
     const removeId = el('<input placeholder="Device id (16 characters, from the list)" autocomplete="off" spellcheck="false" />');
@@ -2168,7 +2224,7 @@ async function renderSync() {
     thisMachine.appendChild(labeled("Machine label", label));
     thisMachine.appendChild(machineRow);
     const peers = group("Peers");
-    for (const n of [ labeled("Peer identity", peer), trust ]) peers.appendChild(n);
+    for (const n of [ el('<p class="note">An owner using this manual option adds an agent server with access to all open projects. Use Devices above to choose a role or restrict private projects first.</p>'), labeled("Peer identity", peer), labeled("Code from the other device", peerCode), trust ]) peers.appendChild(n);
     const removal = group("Remove a device");
     for (const n of [ el('<p class="note">For a lost or retired device, or to confirm a removal made on another device. It stops being a recipient and the next push encrypts every record again. It keeps what it already had, so change any secret that matters.</p>'), devices, labeled("Device to remove", removeId), remove ]) removal.appendChild(n);
     const records = group("Move records");

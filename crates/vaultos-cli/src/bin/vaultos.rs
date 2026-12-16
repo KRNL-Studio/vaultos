@@ -6,6 +6,8 @@
 
 #[path = "vaultos/health.rs"]
 mod health;
+#[path = "vaultos/pair.rs"]
+mod pair;
 #[cfg(target_os = "linux")]
 #[path = "vaultos/server.rs"]
 mod server;
@@ -29,6 +31,7 @@ use vaultos_core::model::HUMAN;
 use vaultos_core::refs::{self, SecretRef};
 use vaultos_core::store::VAULT_FILE;
 use vaultos_core::{Error, Fields, KdfParams, SecretKey, SecretString, Store};
+use vaultos_sync::Role;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -299,7 +302,15 @@ enum SyncCommand {
         url: String,
         label: String,
     },
-    /// The devices in the repository this vault does not trust yet, each with its code
+    /// Pair a new device with an owner, comparing codes and reviewing what it will receive
+    Pair(pair::Pair),
+    /// Change an approved device's role (owner devices only)
+    Role {
+        id: String,
+        #[arg(value_parser = pair::role, value_name = "owner|agent-server")]
+        role: Role,
+    },
+    /// List pending requests, or owners to verify on a joining device
     Pending,
     /// Trust a pending device once its code matches the one that device shows for itself
     Approve {
@@ -307,17 +318,30 @@ enum SyncCommand {
         id: String,
         /// The code that device shows (`sync identity`, or Settings → Sync)
         code: String,
+        #[arg(long, value_parser = pair::role, default_value = "agent-server")]
+        role: Role,
     },
     /// This device's public identity and fingerprint, to compare and trust on the others
     Identity,
     /// Trust another device's identity file (its machines/<id>.json, or `sync identity`
     /// output) once its fingerprint matches what that device shows
-    Trust { file: PathBuf },
+    Trust {
+        file: PathBuf,
+        /// Enter the code from the other device, not a code from the repository
+        #[arg(long)]
+        code: String,
+        #[arg(long, value_parser = pair::role, default_value = "agent-server")]
+        role: Role,
+    },
     /// Show or change which devices can read and write a project
     #[command(subcommand)]
     Scope(ScopeCommand),
-    /// Upgrade a verified sync format 2 repository after updating all devices
-    Migrate,
+    /// Upgrade a format 2 or 3 repository, or verify its migration on a peer
+    Migrate {
+        /// Migration code displayed by the owner who started the upgrade
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// The devices this vault trusts, with their ids, and the ones removed from sync
     Devices,
     /// Remove a device from sync (a lost or retired one), or confirm a removal another
@@ -343,7 +367,7 @@ enum SyncCommand {
     Auto {
         #[arg(value_parser = ["on", "off"])]
         state: String,
-        /// Seconds between rounds, 30 to 86400 (default 120)
+        /// Seconds between rounds, 30 to 86400 (default 30)
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(30..=86_400))]
         interval: Option<u64>,
     },
@@ -351,12 +375,14 @@ enum SyncCommand {
 
 #[derive(Debug, Subcommand)]
 enum ScopeCommand {
+    /// List verified project names or opaque tags, membership and pending rotations
+    List,
     /// Show the project's policy in this checkout
     Show { project: String },
     /// Re-encrypt this project's synced files and push the new policy
     Set {
         project: String,
-        /// Comma-separated paired device ids or labels (include this device), or all
+        /// Comma-separated paired device ids or labels, or all
         #[arg(long, value_delimiter = ',', required = true)]
         devices: Vec<String>,
     },
@@ -1210,7 +1236,13 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         return exit(reply["ok"] == json!(true));
     }
     let repo = vaultos_sync::default_repo(&ctx.data_dir)?;
-    let mut open = ctx.open()?;
+    let mut open = if matches!(cmd, SyncCommand::Pair(_)) && ctx.password_stdin {
+        // Leave any subsequent interactive answers for the pairing prompts.
+        let password = pair::password_line()?;
+        ctx.unlock_owned(ctx.store()?, ctx.own()?, Some(password))?
+    } else {
+        ctx.open()?
+    };
     let store = &mut open.store;
     let engine = vaultos_sync::Sync::new(&ctx.data_dir, &repo);
     match cmd {
@@ -1229,24 +1261,26 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             let _ = engine.fetch();
             emit(&engine.pending(store)?)
         }
-        SyncCommand::Approve { id, code } => {
-            let trusted = engine.approve(store, &id, &code)?;
-            let _ = store.audit("sync_trust", &id, HUMAN);
-            emit(&trusted)
+        SyncCommand::Pair(args) => {
+            let out = pair::run(&engine, store, args)?;
+            emit(&out)?;
+            exit(out["delivered"] == true)
         }
-        SyncCommand::Trust { file } => {
+        SyncCommand::Role { id, role } => {
+            let out = engine.set_role(store, &id, role)?;
+            emit(&out)?;
+            exit(out["delivered"] == true)
+        }
+        SyncCommand::Approve { id, code, role } => {
+            emit(&engine.approve_role(store, &id, &code, role)?)
+        }
+        SyncCommand::Trust { file, code, role } => {
             let bytes = fs_safe::read_regular(&file, 16 * 1024)?;
             let identity: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Fail::new("The identity file is not JSON"))?;
-            let trusted = engine.trust(store, &identity)?;
-            let detail = format!(
-                "{} ({})",
-                identity["label"].as_str().unwrap_or_default(),
-                trusted["id"].as_str().unwrap_or_default()
-            );
-            let _ = store.audit("sync_trust", &detail, HUMAN);
-            emit(&trusted)
+            emit(&engine.trust(store, &identity, &code, role)?)
         }
+        SyncCommand::Scope(ScopeCommand::List) => emit(&engine.scope_list(store)?),
         SyncCommand::Scope(ScopeCommand::Show { project }) => {
             emit(&engine.scope_show(store, &project)?)
         }
@@ -1255,7 +1289,8 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
         }
-        SyncCommand::Migrate => {
+        SyncCommand::Migrate { code: Some(code) } => emit(&engine.confirm_migration(store, &code)?),
+        SyncCommand::Migrate { code: None } => {
             let pushed = engine.migrate(store)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))

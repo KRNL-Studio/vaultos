@@ -9,6 +9,7 @@
 
 use crate::server::Shared;
 use serde_json::{json, Value};
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -16,11 +17,12 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 use vaultos_core::model::now_iso;
 use vaultos_core::Store;
+use vaultos_sync::nudge::{self, DEFAULT_INTERVAL};
 use vaultos_sync::{Sync, SyncError};
 
 const DEBOUNCE: Duration = Duration::from_secs(5);
 const START_DELAY: Duration = Duration::from_millis(1500);
-const DEFAULT_INTERVAL: u64 = 120;
+const NUDGE_INTERVAL: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(10);
 
 /// Network trouble is retried on the next round. Every other failure needs a human.
@@ -40,6 +42,52 @@ const IDLE: [&str; 5] = [
     "PAUSED_LOCKED",
     "NOT_CONFIGURED",
 ];
+
+struct Listener {
+    socket: tokio::net::UdpSocket,
+    local: SocketAddrV4,
+}
+
+impl Listener {
+    async fn update(current: &mut Option<Self>, desired: Option<SocketAddrV4>) {
+        if current.as_ref().map(|v| v.local) != desired {
+            *current = None;
+            if let Some(local) = desired {
+                if let Ok(socket) = tokio::net::UdpSocket::bind(local).await {
+                    *current = Some(Self { socket, local });
+                }
+            }
+        }
+    }
+
+    async fn notified(listener: Option<&Self>, allowed: Instant) {
+        let Some(listener) = listener else {
+            return std::future::pending().await;
+        };
+        // A second byte distinguishes an oversized packet from our one-byte
+        // signal even when the kernel truncates it. Never reply to a sender.
+        let mut packet = [0u8; 2];
+        loop {
+            match listener.socket.recv_from(&mut packet).await {
+                Ok((n, SocketAddr::V4(source)))
+                    if &packet[..n] == nudge::CHANGED
+                        && nudge::valid_source(listener.local, *source.ip()) =>
+                {
+                    tokio::time::sleep_until(allowed).await;
+                    // Coalesce a burst without an unbounded drain loop.
+                    for _ in 0..64 {
+                        if listener.socket.try_recv_from(&mut packet).is_err() {
+                            break;
+                        }
+                    }
+                    return;
+                }
+                Ok(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                Err(_) => return std::future::pending().await,
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct State {
@@ -247,6 +295,8 @@ impl AutoSync {
 
     /// Runs until the daemon stops: waits for the next round, or for a change to look again.
     pub(crate) async fn run_loop(shared: std::sync::Arc<Shared>) {
+        let mut listener = None;
+        let mut allowed = Instant::now();
         loop {
             let s2 = shared.clone();
             let _ = tokio::task::spawn_blocking(move || s2.autosync.refresh(&s2)).await;
@@ -257,27 +307,43 @@ impl AutoSync {
                     (n, soon) => n.or(soon),
                 }
             };
+            let address = due.and_then(|_| nudge::local_address());
+            Listener::update(&mut listener, address).await;
             let wait = due.unwrap_or_else(|| Instant::now() + RECHECK);
-            tokio::select! {
-                _ = tokio::time::sleep_until(wait) => {}
+            let nudged = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(wait) => false,
                 _ = shared.autosync.wake.notified() => continue,
-            }
-            if due.is_none_or(|d| Instant::now() < d) {
-                continue;
-            }
-            {
+                _ = Listener::notified(listener.as_ref(), allowed) => true,
+            };
+            if nudged {
+                // A nudge cannot postpone a regular poll or a local push.
+                allowed = Instant::now() + NUDGE_INTERVAL;
+            } else if due.is_some_and(|d| Instant::now() >= d) {
                 let mut s = shared.autosync.st();
                 s.soon = None;
                 s.next = Some(Instant::now() + Duration::from_secs(s.interval));
+            } else {
+                continue;
             }
             let s2 = shared.clone();
-            let _ = tokio::task::spawn_blocking(move || s2.autosync.round(&s2, false)).await;
+            let _ = tokio::task::spawn_blocking(move || s2.autosync.run_round(&s2, false, nudged))
+                .await;
         }
     }
 
     /// One pull-then-push round; `manual` is `vaultos sync now`, which also clears a halt.
     /// Errors only for a manual round that cannot start.
     pub(crate) fn round(&self, shared: &Shared, manual: bool) -> Result<Value, SyncError> {
+        self.run_round(shared, manual, false)
+    }
+
+    fn run_round(
+        &self,
+        shared: &Shared,
+        manual: bool,
+        pull_only: bool,
+    ) -> Result<Value, SyncError> {
         let (unlocked, (enabled, _), configured) = shared.with_store(|store| {
             let configured = Sync::new(store.data_dir(), &self.repo).configured(store);
             (store.is_unlocked(), settings(store), configured)
@@ -322,15 +388,16 @@ impl AutoSync {
         }
         let was_halted = self.st().halted;
         let attempt_at = now_iso();
-        let outcome = self.attempt(shared);
+        let outcome = self.attempt(shared, pull_only);
         let unlocked = shared.with_store(|store| store.is_unlocked());
         let mut s = self.st();
         s.running = false;
         s.last_attempt_at = Some(attempt_at.clone());
         let mut halt = None;
         match outcome {
-            Ok((plan, pushed, problems)) => {
-                let delivered = pushed["delivered"] == json!(true);
+            Ok((plan, push, problems)) => {
+                let delivered = push.as_ref().is_none_or(|p| p["delivered"] == true);
+                let pushed = push.unwrap_or_default();
                 let failure = (!delivered).then(|| {
                     pushed["code"]
                         .as_str()
@@ -338,7 +405,7 @@ impl AutoSync {
                         .unwrap_or("PUSH_NOT_DELIVERED")
                         .to_owned()
                 });
-                let retried = Self::retry(&mut s, failure.as_deref());
+                let retried = !pull_only && Self::retry(&mut s, failure.as_deref());
                 s.state = if delivered {
                     "OK"
                 } else {
@@ -431,7 +498,8 @@ impl AutoSync {
     fn attempt(
         &self,
         shared: &Shared,
-    ) -> Result<(vaultos_sync::Plan, Value, Vec<String>), SyncError> {
+        pull_only: bool,
+    ) -> Result<(vaultos_sync::Plan, Option<Value>, Vec<String>), SyncError> {
         let data_dir = shared.data_dir.clone();
         let sync = Sync::new(&data_dir, &self.repo);
         let _held = sync.hold();
@@ -449,6 +517,14 @@ impl AutoSync {
         })?;
         sync.fetch()?;
         let plan = shared.with_store(|store| sync.reload_and_pull(store, false))?;
+        if pull_only {
+            // Never turn a forged nudge into a push or a notification loop.
+            return Ok((
+                plan,
+                None,
+                shared.with_store(|store| sync.peer_problems(store)),
+            ));
+        }
         let staged = shared.with_store(|store| -> Result<_, SyncError> {
             let id = sync.identity(store)?["id"]
                 .as_str()
@@ -458,6 +534,6 @@ impl AutoSync {
         })?;
         let pushed = sync.deliver(&staged);
         let problems = shared.with_store(|store| sync.peer_problems(store));
-        Ok((plan, pushed, problems))
+        Ok((plan, Some(pushed), problems))
     }
 }

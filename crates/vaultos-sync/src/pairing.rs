@@ -1,0 +1,532 @@
+//! Out-of-band verification pins a group on the joining device. Until an
+//! existing owner also compares its code and signs its device record, a new
+//! device can publish only its public request, never records or a recipient.
+
+use super::*;
+
+const REQUEST_CONTEXT: &[u8] = b"vaultos/v4/sync-request/4\0";
+
+impl Keys {
+    pub(super) fn identity(&self) -> Value {
+        json!({
+            "id": self.machine_id,
+            "label": self.label,
+            "signingPublicKey": self.signing_public(),
+            "agePublicKey": self.age_public(),
+        })
+    }
+
+    fn request(&self) -> Value {
+        let mut request = self.identity();
+        request["group"] = json!(self.group);
+        request["signature"] = json!(self.sign(REQUEST_CONTEXT, &request));
+        request
+    }
+}
+
+fn fingerprint(identity: &Value, group: &str) -> String {
+    // A code for the correct public key in a substitute group must not match.
+    sha256_hex(
+        canonical_json(&json!({
+            "group": group, "identity": identity_entry(identity)
+        }))
+        .as_bytes(),
+    )
+}
+
+pub(super) fn compare(expected: &str, confirmed: &str) -> Result<()> {
+    let plain = |s: &str| {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    if plain(expected) != plain(confirmed) {
+        return Err(SyncError::plain(
+            "The codes do not match. Compare with the code shown on the other device",
+        ));
+    }
+    Ok(())
+}
+
+/// Recovery state for an owner changing membership. The index MAC covers
+/// the exact old history head and the replacement history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Membership {
+    before: String,
+    history: History,
+    removed: Option<String>,
+}
+
+impl Sync {
+    pub fn init(&self, store: &mut Store, label: &str) -> Result<Value> {
+        let _held = self.try_hold()?;
+        validate::text(label, "machine label", 100, false)?;
+        if label.contains(char::is_control) {
+            return Err(SyncError::plain("Invalid machine label"));
+        }
+        let fresh = !self.dir(MARKER).exists();
+        self.ensure_dirs()?;
+        if store.sync_keys()?.is_some() {
+            let keys = self.keys(store)?;
+            if fresh || keys.label != label {
+                return Err(SyncError::plain("This vault already has a sync identity"));
+            }
+            return self.identity(store);
+        }
+        let mut keys = Keys::generate(label);
+        let auth = if fresh {
+            let mut auth = Authority::default();
+            auth.append(
+                &keys,
+                Change::Start {
+                    from: MARKER_VERSION,
+                    devices: vec![Device::new(&keys.identity(), Role::Owner)?],
+                    scopes: Scopes::default(),
+                    frozen: BTreeMap::new(),
+                    retired: BTreeMap::new(),
+                },
+            )?;
+            keys.anchor = Some(auth.head().to_owned());
+            auth
+        } else {
+            self.read_history()?
+        };
+        keys.group = Some(auth.root().to_owned());
+        if self.index_path().exists() {
+            std::fs::rename(
+                self.index_path(),
+                self.data_dir.join("sync-index.before-enrolment.json"),
+            )
+            .map_err(|e| SyncError::plain(format!("cannot set aside the old sync index: {e}")))?;
+        }
+        store.set_sync_keys(keys.to_value())?;
+        if fresh {
+            write_json(&self.dir(AUTHORITY), &auth.history)?;
+            self.write_recipients(&auth)?;
+        }
+        write_json(&self.machine(&keys.machine_id), &keys.request())?;
+        self.identity(store)
+    }
+
+    fn machine(&self, id: &str) -> PathBuf {
+        self.dir("machines").join(format!("{id}.json"))
+    }
+
+    fn request(&self, id: &str, group: &str) -> Result<Value> {
+        let invalid = || SyncError::plain("Invalid or missing pairing request");
+        if !is_hex(id, 16) {
+            return Err(invalid());
+        }
+        let mut file = read_json(&self.machine(id), MAX_SMALL).map_err(|_| invalid())?;
+        let signature = file
+            .as_object_mut()
+            .and_then(|v| v.remove("signature"))
+            .ok_or_else(invalid)?;
+        let mut identity = Device::new(&file, Role::AgentServer)?.identity();
+        identity["group"] = json!(group);
+        if id != str_of(&identity, "id")
+            || file != identity
+            || !verify_signed(
+                str_of(&file, "signingPublicKey"),
+                REQUEST_CONTEXT,
+                &file,
+                signature.as_str().unwrap_or_default(),
+            )
+        {
+            return Err(invalid());
+        }
+        Ok(identity_entry(&file))
+    }
+
+    pub fn identity(&self, store: &Store) -> Result<Value> {
+        let keys = self.keys(store)?;
+        let mut out = keys.identity();
+        let Some(group) = &keys.group else {
+            return Err(SyncError::new(
+                "UNSUPPORTED_REPOSITORY",
+                "Run vaultos sync migrate first",
+            ));
+        };
+        let auth = self.read_history()?;
+        if auth.root() != group {
+            return Err(SyncError::new("SIGNATURE_INVALID", "Sync group changed"));
+        }
+        if keys.anchor.is_some() {
+            auth.verify_pin(&keys, &self.read_index(&keys)?)?;
+            out["role"] = json!(auth.devices.get(&keys.machine_id).map(|d| d.role));
+        }
+        let fp = fingerprint(&out, group);
+        out["code"] = json!(code(&fp));
+        out["fingerprint"] = json!(fp);
+        out["group"] = json!(group);
+        Ok(out)
+    }
+
+    pub fn setup(&self, store: &mut Store, url: &str, label: &str) -> Result<Value> {
+        validate::text(label, "machine label", 100, false)?;
+        if store.sync_keys()?.is_some() {
+            return Err(SyncError::plain("This vault already has a sync identity"));
+        }
+        let joined = git::prepare(&self.repo, url).map_err(SyncError::plain)?;
+        if joined && !self.dir(MARKER).exists() {
+            return Err(SyncError::plain("Expected an existing sync repository"));
+        }
+        let identity = self.init(store, label)?;
+        Ok(json!({ "joined": joined, "identity": identity }))
+    }
+
+    /// On a new device show only possible sponsors. On an owner show
+    /// self-signed requests. Neither a label nor a request grants access.
+    pub fn pending(&self, store: &Store) -> Result<Value> {
+        let keys = self.keys(store)?;
+        self.ensure_dirs()?;
+        let auth = self.read_history()?;
+        let mut out = Vec::new();
+        let mut show = |entry: Value| {
+            out.push(json!({
+                "id": entry["id"], "label": entry["label"],
+                "code": code(&fingerprint(&entry, auth.root())),
+            }));
+        };
+        let joining = keys.anchor.is_none();
+        if joining {
+            for device in auth
+                .devices
+                .values()
+                .filter(|d| d.role == Role::Owner && d.id != keys.machine_id)
+            {
+                show(device.identity());
+            }
+        } else {
+            auth.verify_pin(&keys, &self.read_index(&keys)?)?;
+            if auth.require_owner(&keys.machine_id).is_ok() {
+                for file in self.sync_files("machines") {
+                    let id = &file[..16];
+                    if !auth.devices.contains_key(id) && !auth.retired.contains_key(id) {
+                        if let Ok(entry) = self.request(id, auth.root()) {
+                            show(entry);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(json!({ "pending": out, "joining": joining,
+            "awaitingApproval": !joining && !auth.devices.contains_key(&keys.machine_id) }))
+    }
+
+    /// Check the request before offering any scope changes. Admission
+    /// repeats this check, so a substituted file never inherits approval.
+    pub fn verify_request(&self, store: &Store, id: &str, confirmed: &str) -> Result<()> {
+        let keys = self.keys(store)?;
+        let auth = self.authority(&keys)?;
+        auth.require_member(&keys)?;
+        auth.require_owner(&keys.machine_id)?;
+        if auth.devices.contains_key(id) || auth.retired.contains_key(id) {
+            return Err(SyncError::plain("This device is not awaiting pairing"));
+        }
+        let identity = self.request(id, auth.root())?;
+        compare(&code(&fingerprint(&identity, auth.root())), confirmed)
+    }
+
+    /// Compare the code at the point of use, including the group hash.
+    /// A joining device can only pin an existing owner. No signing decision
+    /// is delegated to the joining device or to a renderer.
+    pub fn approve(&self, store: &mut Store, id: &str, confirmed: &str) -> Result<Value> {
+        self.approve_role(store, id, confirmed, Role::AgentServer)
+    }
+
+    pub fn approve_role(
+        &self,
+        store: &mut Store,
+        id: &str,
+        confirmed: &str,
+        role: Role,
+    ) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let mut keys = self.keys(store)?;
+        self.ensure_dirs()?;
+        let mut auth = self.read_history()?;
+        if keys.group.as_deref() != Some(auth.root()) || id == keys.machine_id {
+            return Err(SyncError::plain("Wrong sync group or device"));
+        }
+        let joining = keys.anchor.is_none();
+        let identity = if joining {
+            auth.require_owner(id)?;
+            auth.devices[id].identity()
+        } else {
+            auth.verify_pin(&keys, &self.read_index(&keys)?)?;
+            auth.require_member(&keys)?;
+            auth.require_owner(&keys.machine_id)?;
+            self.request(id, auth.root())?
+        };
+        let fp = fingerprint(&identity, auth.root());
+        compare(&code(&fp), confirmed)?;
+        if joining {
+            keys.anchor = Some(auth.head().to_owned());
+            store.set_sync_keys(keys.to_value())?;
+            self.remember_admission(&keys, &auth)?;
+        } else {
+            self.check(store, true, &BTreeSet::new())?.require_clean()?;
+            let before = auth.head().to_owned();
+            auth.append(
+                &keys,
+                Change::Pair {
+                    device: Device::new(&identity, role)?,
+                },
+            )?;
+            self.save_membership(&keys, before, auth, None)?;
+        }
+        store.audit(
+            "sync_trust",
+            &format!(
+                "{id} ({})",
+                if joining {
+                    "verified owner"
+                } else {
+                    role.as_str()
+                }
+            ),
+            "human",
+        )?;
+        Ok(json!({ "id": id, "fingerprint": fp, "joining": joining,
+            "role": if joining { Role::Owner } else { role } }))
+    }
+
+    /// The file must name the same signed request (or sponsor) and a
+    /// separately supplied code must still match at the point of approval.
+    pub fn trust(
+        &self,
+        store: &mut Store,
+        identity: &Value,
+        confirmed: &str,
+        role: Role,
+    ) -> Result<Value> {
+        let device = Device::new(identity, role)?;
+        let auth = self.read_history()?;
+        compare(&code(&fingerprint(identity, auth.root())), confirmed)?;
+        self.approve_role(store, &device.id, confirmed, role)
+    }
+
+    pub(super) fn remember_admission(&self, keys: &Keys, auth: &Authority) -> Result<()> {
+        let mut idx = self.read_index(keys)?;
+        idx.authority = Some(auth.head().to_owned());
+        idx.confirmed.extend(auth.removed.keys().cloned());
+        self.write_index(keys, &mut idx)
+    }
+
+    /// Prior to approval this is the only kind of push. Only the request
+    /// file is committed. There is no recipient or data manifest for it.
+    pub(super) fn publish_request(&self, store: &Store, keys: &Keys) -> Result<Value> {
+        let auth = self.authority(keys)?;
+        if auth.retired.contains_key(&keys.machine_id)
+            || auth.devices.contains_key(&keys.machine_id)
+            || self.request(&keys.machine_id, auth.root())? != keys.identity()
+        {
+            return Err(SyncError::plain("This device cannot request pairing"));
+        }
+        if !self.git.is_repo() {
+            return Ok(json!({"delivered":false,"pending":true}));
+        }
+        let file = format!("machines/{}.json", keys.machine_id);
+        let commit = self
+            .git
+            .commit_paths(&[file], "vault sync: pairing request", &[]);
+        if !commit.ok {
+            return Err(SyncError::new("COMMIT_FAILED", commit.error));
+        }
+        let pushed = self.git.push();
+        if !pushed.ok {
+            return Err(SyncError::new(pushed.code, pushed.error));
+        }
+        if let Some(nudges) = nudge::Targets::verified(self, store) {
+            nudges.send();
+        }
+        Ok(json!({"delivered":true,"pending":true,"written":0}))
+    }
+
+    pub fn devices(&self, store: &Store) -> Result<Value> {
+        let keys = self.keys(store)?;
+        let auth = self.authority(&keys)?;
+        let idx = self.read_index(&keys)?;
+        let devices: Vec<_> = auth.devices.values().map(|device| {
+            let fp = fingerprint(&device.identity(), auth.root());
+            json!({
+                "id": device.id, "label": device.label, "role": device.role,
+                "fingerprint": fp, "code": code(&fp), "thisDevice": device.id == keys.machine_id,
+            })
+        }).collect();
+        let removed: Vec<_> = auth
+            .removed
+            .iter()
+            .map(|(id, r)| {
+                json!({
+                    "id": id, "label": r.label, "removedOn": r.by_label,
+                    "confirmedHere": idx.confirmed.contains(id),
+                })
+            })
+            .collect();
+        Ok(json!({ "devices": devices, "removed": removed }))
+    }
+
+    fn write_recipients(&self, auth: &Authority) -> Result<()> {
+        let text: String = auth
+            .devices
+            .values()
+            .map(|d| format!("# {}\n{}\n", d.label, d.age_public_key))
+            .collect();
+        if text.len() as u64 > MAX_SMALL {
+            return Err(SyncError::plain("Too many sync devices"));
+        }
+        Ok(atomic_write(&self.dir("recipients.txt"), text.as_bytes())?)
+    }
+
+    fn save_membership(
+        &self,
+        keys: &Keys,
+        before: String,
+        auth: Authority,
+        removed: Option<String>,
+    ) -> Result<()> {
+        let mut idx = self.read_index(keys)?;
+        if idx.transition.is_some() || idx.membership.is_some() || self.journal_path().exists() {
+            return Err(SyncError::plain("Finish the interrupted push first"));
+        }
+        idx.membership = Some(Membership {
+            before,
+            history: auth.history,
+            removed,
+        });
+        self.write_index(keys, &mut idx)?;
+        self.finish_membership(keys, idx)
+    }
+
+    pub(super) fn finish_membership(&self, keys: &Keys, mut idx: Index) -> Result<()> {
+        let Some(update) = idx.membership.take() else {
+            return Ok(());
+        };
+        let current = self.authority(keys)?;
+        let auth = update.history.verify()?;
+        auth.verify_pin(keys, &idx)?;
+        if current.head() != update.before && current.head() != auth.head() {
+            return Err(SyncError::plain(
+                "Device history changed during interrupted update",
+            ));
+        }
+        write_json(&self.dir(AUTHORITY), &auth.history)?;
+        if let Some(id) = update.removed {
+            for dir in ["machines", "manifests", "peers"] {
+                match std::fs::remove_file(self.dir(dir).join(format!("{id}.json"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(SyncError::plain("Cannot remove retired device files")),
+                }
+            }
+            idx.seen_manifests.remove(&id);
+            idx.confirmed.insert(id);
+        }
+        self.write_recipients(&auth)?;
+        idx.authority = Some(auth.head().to_owned());
+        self.write_index(keys, &mut idx)
+    }
+
+    /// Assign a role without changing the encryption audience.
+    pub fn set_role(&self, store: &mut Store, id: &str, role: Role) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let keys = self.keys(store)?;
+        self.finish_transition(&keys)?;
+        if self.git.is_repo() && self.git.head().is_some() {
+            self.fetch()?;
+        }
+        let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
+        let auth = checked
+            .authority
+            .as_mut()
+            .ok_or_else(authority::owner_required)?;
+        auth.require_owner(&keys.machine_id)?;
+        if !auth.devices.contains_key(id) {
+            return Err(SyncError::plain(
+                "Use a device id from vaultos sync devices",
+            ));
+        }
+        auth.append(
+            &keys,
+            Change::Role {
+                id: id.to_owned(),
+                role,
+            },
+        )?;
+        store.audit("sync_role", &format!("{id} {}", role.as_str()), "human")?;
+        self.commit_control(store, &keys, &checked, "sync_role", BTreeMap::new())
+    }
+
+    /// Only an owner may authorize a removal. Other devices can acknowledge
+    /// the signed removal locally without signing any group changes.
+    pub fn untrust(&self, store: &mut Store, id: &str) -> Result<Value> {
+        let keys = self.keys(store)?;
+        if !is_hex(id, 16) || id == keys.machine_id {
+            return Err(SyncError::plain(
+                "Specify another device's id from vaultos sync devices",
+            ));
+        }
+        let mut auth = self.authority(&keys)?;
+        auth.require_member(&keys)?;
+        if let Some(r) = auth.removed.get(id) {
+            let mut idx = self.read_index(&keys)?;
+            idx.confirmed.insert(id.to_owned());
+            idx.seen_manifests.remove(id);
+            idx.authority = Some(auth.head().to_owned());
+            self.write_index(&keys, &mut idx)?;
+            return Ok(
+                json!({"id":id, "label":r.label, "removed":true, "confirmedRemovalFrom":r.by_label}),
+            );
+        }
+        auth.require_owner(&keys.machine_id)?;
+        let label = auth
+            .devices
+            .get(id)
+            .ok_or_else(|| SyncError::plain("No device with that id"))?
+            .label
+            .clone();
+        let checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
+        let before = auth.head().to_owned();
+        let last = checked.latest.get(id).copied().unwrap_or_default();
+        auth.append(
+            &keys,
+            Change::Remove {
+                id: id.to_owned(),
+                last,
+            },
+        )?;
+        self.save_membership(&keys, before, auth, Some(id.to_owned()))?;
+        Ok(json!({"id":id, "label":label, "removed":true, "confirmedRemovalFrom":null}))
+    }
+
+    pub fn untrust_remote(&self, store: &mut Store, id: &str) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let fetch_error = if self.git.is_repo() {
+            self.commit_leftovers(store)?;
+            self.fetch().err().map(|e| e.message)
+        } else {
+            None
+        };
+        let mut out = self.untrust(store, id)?;
+        if out["confirmedRemovalFrom"].is_null() {
+            let staged = self.stage_push(store, Some("vault sync: removed device"))?;
+            out["push"] = self.deliver(&staged);
+        }
+        if let Some(e) = fetch_error {
+            out["fetchError"] = json!(e);
+        }
+        Ok(out)
+    }
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::AgentServer => "agent-server",
+        }
+    }
+}

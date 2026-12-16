@@ -190,6 +190,10 @@ input.chk:disabled { opacity: 0.5; cursor: default; }
 .device.attn { border-color: var(--amber-line); background: var(--amber-tint); }
 .device .grow { flex: 1 1 200px; min-width: 0; }
 .device .name { font-weight: 600; }
+.device .pair-form { flex: 1 0 100%; display: grid; gap: 10px; min-width: 0; }
+.device .pair-form > .btn { justify-self: start; }
+.device .pair-projects { overflow-wrap: anywhere; }
+.device .pair-projects .toggle { margin-top: 6px; }
 .devcode { font: 600 13px var(--font-mono); letter-spacing: 0.04em; white-space: nowrap; user-select: all; }
 .manual { margin: 8px 0; }
 .pageh + .note { margin-bottom: 12px; }

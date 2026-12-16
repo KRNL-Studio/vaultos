@@ -8,7 +8,7 @@ use std::process::Command;
 use vaultos_core::canon::record_hash;
 use vaultos_core::store::{SyncChanges, VAULT_FILE};
 use vaultos_core::{Fields, KdfParams, SecretString, Store};
-use vaultos_sync::Sync;
+use vaultos_sync::{Role, Sync};
 
 struct Dev {
     store: Store,
@@ -79,7 +79,14 @@ impl Dev {
     }
 
     fn trust(&mut self, other: &serde_json::Value) {
-        self.sync.trust(&mut self.store, other).unwrap();
+        self.sync
+            .trust(
+                &mut self.store,
+                other,
+                other["code"].as_str().unwrap(),
+                Role::Owner,
+            )
+            .unwrap();
     }
 
     fn fingerprint(&self) -> String {
@@ -196,7 +203,7 @@ fn merges_records_and_deletions_without_disclosing_values_or_their_hashes() {
 
 #[test]
 fn refuses_recipient_injection_bad_signatures_tampered_files_and_rollback() {
-    let (root, repo, mut a, b) = pair();
+    let (root, repo, mut a, _b) = pair();
     a.set("Example", "API_KEY", "synthetic-only");
     a.push();
 
@@ -256,14 +263,21 @@ fn refuses_recipient_injection_bad_signatures_tampered_files_and_rollback() {
     let mut c = Dev::new(root.path(), "c", &repo);
     c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
-    c.push();
+    assert!(c.sync.push_local(&c.store).is_err());
+    // An unapproved machine trying to sign a manifest is still rejected.
+    let cid = c.identity()["id"].as_str().unwrap().to_owned();
+    let mut bogus = m.clone();
+    bogus["manifest"]["machineId"] = cid.clone().into();
+    std::fs::write(
+        repo.join("manifests").join(format!("{cid}.json")),
+        serde_json::to_vec(&bogus).unwrap(),
+    )
+    .unwrap();
     let problems = a.sync.verify_manifests(&a.store, false).unwrap();
     assert!(
         problems.contains(&"Untrusted sync machine".to_owned()),
         "{problems:?}"
     );
-    let cid = c.identity()["id"].as_str().unwrap().to_owned();
     std::fs::remove_file(repo.join("manifests").join(format!("{cid}.json"))).unwrap();
     std::fs::write(&recipients, &original).unwrap();
 
@@ -301,9 +315,7 @@ fn a_deletion_stays_deleted_when_a_device_that_missed_it_pushes_the_record_again
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.push();
     assert!(b.push().reencrypted_for_new_recipients);
     assert!(c.pull().added.is_empty());
@@ -318,9 +330,7 @@ fn an_edit_made_after_a_deletion_is_kept_and_its_file_cannot_be_dropped() {
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.set("Example", "KEY", "synthetic");
     a.force("Example", "KEY", "synthetic", 1, "2026-01-02T03:04:05.678Z");
     a.push();
@@ -365,9 +375,7 @@ fn refuses_ciphertext_a_later_push_replaced_even_when_a_stale_manifest_signs_it(
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.set("Example", "KEY", "synthetic-old");
     a.push();
     b.pull();
@@ -542,7 +550,6 @@ fn a_new_device_receives_existing_records_re_encrypted() {
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
     let wrote = a.push();
     assert!(wrote.reencrypted_for_new_recipients);
@@ -829,12 +836,12 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     let mut b = Dev::new(root.path(), "b", &repo_b);
     let ib = b.sync.init(&mut b.store, "Machine B").unwrap();
     b.trust(&ia);
-    a.trust(&ib);
     assert_eq!(
         b.sync.push_remote(&b.store, None).unwrap()["delivered"],
         true
     );
     a.sync.pull_remote(&mut a.store, false).unwrap();
+    a.trust(&ib);
     let r = a.sync.push_remote(&a.store, None).unwrap();
     assert_eq!(r["reencryptedForNewRecipients"], true, "{r}");
     b.sync.pull_remote(&mut b.store, false).unwrap();
@@ -918,13 +925,11 @@ fn refuses_git_rules_that_change_what_it_commits() {
 }
 
 fn trio() -> (tempfile::TempDir, PathBuf, Dev, Dev, Dev) {
-    let (root, repo, mut a, mut b) = pair();
+    let (root, repo, mut a, b) = pair();
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     (root, repo, a, b, c)
 }
 
@@ -975,7 +980,11 @@ fn a_removed_device_stops_being_a_recipient_and_each_other_device_confirms_it() 
     assert!(!recipients.contains(&c_age) && !recipients.contains("Machine C"));
     assert!(!c_manifest.exists());
     assert!(!repo.join("machines").join(format!("{cid}.json")).exists());
-    assert!(repo.join("revoked").join(format!("{cid}.json")).exists());
+    assert!(a.sync.devices(&a.store).unwrap()["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == cid));
 
     // The next push encrypts every record again, for the devices that remain.
     let wrote = a.push();
@@ -1051,14 +1060,23 @@ fn a_device_being_removed_cannot_remove_the_others() {
     b.pull();
     c.pull();
     let (aid, cid) = (id_of(&a), id_of(&c));
+    let before = std::fs::read(repo.join("devices.json")).unwrap();
+    let recipients = std::fs::read(repo.join("recipients.txt")).unwrap();
+    let machine = std::fs::read(repo.join("machines").join(format!("{aid}.json"))).unwrap();
+    let manifest = std::fs::read(repo.join("manifests").join(format!("{aid}.json"))).unwrap();
     // C, lost or stolen, removes A.
     c.sync.untrust(&mut c.store, &aid).unwrap();
     let e = b.sync.pull(&mut b.store, true, false).unwrap_err();
     assert!(e.message.contains("Machine A") && e.message.contains("on Machine C"));
-    // B's human removes C instead: C's removal of A stops counting and A stays trusted.
+    // A change signed by a compromised owner requires restoring the
+    // trusted prior history before B can remove it. B never silently
+    // accepts C's removal as a side effect of issuing a different one.
+    assert!(b.sync.untrust(&mut b.store, &cid).is_err());
+    std::fs::write(repo.join("devices.json"), before).unwrap();
+    std::fs::write(repo.join("recipients.txt"), recipients).unwrap();
+    std::fs::write(repo.join("machines").join(format!("{aid}.json")), machine).unwrap();
+    std::fs::write(repo.join("manifests").join(format!("{aid}.json")), manifest).unwrap();
     b.sync.untrust(&mut b.store, &cid).unwrap();
-    assert!(!repo.join("revoked").join(format!("{aid}.json")).exists());
-    assert!(repo.join("revoked").join(format!("{cid}.json")).exists());
     let devices = b.sync.devices(&b.store).unwrap();
     let ids: Vec<&str> = devices["devices"]
         .as_array()
@@ -1071,7 +1089,7 @@ fn a_device_being_removed_cannot_remove_the_others() {
 
 #[test]
 fn removing_the_device_that_signed_an_earlier_removal_keeps_that_removal() {
-    let (_root, repo, mut a, mut b, mut c) = trio();
+    let (_root, _repo, mut a, mut b, mut c) = trio();
     a.set("Example", "K", "synthetic");
     a.push();
     b.pull();
@@ -1085,13 +1103,14 @@ fn removing_the_device_that_signed_an_earlier_removal_keeps_that_removal() {
     b.sync.untrust(&mut b.store, &cid).unwrap();
     b.pull();
     b.push();
-    // Later B removes A. A's signed removal of C is signed again by B, so C stays removed.
+    // Later B removes A. A's earlier signed removal stays verifiable in the chain.
     b.sync.untrust(&mut b.store, &aid).unwrap();
-    let signed: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(repo.join("revoked").join(format!("{cid}.json"))).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(signed["revocation"]["revokedBy"], id_of(&b).as_str());
+    let devices = b.sync.devices(&b.store).unwrap();
+    assert!(devices["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == cid && r["confirmedHere"] == true));
     let wrote = b.push();
     assert!(wrote.reencrypted_for_new_recipients);
     assert!(b.sync.verify_manifests(&b.store, false).unwrap().is_empty());
