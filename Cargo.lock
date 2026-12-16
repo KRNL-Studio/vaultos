@@ -6119,6 +6119,7 @@ version = "0.3.0-preview.5"
 dependencies = [
  "age",
  "clap",
+ "nix",
  "rpassword",
  "serde",
  "serde_json",

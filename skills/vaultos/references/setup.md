@@ -131,7 +131,8 @@ a login. The owner starts locked by default. On Linux with user-scoped systemd
 credentials, the human can explicitly opt in to startup unlock on a stopped,
 password-only vault with `vaultos server auto-unlock enable`. Then reload the
 user manager and start the service. After setup, `vaultos status --check` exits
-5 for an unlocked owner with sync off. Leave sync off unless the human opts in.
+5 for an unlocked owner with sync off and no failure. A halt or sync error
+exits 6 even with automatic sync off. Leave sync off unless the human opts in.
 For password rotation, stop the unit and have the human run `vaultos rotate-password`
 with the same vault and config home. It refreshes the managed credential using
 the existing method. Check the result before restarting the unit.

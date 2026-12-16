@@ -151,12 +151,19 @@ systemctl --user start vaultosd.service
 vaultos status --json
 ```
 
-When managed auto-unlock is enabled, `rotate-password` prepares the replacement
-before changing the vault. It encrypts a fresh systemd credential or keeps the
-explicitly chosen 0600 password file. The command checks ownership, permissions
-and links and atomically replaces the saved file after the vault save. The
+With managed auto-unlock enabled, `rotate-password` finishes deriving the new
+keys in memory before staging a systemd credential or the explicitly chosen
+0600 password file. It checks ownership, permissions and links, flushes the
+replacement, saves the vault and atomically replaces the credential. The
 drop-in stays the same. A failed preparation leaves the old password in use.
 Credentials for a different vault and administrator-managed units are untouched.
+
+The CLI defers Ctrl-C, SIGTERM and SIGHUP from staging through replacement.
+A queued signal can end the command after the new password takes effect.
+A crash, power loss or SIGKILL can still leave a temporary credential, which
+contains the password in plaintext when using `--plaintext-file`. The next
+`auto-unlock enable`, `auto-unlock disable` or rotation for this vault removes
+abandoned credential files under the configuration lock.
 
 The vault and credential are separate files. If the command is interrupted
 between replacements or reports that it could not confirm the credential,
@@ -205,17 +212,21 @@ as private diagnostic information.
 }
 ```
 
-`vaultos status --check` uses the first matching condition below. When sync
-is off it prints `VaultOS sync is off` on stderr. Add `--json` for the summary
+`vaultos status --check` uses the first matching condition below. On exit 5
+it prints `VaultOS sync is off` on stderr. Add `--json` for the summary
 above and the same exit status. The timer uses `--alert` for quiet checks.
 
 | Exit | Condition |
 | --- | --- |
 | 3 | Owner stopped or unreachable |
 | 4 | Owner running but locked |
-| 5 | Unlocked with automatic sync off (`autoSyncEnabled` is false) |
-| 6 | Sync enabled but halted or the last sync reported an error, including a retryable failure |
+| 6 | Sync halted or the last sync reported an error, even with automatic sync off |
+| 5 | Unlocked with automatic sync off and no reported failure |
 | 0 | Unlocked with automatic sync enabled and no reported failure |
+
+Turning off automatic sync clears a previous retryable error. A halt still
+requires attention. If `vaultos sync now` fails while automatic sync is off,
+the check changes from 5 to 6 and the timer can send a new alert.
 
 The optional timer runs `vaultos status --check --alert` every five minutes.
 The health service accepts codes 3 through 6 as reported states. Rerun the

@@ -126,7 +126,7 @@ Use `exec` when a command needs values only while it runs. It uses the inject sc
 
 For a tool that needs a key file, repeat `--file KEY[=VAR]` as needed. Each named key is required, even when omitted from `--keys`. Only these keys go to 0600 files in a private VaultOS secrets folder. The command receives the path in VAR (default `KEY_FILE`) in place of the value. The CLI cleans up on completion or error. If a signal kills the CLI, the owner removes the folder when its connection closes.
 
-Both `vaultos-agent exec` and `vaultos run` mask exact values on stdout and stderr with `<concealed by VaultOS>`, including `--file` contents. A value shorter than four bytes is masked only as a whole token. Adjacent letters, digits, underscores and non-ASCII bytes count as part of a word. Short whitespace-only values would hide ordinary spacing, so stderr warns once with their key names. Embedded short values and transformed output can still be visible. Use trusted commands and avoid printing credentials.
+Both `vaultos-agent exec` and `vaultos run` mask exact values on stdout and stderr with `<concealed by VaultOS>`, including `--file` contents. For values shorter than four bytes, a letter, digit or underscore at either end needs a word boundary on that side. Unicode punctuation and ANSI color codes count as boundaries. For example, a PIN of `42` is masked in `“42”` and `PIN：42` and stays visible inside `a42b`. Short whitespace-only values would hide ordinary spacing, so stderr warns once with their key names. Embedded short values and transformed output can still be visible. Use trusted commands and avoid printing credentials.
 
 The **VaultOS secrets folder** is the one place VaultOS writes short-lived secret files: `~/Library/Caches/VaultOS-Preview/secrets` on macOS, `$XDG_RUNTIME_DIR/VaultOS-Preview/secrets` (else `~/.cache/VaultOS-Preview/secrets`) on Linux, and `<data directory>-secrets` beside a vault kept elsewhere with `VAULTOS_DATA_DIR`. It is 0700; each use gets its own 0700 folder named `<expiry>-<random>` holding 0600 files. `inject PROJECT --temp` (inject scope, no approved folder needed, since the owner picks the path) writes there and prints the file's path; the owner removes it after `--ttl-minutes` (1 to 60, default 10). `inject PROJECT FILE` still writes, and merges into, a file you name inside an approved folder; use it only for a file that has to stay, such as a project's `.env` for a dev server.
 
@@ -203,7 +203,8 @@ can enroll agents and change grants while the service is unlocked.
 The service starts locked unless the human opts in to unattended unlock.
 Use `vaultos status --json` for the owner's summary and
 [`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
-The health check exits 5 when the owner is unlocked and automatic sync is off.
+For an unlocked owner, a halt or sync error takes priority and exits 6, even
+after a manual sync. With automatic sync off and no failure, the check exits 5.
 
 The same tools run a vault with no window, for a server or a terminal-only setup. The human runs these; each password prompt is hidden.
 

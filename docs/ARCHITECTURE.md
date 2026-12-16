@@ -42,8 +42,10 @@ master password and any Secret Key on each `POST /human/admin`. Desktop
 enrollment uses a separate review route. `vaultos sync now` asks the owner
 for one round. Other CLI sync commands, including device scoping and migration,
 take the owner lock and open the vault directly. For password rotation, the
-CLI stages a replacement for the managed credential, using the startup reader's
-file checks, and installs it after the new vault is in place.
+CLI derives the new wrapping keys before staging a managed credential, using
+the startup reader's file checks. It defers termination signals while it saves
+the vault and installs the credential. The configuration lock also protects
+cleanup of staged files abandoned by a previous process.
 
 ## Desktop
 

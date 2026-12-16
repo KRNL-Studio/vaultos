@@ -200,7 +200,12 @@ impl AutoSync {
             let configured = Sync::new(store.data_dir(), &repo).configured(store);
             (store.is_unlocked(), settings(store), configured)
         });
+        self.update_schedule(unlocked, enabled, interval, configured);
+    }
+
+    fn update_schedule(&self, unlocked: bool, enabled: bool, interval: u64, configured: bool) {
         let mut s = self.st();
+        let was_enabled = s.enabled;
         s.enabled = enabled;
         s.interval = interval;
         let idle = IDLE.contains(&s.state.as_str());
@@ -212,7 +217,13 @@ impl AutoSync {
         if !unlocked {
             s.state = "PAUSED_LOCKED".into();
         } else if !enabled {
-            if idle {
+            // Clear a stale automatic failure only on the transition to off.
+            // A halt or a subsequent manual sync failure still needs attention.
+            let disabled = was_enabled && !s.halted;
+            if disabled {
+                s.error = None;
+            }
+            if idle || disabled {
                 s.state = "DISABLED".into();
             }
         } else if s.halted {
@@ -459,5 +470,36 @@ impl AutoSync {
         let pushed = sync.deliver(&staged);
         let problems = shared.with_store(|store| sync.peer_problems(store));
         Ok((plan, pushed, problems))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabling_clears_stale_errors_but_preserves_halts_and_manual_failures() {
+        let sync = AutoSync::new(PathBuf::new());
+        let refresh = |enabled| sync.update_schedule(true, enabled, DEFAULT_INTERVAL, false);
+        refresh(true);
+        assert!(sync.status()["error"].is_string(), "not configured");
+        refresh(false);
+        assert_eq!(sync.status()["state"], "DISABLED");
+        assert!(sync.status()["error"].is_null());
+        sync.st().error = Some("manual failure".into());
+        refresh(false);
+        assert_eq!(sync.status()["error"], "manual failure");
+        refresh(true);
+        {
+            let mut state = sync.st();
+            state.halted = true;
+            state.state = "SIGNATURE_INVALID".into();
+            state.error = Some("verification failed".into());
+        }
+        refresh(false);
+        let status = sync.status();
+        assert_eq!(status["halted"], true);
+        assert_eq!(status["state"], "SIGNATURE_INVALID");
+        assert_eq!(status["error"], "verification failed");
     }
 }

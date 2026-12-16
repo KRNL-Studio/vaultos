@@ -81,9 +81,11 @@ The CLI saves the token to a private file and reports its path.
   for a file that must last longer, and `inject PROJECT FILE` for a persistent
   file. Never read the file into chat.
 - `exec` and human `vaultos run` mask exact values on both output streams,
-  including key file contents. Values under four bytes are masked only as
-  whole tokens. Short whitespace-only values trigger a warning naming the
-  keys. Embedded short values and transformed output can still be visible.
+  including key file contents. For values under four bytes, word characters
+  at either end need a boundary on that side. Unicode punctuation and ANSI
+  color codes count as boundaries. Short whitespace-only values trigger a
+  warning naming the keys. Embedded short values and transformed output can
+  still be visible.
   Never print credentials or a command's environment.
 
 - Use absolute target paths within granted existing folders and select the keys
@@ -140,7 +142,9 @@ The daemon has no screen or sleep lock. Idle lock requires `--idle-lock-minutes`
 For Linux server diagnostics, `vaultos server auto-unlock status` shows the
 configured method. `vaultos status --json` includes private sync diagnostics.
 `vaultos status --check` exits 0 healthy with sync enabled, 3 unreachable,
-4 locked, 5 sync off or 6 sync failing. The opt-in `vaultos-health.timer` can send state changes to a human's
+4 locked, 5 sync off without a failure or 6 sync halted or failing. After a
+failed manual sync the check can exit 6 even with automatic sync off. The opt-in
+`vaultos-health.timer` can send state changes to a human's
 `VAULTOS_ALERT_URL`. Never configure external alerts without authorization.
 For requested removal, the headless package's `./install.sh --uninstall`
 removes its tools, units and managed passwords and preserves the vault.
@@ -209,8 +213,10 @@ your own records. Configuring the approval relay with `approver` and rotating
 the password with `rotate-password` still require exclusive access. With the
 Linux user unit stopped, `vaultos rotate-password` refreshes that vault's
 managed startup credential using the configured storage method. A preparation
-failure leaves the old password active. If interrupted, have the human verify
-the current password and follow the [server recovery steps](../../../docs/LINUX-SERVER.md#lock-rotate-or-remove)
+failure leaves the old password active. The CLI defers termination signals
+while replacing the files, so an interrupted command may have completed.
+If interrupted, have the human verify the current password and follow the
+[server recovery steps](../../../docs/LINUX-SERVER.md#lock-rotate-or-remove)
 before restarting.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.

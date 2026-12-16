@@ -612,6 +612,21 @@ pub struct Store {
     locks: u64,
 }
 
+/// A verified password change. Keep the store exclusively borrowed until the
+/// caller saves the new keys or drops the change without writing anything.
+#[derive(Debug)]
+#[must_use = "a prepared password change must be committed to take effect"]
+pub struct PasswordChange<'a> {
+    store: &'a mut Store,
+    next: Keys,
+}
+
+impl PasswordChange<'_> {
+    pub fn commit(self) -> Result<()> {
+        self.store.save_keys(self.next, "change_password")
+    }
+}
+
 impl Store {
     pub fn new(data_dir: impl AsRef<Path>) -> Result<Store> {
         let data_dir = data_dir.as_ref().to_path_buf();
@@ -948,6 +963,17 @@ impl Store {
         new: &SecretString,
         secret_key: Option<&SecretKey>,
     ) -> Result<()> {
+        self.prepare_password_change(old, new, secret_key)?.commit()
+    }
+
+    /// Finish both password derivations before the CLI stages a startup credential.
+    /// A failure staging it can still cancel the change before the vault is saved.
+    pub fn prepare_password_change(
+        &mut self,
+        old: &SecretString,
+        new: &SecretString,
+        secret_key: Option<&SecretKey>,
+    ) -> Result<PasswordChange<'_>> {
         validate::password(new.expose())?;
         if self.batching {
             return Err(Error::Conflict("finish the batch first".into()));
@@ -956,7 +982,7 @@ impl Store {
         let keys = &self.open()?.keys;
         let params = KdfHeader::params(&keys.kdf).unwrap_or(KdfParams::DEFAULT);
         let next = rewrap(keys, new, secret_key, params)?;
-        self.save_keys(next, "change_password")
+        Ok(PasswordChange { store: self, next })
     }
 
     /// Adds, replaces (`Some`) or removes (`None`) the Secret Key.

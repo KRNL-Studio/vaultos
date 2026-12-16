@@ -84,7 +84,7 @@ enum Command {
         /// Stable machine-readable summary instead of the detailed local report
         #[arg(long)]
         json: bool,
-        /// Exit 0 healthy, 3 stopped, 4 locked, 5 sync off, 6 sync failing
+        /// Exit 0 healthy, 3 stopped, 4 locked, 5 sync off, 6 sync halted or failing even with auto-sync off
         #[arg(long)]
         check: bool,
         /// Notify VAULTOS_ALERT_URL on state changes only (for the health timer)
@@ -1029,6 +1029,10 @@ impl Ctx {
     }
 
     fn rotate_password(&self) -> Result<()> {
+        // Restore the signal mask after discarding any failed staging, recording
+        // the audit entry and releasing both locks, even on an early return.
+        #[cfg(target_os = "linux")]
+        let mut signals = server::DeferredSignals::default();
         let mut store = self.store()?;
         let _owner = self.own()?;
         let pw = self.passwords(2, true)?;
@@ -1039,10 +1043,10 @@ impl Ctx {
         }
         let secret_key = self.secret_key(&store)?;
         store.unlock(&pw[0], secret_key.as_ref())?;
-        vaultos_core::validate::password(pw[1].expose())?;
+        let change = store.prepare_password_change(&pw[0], &pw[1], secret_key.as_ref())?;
         #[cfg(target_os = "linux")]
-        let rotation = server::prepare_rotation(self, &pw[1], store.uses_secret_key()?)?;
-        let changed = store.change_password(&pw[0], &pw[1], secret_key.as_ref());
+        let rotation = server::prepare_rotation(self, &pw[1], secret_key.is_some(), &mut signals)?;
+        let changed = change.commit();
         // An unconfirmed directory flush still leaves the NEW vault in place.
         #[cfg(target_os = "linux")]
         let refreshed = match rotation {

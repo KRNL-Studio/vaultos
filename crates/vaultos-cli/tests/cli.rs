@@ -1506,7 +1506,8 @@ fn the_agent_execs_with_values_only_in_its_environment() {
     assert_eq!(ran.stderr.lines().count(), 1);
     assert!(!ran.stderr.contains(" \t"));
 
-    let short = r#"printf 'pin=%s a42b' "$PIN"; printf '%s' "$PIN" >&2"#;
+    let short =
+        r#"printf 'pin=\033[1m%s\033[0m a42b' "$PIN"; printf '“%s” PIN：%s' "$PIN" "$PIN" >&2"#;
     for output in [
         env.agent(
             &[
@@ -1535,8 +1536,8 @@ fn the_agent_execs_with_values_only_in_its_environment() {
         ]),
     ] {
         assert_eq!(output.code, 0);
-        assert!(output.stdout == "pin=<concealed by VaultOS> a42b");
-        assert!(output.stderr == "<concealed by VaultOS>");
+        assert!(output.stdout == "pin=\x1b[1m<concealed by VaultOS>\x1b[0m a42b");
+        assert!(output.stderr == "“<concealed by VaultOS>” PIN：<concealed by VaultOS>");
     }
 
     // A key asked for as a file is a 0600 file in the secrets folder, not a variable, and it
@@ -1718,6 +1719,123 @@ fn headless_unit(env: &Env) -> PathBuf {
         env.data.display()
     )).unwrap();
     units.join("vaultosd.service.d/50-vaultos-auto-unlock.conf")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auto_unlock_sweeps_only_abandoned_credential_files_under_the_lock() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use vaultos_core::fs_safe;
+    let env = Env::with_vault();
+    headless_unit(&env);
+    let dir = env.root.join(".config/vaultos-headless");
+    fs_safe::private_dir(&dir).unwrap();
+    let suffix = "0123456789abcdef01234567";
+    let orphans = ["vaultos-password", "vaultos-password.cred"]
+        .map(|name| dir.join(format!(".{name}.{suffix}")));
+    let leave_orphans = || {
+        for path in &orphans {
+            fs_safe::atomic_write(path, b"synthetic").unwrap();
+        }
+    };
+    let clean = || assert!(orphans.iter().all(|p| !p.exists()));
+    let unrelated = [
+        format!(".vaultos-password.{suffix}.bak"),
+        format!(".vaultos-password.{suffix}0"),
+        format!(".vaultos-password.cred.old.{suffix}"),
+        format!("vaultos-password.{suffix}"),
+        ".vaultos-password.0123456789abcdef0123456g".to_owned(),
+        ".vaultos-password.cred.1234".to_owned(),
+        "health.env".to_owned(),
+    ];
+    for name in &unrelated {
+        fs::write(dir.join(name), b"keep").unwrap();
+    }
+    let link = dir.join(format!(".vaultos-password.{}", "a".repeat(24)));
+    symlink(dir.join("health.env"), &link).unwrap();
+    let folder = dir.join(format!(".vaultos-password.cred.{}", "b".repeat(24)));
+    fs::create_dir(&folder).unwrap();
+    let hard = dir.join(format!(".vaultos-password.{}", "c".repeat(24)));
+    fs::hard_link(dir.join("health.env"), &hard).unwrap();
+    let disable = || env.human(&["server", "auto-unlock", "disable"], "");
+    let lock = fs_safe::claim(&dir, "configure.lock").unwrap();
+    leave_orphans();
+    assert_ne!(disable().code, 0);
+    assert!(orphans.iter().all(|p| p.is_file()));
+    drop(lock);
+    let enabled = env.human(&["server", "auto-unlock", "enable", "--plaintext-file"], PW);
+    assert_eq!(enabled.code, 0);
+    clean();
+    leave_orphans();
+    let rotated = env.human(
+        &["--password-stdin", "rotate-password"],
+        &format!("{PW}\nsynthetic-next-password\n"),
+    );
+    assert_eq!(rotated.code, 0);
+    clean();
+    leave_orphans();
+    assert_eq!(disable().code, 0);
+    clean();
+    // A crash during initial setup can leave a file without a live drop-in.
+    leave_orphans();
+    let rotated = env.human(
+        &["--password-stdin", "rotate-password"],
+        &format!("synthetic-next-password\n{PW}\n"),
+    );
+    assert_eq!(rotated.code, 0);
+    clean();
+    assert!(link.is_symlink() && folder.is_dir() && hard.is_file());
+    for name in unrelated {
+        assert_eq!(fs::read(dir.join(name)).unwrap(), b"keep");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_during_rotation_waits_for_both_replacements_and_cleanup() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::fs;
+    use std::os::unix::process::ExitStatusExt;
+    use vaultos_core::fs_safe;
+    let env = Env::with_vault();
+    headless_unit(&env);
+    let enabled = env.human(&["server", "auto-unlock", "enable", "--plaintext-file"], PW);
+    assert_eq!(enabled.code, 0);
+    let dir = env.root.join(".config/vaultos-headless");
+    let staged = || {
+        fs::read_dir(&dir).unwrap().any(|entry| {
+            fs_safe::StagedWrite::is_temporary_for(&entry.unwrap().file_name(), "vaultos-password")
+        })
+    };
+    // Keep the vault save waiting so we can signal the real CLI after staging.
+    let lock = fs_safe::claim(&env.data, "write.lock").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
+        .args(["--password-stdin", "rotate-password"])
+        .env("HOME", &env.root)
+        .env("XDG_CONFIG_HOME", env.root.join(".config"))
+        .env("VAULTOS_DATA_DIR", &env.data)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let next = "synthetic-next-password";
+    writeln!(child.stdin.take().unwrap(), "{PW}\n{next}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !staged() {
+        assert!(child.try_wait().unwrap().is_none() && Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    kill(Pid::from_raw(child.id() as i32), Signal::SIGTERM).unwrap();
+    drop(lock);
+    assert_eq!(child.wait().unwrap().signal(), Some(Signal::SIGTERM as i32));
+    assert!(!staged());
+    assert!(!dir.join("configure.lock").exists() && !env.data.join("owner.lock").exists());
+    assert!(fs::read(dir.join("vaultos-password")).unwrap() == next.as_bytes());
+    assert!(actions(&env.data, next)
+        .iter()
+        .any(|a| a == "rotate_master_password"));
 }
 
 #[cfg(target_os = "linux")]

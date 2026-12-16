@@ -56,10 +56,10 @@ fn summarize(owner: &Value) -> (Status<'_>, Health) {
         Health::Stopped
     } else if !status.unlocked {
         Health::Locked
-    } else if !status.auto_sync_enabled {
-        Health::SyncOff
     } else if sync["halted"] == true || status.last_sync_error.is_some() {
         Health::SyncFailed
+    } else if !status.auto_sync_enabled {
+        Health::SyncOff
     } else {
         Health::Healthy
     };
@@ -211,8 +211,32 @@ mod tests {
         owner["sync"]["halted"] = json!(true);
         assert_eq!(summarize(&owner).1 as u8, 6);
         owner["sync"]["enabled"] = json!(false);
-        assert_eq!(summarize(&owner).1 as u8, 5);
+        assert_eq!(summarize(&owner).1 as u8, 6);
         owner["locked"] = json!(true);
         assert_eq!(summarize(&owner).1 as u8, 4);
+    }
+
+    #[test]
+    fn a_manual_sync_halt_or_error_alerts_even_with_auto_sync_off() {
+        let home = tempfile::tempdir().expect("isolated alert state");
+        let mut owner = json!({"locked":false, "sync":{"enabled":false}});
+        let off = summarize(&owner).1;
+        assert_eq!(off as u8, 5);
+        record_change(home.path(), off, |_| panic!("first observation")).expect("baseline");
+        owner["sync"]["halted"] = json!(true);
+        let halted = summarize(&owner).1;
+        assert_eq!(halted as u8, 6);
+        let mut sent = None;
+        record_change(home.path(), halted, |message| {
+            sent = Some(message);
+            Ok(())
+        })
+        .expect("new alert");
+        assert_eq!(sent, Some("VaultOS sync is failing"));
+        owner["sync"]["halted"] = json!(false);
+        owner["sync"]["error"] = json!("private detail");
+        assert_eq!(summarize(&owner).1 as u8, 6);
+        owner["sync"]["error"] = Value::Null;
+        assert_eq!(summarize(&owner).1 as u8, 5);
     }
 }
