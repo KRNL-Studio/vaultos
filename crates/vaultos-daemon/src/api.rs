@@ -585,6 +585,29 @@ pub struct RunPlan {
 /// `server.rs`), so the values go only to that program, never to the agent. Recorded with
 /// the matching allowed command, not the full arguments.
 pub fn run_plan(store: &mut Store, req: &Request) -> std::result::Result<RunPlan, Reply> {
+    authorized_plan(store, req, plan)
+}
+
+/// Local exec uses the same project and approval checks as a temporary inject.
+/// Its values may only go to the requesting process over the one-use socket.
+pub(crate) fn exec_plan(
+    store: &mut Store,
+    req: &Request,
+) -> std::result::Result<(vaultos_core::store::EnvValues, bool), Reply> {
+    authorized_plan(store, req, |store, cx, body| {
+        let (id, _) =
+            cx.project_for(store, body.get("project").and_then(Value::as_str), "inject")?;
+        let keys = key_list(body)?;
+        let env = store.env_values(&id, keys.as_deref(), "vaultos-agent exec", &cx.actor)?;
+        Ok((env, body.get("files") == Some(&Value::Bool(true))))
+    })
+}
+
+fn authorized_plan<T>(
+    store: &mut Store,
+    req: &Request,
+    build: impl FnOnce(&mut Store, &Ctx<'_>, &Map<String, Value>) -> Result<T>,
+) -> std::result::Result<T, Reply> {
     ready(store)?;
     let agent = agent_of(store, req)?;
     let body = parse_body(req)?;
@@ -598,7 +621,7 @@ pub fn run_plan(store: &mut Store, req: &Request) -> std::result::Result<RunPlan
             .collect(),
         created: std::cell::RefCell::default(),
     };
-    plan(store, &cx, &body).map_err(|e| Reply::from_error(&e))
+    build(store, &cx, &body).map_err(|e| Reply::from_error(&e))
 }
 
 fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<RunPlan> {
@@ -642,8 +665,8 @@ fn plan(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<Ru
     let program = find_program(&argv[0], &dirs, &cwd)?;
     let purpose = format!("{entry} in {} (as {})", cwd.display(), program.display());
     let env = store.env_values(&id, keys.as_deref(), &purpose, &cx.actor)?;
-    // A value this short would be masked wherever its characters happen to appear, so the
-    // masker skips it; the command does not get it either.
+    // The restricted run scope must mask even embedded values. Keep withholding
+    // values for which local exec can only mask whole tokens.
     let (pairs, short): (Vec<_>, Vec<_>) = env
         .pairs
         .into_iter()
@@ -807,7 +830,7 @@ fn inject_temporary(
 /// Sweeps the secrets folder every 15 seconds until nothing is left in it, so a temporary file
 /// is removed soon after it expires (or after the process holding it ends). One sweeper runs
 /// at a time.
-fn sweep_later(base: std::path::PathBuf) {
+pub(crate) fn sweep_later(base: std::path::PathBuf) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static RUNNING: AtomicBool = AtomicBool::new(false);
     if RUNNING.swap(true, Ordering::SeqCst) {

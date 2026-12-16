@@ -52,6 +52,38 @@ pub fn regular_file(file: &Path, optional: bool, max: u64) -> Result<Option<fs::
     Ok(Some(meta))
 }
 
+/// Descriptor checks shared by the startup reader and headless password rotation.
+/// Only a credential loaded by systemd may be read-only.
+#[cfg(unix)]
+pub fn open_unlock_file(path: &Path, credential: bool) -> Result<File> {
+    if !path.is_absolute() {
+        return Err(Error::Invalid(
+            "Unlock password path must be absolute".into(),
+        ));
+    }
+    // Check the descriptor we will read, not an earlier observation of the path.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(Error::io("cannot open the unlock password"))?;
+    let meta = file
+        .metadata()
+        .map_err(Error::io("cannot inspect the unlock password"))?;
+    let mode = meta.mode() & 0o7777;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.uid() != crate::session::euid()
+        || !(mode == 0o600 || credential && mode == 0o400)
+    {
+        return Err(Error::Invalid(
+            "Expected a private, user-owned regular file (0600, or 0400 for a systemd credential)"
+                .into(),
+        ));
+    }
+    Ok(file)
+}
+
 /// One version of a file, known without reading it: device, inode, size, and modification
 /// and change times. Every save renames a new file over the vault, so a save by any process
 /// changes it; an in-place rewrite changes the change time, which no program can set back.
@@ -127,34 +159,86 @@ fn read_open(f: File, max: u64) -> Result<Vec<u8>> {
 /// the new file is already in place and the error is [`Error::Unconfirmed`]: the caller must
 /// treat the write as done.
 pub fn atomic_write(file: &Path, bytes: &[u8]) -> Result<()> {
-    regular_file(file, true, u64::MAX)?;
-    let dir = file.parent().unwrap_or(Path::new("."));
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
-    let tmp = dir.join(format!(".{name}.{}", hex(&random_array::<12>())));
-    let result = (|| {
+    StagedWrite::new(file, bytes)?.commit()
+}
+
+/// A private, flushed replacement. Dropping it without committing preserves the
+/// original. Rotation can prepare its startup credential before changing the vault.
+#[derive(Debug)]
+pub struct StagedWrite {
+    target: PathBuf,
+    temporary: PathBuf,
+    file: File,
+    installed: bool,
+}
+
+impl StagedWrite {
+    pub fn new(file: &Path, bytes: &[u8]) -> Result<Self> {
+        regular_file(file, true, u64::MAX)?;
+        let dir = file.parent().unwrap_or(Path::new("."));
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+        let tmp = dir.join(format!(".{name}.{}", hex(&random_array::<12>())));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         opts.mode(0o600);
-        let mut f = opts
+        let file_handle = opts
             .open(&tmp)
             .map_err(Error::io("cannot create a temporary file"))?;
-        f.write_all(bytes)
+        let mut staged = Self {
+            target: file.to_owned(),
+            temporary: tmp,
+            file: file_handle,
+            installed: false,
+        };
+        staged
+            .file
+            .write_all(bytes)
             .map_err(Error::io("cannot write the vault"))?;
-        f.sync_all()
+        staged
+            .file
+            .sync_all()
             .map_err(Error::io("cannot flush the vault to disk"))?;
-        drop(f);
-        regular_file(file, true, u64::MAX)?;
-        fs::rename(&tmp, file).map_err(Error::io("cannot replace the vault file"))?;
-        sync_dir(dir).map_err(|e| match e {
+        Ok(staged)
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        // A password derivation may have taken place since staging. Never
+        // publish a different file, or one that is no longer private.
+        #[cfg(unix)]
+        {
+            let held = self
+                .file
+                .metadata()
+                .map_err(Error::io("cannot inspect the staged file"))?;
+            let named = fs::symlink_metadata(&self.temporary)
+                .map_err(Error::io("cannot find the staged file"))?;
+            if held.dev() != named.dev()
+                || held.ino() != named.ino()
+                || held.nlink() != 1
+                || held.uid() != crate::session::euid()
+                || held.mode() & 0o7777 != 0o600
+            {
+                return Err(Error::invalid("The staged file changed or is not private"));
+            }
+        }
+        regular_file(&self.target, true, u64::MAX)?;
+        fs::rename(&self.temporary, &self.target)
+            .map_err(Error::io("cannot replace the vault file"))?;
+        self.installed = true;
+        sync_dir(self.target.parent().unwrap_or(Path::new("."))).map_err(|e| match e {
             Error::Io { source, .. } => Error::Unconfirmed(source),
             other => other,
         })
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
     }
-    result
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.installed {
+            let _ = fs::remove_file(&self.temporary);
+        }
+    }
 }
 
 /// Flushes a directory, so a file just created or renamed in it survives a power loss. File
@@ -333,6 +417,29 @@ mod tests {
             1,
             "no temporary files left"
         );
+    }
+
+    #[test]
+    fn staged_changes_are_private_and_discarded_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("credential");
+        atomic_write(&target, b"old").unwrap();
+        let stage = || StagedWrite::new(&target, b"new").unwrap();
+        drop(stage());
+        assert!(fs::read(&target).unwrap() == b"old");
+        let pending = stage();
+        fs::set_permissions(&pending.temporary, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(pending.commit().is_err());
+        let pending = stage();
+        fs::remove_file(&pending.temporary).unwrap();
+        atomic_write(&pending.temporary, b"other").unwrap();
+        assert!(pending.commit().is_err());
+        let pending = stage();
+        let other = dir.path().join("link");
+        fs::hard_link(&target, &other).unwrap();
+        assert!(pending.commit().is_err());
+        assert!(fs::read(&target).unwrap() == b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

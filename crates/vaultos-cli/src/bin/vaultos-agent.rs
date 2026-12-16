@@ -1,7 +1,6 @@
 //! `vaultos-agent`: ask for enrollment, then make requests to `vaultosd` with the
-//! agent token. Values are never printed. `exec` runs a command here with a project's values
-//! in its environment only (no file is left), `run` has the owner run an allowed command with
-//! them, and both mask them in the command's output.
+//! agent token. `exec` runs locally with approved values in the environment or explicit
+//! key files. `run` has the owner start an allowed command. Both mask command output.
 
 use clap::error::ErrorKind;
 use clap::{Parser, Subcommand, ValueEnum};
@@ -67,23 +66,23 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         text: Vec<String>,
     },
-    /// Run COMMAND here with approved keys in its environment only; nothing is written to
-    /// disk unless --file asks for a key file, which is removed when COMMAND ends (inject scope)
+    /// Run COMMAND here with approved keys via a one-use local socket (inject scope).
+    /// Only --file writes a secret file. Output masks values under 4 bytes as whole tokens.
     Exec {
         project: String,
-        /// Only these keys (comma-separated)
+        /// Require these approved keys (comma-separated). Missing keys stop the command
         #[arg(long, value_name = "A,B")]
         keys: Option<String>,
-        /// Give KEY to COMMAND as a private file in the VaultOS secrets folder instead of as a
-        /// variable, with VAR (default KEY_FILE) set to its path; repeatable
+        /// Give KEY as a 0600 file in the VaultOS secrets folder, removed on exit.
+        /// Sets VAR (default KEY_FILE) to its path. Repeat for more files
         #[arg(long = "file", value_name = "KEY[=VAR]")]
         files: Vec<String>,
         /// The command and its arguments, after --
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// Write approved keys into FILE (merges by default). Prefer `exec`, which writes no file;
-    /// --temp writes to the VaultOS secrets folder and removes the file after a few minutes
+    /// Write approved keys into FILE (merges by default). Use exec for environment variables
+    /// or --temp for a file in the VaultOS secrets folder that expires
     Inject {
         project: String,
         #[arg(required_unless_present = "temp", conflicts_with = "temp")]
@@ -95,7 +94,7 @@ enum Command {
         #[arg(long, value_name = "MINUTES", default_value_t = 10, requires = "temp",
               value_parser = clap::value_parser!(u64).range(1..=60))]
         ttl_minutes: u64,
-        /// Only these keys (comma-separated)
+        /// Require these approved keys (comma-separated). Missing keys leave the file unchanged
         #[arg(long, value_name = "A,B")]
         keys: Option<String>,
         #[arg(long, value_enum, default_value = "dotenv")]
@@ -131,7 +130,7 @@ enum Command {
     /// environment, and print its output with them masked (run scope)
     Run {
         project: String,
-        /// Only these keys (comma-separated)
+        /// Require these approved keys (comma-separated). The owner withholds values under 4 bytes
         #[arg(long, value_name = "A,B")]
         keys: Option<String>,
         /// Stop the command after this long (1 to 600)
@@ -318,7 +317,7 @@ fn run(command: Command, client: &Client) -> Result<()> {
             if let Some(short) = r["tooShortToMask"].as_array().filter(|h| !h.is_empty()) {
                 let names: Vec<&str> = short.iter().filter_map(Value::as_str).collect();
                 eprintln!(
-                    "vaultos-agent: left out keys too short to mask (under 4 characters): {}",
+                    "vaultos-agent: owner withheld keys under 4 bytes: {}",
                     names.join(", ")
                 );
             }

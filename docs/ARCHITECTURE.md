@@ -27,13 +27,23 @@ Coding client → vaultos-mcp      Shell agent → vaultos-agent      Browser ex
 | `vaultos-sync` | Sync format 3: `scope.rs` verifies membership, rotates ciphertext and migrates repositories. `lib.rs` encrypts, signs, verifies and merges. `git.rs` runs Git with argument arrays, disabled hooks and known paths only |
 | `vaultos-desktop` (`VaultOS`) | The Tauri v2 app (below) |
 
+For local `vaultos-agent exec`, `POST /inject/exec` checks the agent's inject
+scope, project and key approvals. `server/exec.rs` returns metadata and sends
+the values on a one-use Unix socket beside the owner socket. Only the original
+user and process can collect them, and a lock cancels a pending handoff.
+`vaultos-cli/src/exec.rs` launches the command and masks its output. Only
+`--file` creates secret files. Both ends guard that directory so a dropped
+connection also releases it.
+
 The [headless Linux service](LINUX-SERVER.md) runs `vaultosd` directly. It starts
 locked by default. With unattended unlock enabled, `unlock.rs` checks for
 manual locks before reading the startup credential. The owner verifies the
 master password and any Secret Key on each `POST /human/admin`. Desktop
 enrollment uses a separate review route. `vaultos sync now` asks the owner
 for one round. Other CLI sync commands, including device scoping and migration,
-take the owner lock and open the vault directly.
+take the owner lock and open the vault directly. For password rotation, the
+CLI stages a replacement for the managed credential, using the startup reader's
+file checks, and installs it after the new vault is in place.
 
 ## Desktop
 

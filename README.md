@@ -52,10 +52,10 @@ Once you run `vaultos start` and `vaultos unlock`, you can add keys and change g
 vaultos projects
 vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
 vaultos keys "Example App"              # metadata only
-vaultos agents grant NAME --projects "Example App"
+vaultos agents grant NAME --add-project "Example App"
 ```
 
-`--projects` replaces that agent's project list. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+Repeat `--add-project` or `--remove-project` to edit individual grants. `--projects` replaces the entire list. Each change prints the resulting projects. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
 
 ### Secrets for programs and SSH
 

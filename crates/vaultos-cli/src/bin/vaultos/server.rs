@@ -4,7 +4,7 @@ use clap::Subcommand;
 use std::fs;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use vaultos_core::{fs_safe, SecretString};
+use vaultos_core::{fs_safe, session, SecretString};
 
 const DROP_IN: &str = "50-vaultos-auto-unlock.conf";
 const ENCRYPTED: &str = "vaultos-password.cred";
@@ -69,7 +69,6 @@ fn encrypt(password: &SecretString) -> Result<Vec<u8>> {
 
 fn verified_password(ctx: &Ctx) -> Result<SecretString> {
     let mut store = ctx.store()?;
-    let _owner = ctx.own()?;
     if store.secret_key_id()?.is_some() {
         return Err(Fail::new(
             "Unattended unlock requires a password-only vault",
@@ -82,6 +81,13 @@ fn verified_password(ctx: &Ctx) -> Result<SecretString> {
         let line = input.strip_suffix('\n').unwrap_or(&input);
         SecretString::new(line.strip_suffix('\r').unwrap_or(line))
     };
+    check_line(&password)?;
+    store.unlock(&password, None)?;
+    store.lock();
+    Ok(password)
+}
+
+fn check_line(password: &SecretString) -> Result<()> {
     if password.is_empty()
         || password.len() > 8192
         || password.expose().contains(['\n', '\r', '\0'])
@@ -90,9 +96,7 @@ fn verified_password(ctx: &Ctx) -> Result<SecretString> {
             "Expected one nonempty password line (8192 bytes maximum)",
         ));
     }
-    store.unlock(&password, None)?;
-    store.lock();
-    Ok(password)
+    Ok(())
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -107,83 +111,249 @@ fn remove(path: &Path) -> Result<()> {
     }
 }
 
-pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()> {
-    let config = config_home()?;
-    let user = config.join("systemd/user");
-    let overrides = user.join("vaultosd.service.d");
-    let drop_in = overrides.join(DROP_IN);
-    let secrets = config.join("vaultos-headless");
-    let plaintext = secrets.join(PLAINTEXT);
-    let encrypted = secrets.join(ENCRYPTED);
+#[derive(Clone, Copy)]
+enum Method {
+    Systemd,
+    Plaintext,
+}
 
-    if overrides.is_symlink() || secrets.is_symlink() {
-        return Err(Fail::new("Refusing a symlinked auto-unlock directory"));
-    }
-    if matches!(command, AutoUnlock::Status) {
-        if fs_safe::regular_file(&drop_in, true, 16384)?.is_none() {
-            return say("disabled");
+impl Method {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Systemd => ENCRYPTED,
+            Self::Plaintext => PLAINTEXT,
         }
-        let unit = fs::read_to_string(drop_in)
-            .map_err(|_| Fail::new("Cannot read the auto-unlock drop-in"))?;
-        return if unit.contains("--unlock-credential ") && encrypted.is_file() {
-            say("enabled (systemd user credential)")
-        } else if unit.contains("--unlock-password-file ") && plaintext.is_file() {
-            say("enabled (plaintext file)")
-        } else {
-            Err(Fail::new("Incomplete auto-unlock configuration"))
-        };
     }
 
-    fs_safe::private_dir(&secrets)?;
-    let _lock = fs_safe::claim(&secrets, "configure.lock")?;
-    if let AutoUnlock::Enable { plaintext_file } = command {
-        // Reuse the installed executable path, including a custom --prefix.
-        let unit = fs::read_to_string(user.join("vaultosd.service"))
+    fn enable(self) -> &'static str {
+        match self {
+            Self::Systemd => "vaultos server auto-unlock enable",
+            Self::Plaintext => "vaultos server auto-unlock enable --plaintext-file",
+        }
+    }
+
+    fn drop_in(self, start: &str) -> String {
+        let options = match self {
+            Self::Plaintext => format!("{start} --unlock-password-file \"%E/vaultos-headless/{PLAINTEXT}\""),
+            Self::Systemd => format!(
+                "LoadCredentialEncrypted=vaultos-password:%E/vaultos-headless/{ENCRYPTED}\n{start} --unlock-credential vaultos-password"
+            ),
+        };
+        format!("[Service]\nExecStart=\n{options}\n")
+    }
+
+    fn stage(self, file: &Path, password: &SecretString) -> Result<fs_safe::StagedWrite> {
+        check_line(password)?;
+        let encrypted;
+        let bytes = match self {
+            Self::Plaintext => password.expose().as_bytes(),
+            Self::Systemd => {
+                encrypted = encrypt(password)?;
+                &encrypted
+            }
+        };
+        Ok(fs_safe::StagedWrite::new(file, bytes)?)
+    }
+}
+
+struct Config {
+    unit: PathBuf,
+    overrides: PathBuf,
+    secrets: PathBuf,
+}
+
+impl Config {
+    fn new() -> Result<Self> {
+        let config = config_home()?;
+        let user = config.join("systemd/user");
+        let overrides = user.join("vaultosd.service.d");
+        let secrets = config.join("vaultos-headless");
+        if overrides.is_symlink() || secrets.is_symlink() {
+            return Err(Fail::new("Refusing a symlinked auto-unlock directory"));
+        }
+        Ok(Self {
+            unit: user.join("vaultosd.service"),
+            overrides,
+            secrets,
+        })
+    }
+
+    /// Use only the managed unit for this vault, including custom prefixes.
+    fn start(&self, ctx: &Ctx) -> Result<Option<String>> {
+        let bytes = fs_safe::read_regular(&self.unit, 16384)
             .map_err(|_| Fail::new("Install the headless vaultosd.service first"))?;
+        let unit = std::str::from_utf8(&bytes).map_err(|_| Fail::new("Invalid headless unit"))?;
         let start = unit
             .lines()
             .find(|l| l.starts_with("ExecStart="))
             .filter(|_| unit.starts_with("# VaultOS headless: "))
             .ok_or_else(|| Fail::new("Expected the VaultOS headless user unit"))?;
-        let data = format!(
-            "Environment=\"VAULTOS_DATA_DIR={}\"",
-            ctx.data_dir.display()
-        );
-        if !unit.lines().any(|line| line == data) {
+        let mut paths = unit.lines().filter_map(|line| {
+            line.strip_prefix("Environment=\"VAULTOS_DATA_DIR=")?
+                .strip_suffix('"')
+        });
+        let data = paths
+            .next()
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && paths.next().is_none())
+            .ok_or_else(|| Fail::new("Expected one absolute vault path in the headless unit"))?;
+        let same = data == ctx.data_dir
+            || fs::canonicalize(data)
+                .is_ok_and(|p| fs::canonicalize(&ctx.data_dir).is_ok_and(|current| current == p));
+        Ok(same.then(|| start.to_owned()))
+    }
+
+    fn method(&self, start: &str) -> Result<Method> {
+        let unit = fs_safe::read_regular(&self.overrides.join(DROP_IN), 16384)?;
+        [Method::Systemd, Method::Plaintext]
+            .into_iter()
+            .find(|m| m.drop_in(start).as_bytes() == unit)
+            .ok_or_else(|| Fail::new("Unrecognized auto-unlock drop-in"))
+    }
+}
+
+/// The owner lock excludes a restart, and configure.lock excludes a concurrent
+/// enable or disable. Prepare and flush the credential before changing the vault.
+pub(super) struct Rotation {
+    _lock: fs_safe::LockFile,
+    method: Method,
+    file: PathBuf,
+    staged: fs_safe::StagedWrite,
+}
+
+pub(super) fn prepare_rotation(
+    ctx: &Ctx,
+    next: &SecretString,
+    has_key: bool,
+) -> Result<Option<Rotation>> {
+    let configured = || -> Result<_> {
+        let config = Config::new()?;
+        if fs_safe::regular_file(&config.overrides.join(DROP_IN), true, 16384)?.is_none() {
+            return Ok(None);
+        }
+        let Some(start) = config.start(ctx)? else {
+            return Ok(None); // A service for a different vault.
+        };
+        if has_key {
+            return Err(Fail::new("Unattended unlock requires a password-only vault. Run `vaultos server auto-unlock disable` before rotating"));
+        }
+        if !session::private_to_us(&config.secrets) {
             return Err(Fail::new(
-                "The installed unit uses a different vault directory",
+                "Expected a private, user-owned auto-unlock directory",
             ));
         }
-        fs_safe::private_dir(&overrides)?;
+        let lock = fs_safe::claim(&config.secrets, "configure.lock")?;
+        let method = config.method(&start)?;
+        Ok(Some((lock, method, config.secrets.join(method.file()))))
+    };
+    let Some((lock, method, file)) = configured().map_err(|e| Fail::new(format!(
+        "Password unchanged. {}. Check the configuration with `vaultos server auto-unlock status`, correct it and retry `vaultos rotate-password`.",
+        e.message
+    )))? else {
+        return Ok(None);
+    };
+    let stage = || {
+        fs_safe::open_unlock_file(&file, false)?;
+        method.stage(&file, next)
+    };
+    let staged = stage().map_err(|e| Fail::new(format!(
+        "Password unchanged. {}. Fix the credential, then run `{}` with the current password and retry `vaultos rotate-password`.",
+        e.message, method.enable()
+    )))?;
+    Ok(Some(Rotation {
+        _lock: lock,
+        method,
+        file,
+        staged,
+    }))
+}
+
+impl Rotation {
+    pub(super) fn commit(self) -> Result<()> {
+        // Recheck the live file after the potentially slow password derivation.
+        fs_safe::open_unlock_file(&self.file, false).and_then(|_| self.staged.commit())
+            .map_err(|e| Fail::new(format!(
+                "The vault now uses the new password. Auto-unlock could not be confirmed ({e}). Run `{}` with the new password, then `systemctl --user daemon-reload` and `systemctl --user restart vaultosd.service`.",
+                self.method.enable()
+            )))
+    }
+}
+
+pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()> {
+    let config = Config::new()?;
+    let drop_in = config.overrides.join(DROP_IN);
+    let start = || {
+        config
+            .start(ctx)?
+            .ok_or_else(|| Fail::new("The installed unit uses a different vault directory"))
+    };
+    if matches!(command, AutoUnlock::Status) {
+        if fs_safe::regular_file(&drop_in, true, 16384)?.is_none() {
+            return say("disabled");
+        }
+        let method = config.method(&start()?)?;
+        fs_safe::open_unlock_file(&config.secrets.join(method.file()), false)?;
+        return say(match method {
+            Method::Systemd => "enabled (systemd user credential)",
+            Method::Plaintext => "enabled (plaintext file)",
+        });
+    }
+
+    fs_safe::private_dir(&config.secrets)?;
+    let _lock = fs_safe::claim(&config.secrets, "configure.lock")?;
+    if let AutoUnlock::Enable { plaintext_file } = command {
+        let start = start()?;
+        fs_safe::private_dir(&config.overrides)?;
+        let _owner = ctx.own()?;
         let password = verified_password(ctx)?;
-        let (file, obsolete, options) = if plaintext_file {
-            fs_safe::atomic_write(&plaintext, password.expose().as_bytes())?;
-            (
-                &plaintext,
-                &encrypted,
-                format!("{start} --unlock-password-file \"%E/vaultos-headless/{PLAINTEXT}\""),
-            )
+        let (method, obsolete) = if plaintext_file {
+            (Method::Plaintext, ENCRYPTED)
         } else {
-            fs_safe::atomic_write(&encrypted, &encrypt(&password)?)?;
-            let load =
-                format!("LoadCredentialEncrypted=vaultos-password:%E/vaultos-headless/{ENCRYPTED}");
-            (
-                &encrypted,
-                &plaintext,
-                format!("{load}\n{start} --unlock-credential vaultos-password"),
-            )
+            (Method::Systemd, PLAINTEXT)
         };
+        let file = config.secrets.join(method.file());
+        method.stage(&file, &password)?.commit()?;
         drop(password);
-        let contents = format!("[Service]\nExecStart=\n{options}\n");
-        if let Err(e) = fs_safe::atomic_write(&drop_in, contents.as_bytes()) {
-            remove(file)?;
+        if let Err(e) = fs_safe::atomic_write(&drop_in, method.drop_in(&start).as_bytes()) {
+            remove(&file)?;
             return Err(e.into());
         }
-        remove(obsolete)?;
+        remove(&config.secrets.join(obsolete))?;
     } else {
         remove(&drop_in)?;
-        remove(&plaintext)?;
-        remove(&encrypted)?;
+        remove(&config.secrets.join(PLAINTEXT))?;
+        remove(&config.secrets.join(ENCRYPTED))?;
     }
     say("Apply with systemctl --user daemon-reload and systemctl --user restart vaultosd.service")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_late_credential_failure_explains_which_password_and_method_to_use() -> std::io::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        for method in [Method::Systemd, Method::Plaintext] {
+            let file = dir.path().join(method.file());
+            fs_safe::atomic_write(&file, b"before").expect("original");
+            let update = Rotation {
+                _lock: fs_safe::claim(dir.path(), "configure.lock").expect("config lock"),
+                method,
+                staged: fs_safe::StagedWrite::new(&file, b"after").expect("staged"),
+                file: file.clone(),
+            };
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+            let error = update.commit().expect_err("refuse changed permissions");
+            assert!(error.message.contains("vault now uses the new password"));
+            assert!(error.message.contains(&format!("`{}`", method.enable())));
+            assert!(error
+                .message
+                .contains("systemctl --user restart vaultosd.service"));
+            assert!(fs::read(&file)? == b"before");
+        }
+        Ok(())
+    }
 }

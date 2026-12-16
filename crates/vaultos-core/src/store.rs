@@ -387,7 +387,7 @@ impl State {
             .items
             .iter()
             .position(|i| i.meta.key == key_or_id || i.id == key_or_id)
-            .ok_or_else(|| Error::not_found("secret not found"))
+            .ok_or_else(|| Error::missing_key(key_or_id))
     }
 
     fn tombstone(&mut self, reference: String, actor: &str, label: Map<String, Value>) {
@@ -1240,6 +1240,23 @@ impl Store {
             .map(|i| (st.projects[i].id.clone(), st.projects[i].meta.name.clone())))
     }
 
+    /// Names in grant order. A wildcard includes every current project.
+    pub(crate) fn grant_project_names(&self, ids: &[String], all: bool) -> Result<Vec<&str>> {
+        let projects = &self.state()?.projects;
+        if all {
+            return Ok(projects.iter().map(|p| p.meta.name.as_str()).collect());
+        }
+        Ok(ids
+            .iter()
+            .filter_map(|id| {
+                projects
+                    .iter()
+                    .find(|p| p.id == *id)
+                    .map(|p| p.meta.name.as_str())
+            })
+            .collect())
+    }
+
     /// One item's metadata, by key or id.
     pub fn find_item(&self, project: &str, key_or_id: &str) -> Result<Option<ItemSummary>> {
         let st = self.state()?;
@@ -1331,29 +1348,11 @@ impl Store {
         if resolved.starts_with(&self.data_dir) {
             return Err(Error::invalid("Cannot export over vault data"));
         }
-        let (pname, pairs, held) = {
-            let st = self.state()?;
-            let k = &self.open()?.keys;
-            let p = &st.projects[st.project(project)?];
-            let with_value = p
-                .items
-                .iter()
-                .filter(|i| i.meta.has_value && !i.meta.archived && i.meta.trashed_at.is_empty());
-            let held: Vec<String> = with_value
-                .clone()
-                .filter(|i| !i.meta.inject_approved)
-                .map(|i| i.meta.key.clone())
-                .collect();
-            let mut pairs = Vec::new();
-            for i in with_value.filter(|i| i.meta.inject_approved) {
-                if keys.is_some_and(|ks| !ks.contains(&i.meta.key)) {
-                    continue;
-                }
-                let secret = k.open_secret(p, i)?;
-                pairs.push((i.meta.key.clone(), Zeroizing::new(secret.value.clone())));
-            }
-            (p.meta.name.clone(), pairs, held)
-        };
+        let EnvValues {
+            project: pname,
+            pairs,
+            held_for_approval: held,
+        } = self.approved_values(project, keys)?;
         let shown = target.to_string_lossy().into_owned();
         self.audit(
             "inject",
@@ -1547,7 +1546,7 @@ impl Store {
             let pi = st.project(project)?;
             let i = &st.projects[pi].items[st.item(pi, key)?];
             if !i.meta.shown_to(actor) {
-                return Err(Error::not_found("secret not found"));
+                return Err(Error::missing_key(key));
             }
             can_delete(&i.meta, actor)?;
         }
@@ -1772,7 +1771,7 @@ impl Store {
             let p = &st.projects[pi];
             let i = &p.items[ii];
             if !i.meta.shown_to(actor) && is_agent(actor) {
-                return Err(Error::not_found("secret not found"));
+                return Err(Error::missing_key(key));
             }
             let secret = keys.open_secret(p, i)?;
             // Concealed and one-time code fields are the human's.

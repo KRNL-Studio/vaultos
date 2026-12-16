@@ -1,15 +1,27 @@
 //! Masks secret values in a stream of output, as `vaultos run` and `run_with_secrets` print
 //! a program's output. A value split across two reads is still masked: the end of a read
 //! that could begin a value is held until the next one shows it is not. A value already
-//! complete is masked at once, even while a longer one could still follow it.
+//! complete is masked at once, except when a short value needs a closing token boundary.
 
 use zeroize::Zeroizing;
 
 pub const MASK: &[u8] = b"<concealed by VaultOS>";
 
-/// Values shorter than this are not masked: they would hide ordinary output.
+/// Below this many bytes, mask whole tokens only. The owner's restricted run scope
+/// still withholds these values since it cannot rely on token boundaries.
 pub const MIN_LEN: usize = 4;
 
+/// Masking a single space or line break would make terminal output unreadable.
+pub fn maskable(value: &str) -> bool {
+    value.len() >= MIN_LEN || !value.trim().is_empty()
+}
+
+// Keep identifiers (including UTF-8 text) intact when looking for short values.
+fn word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+#[derive(Clone)]
 pub struct Masker {
     /// Longest first, so a value that contains another is masked whole.
     needles: Vec<Zeroizing<Vec<u8>>>,
@@ -17,6 +29,8 @@ pub struct Masker {
     /// The mask for a value at the start of `pending` is already out; held because a longer
     /// value could still begin there, which would be masked the same way.
     masked: bool,
+    /// Whether the byte immediately before `pending` belongs to a word.
+    after_word: bool,
 }
 
 impl std::fmt::Debug for Masker {
@@ -31,7 +45,7 @@ impl Masker {
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Masker {
         let mut needles: Vec<Zeroizing<Vec<u8>>> = values
             .into_iter()
-            .filter(|v| v.len() >= MIN_LEN)
+            .filter(|v| maskable(v))
             .map(|v| Zeroizing::new(v.as_bytes().to_vec()))
             .collect();
         needles.sort_by(|a, b| {
@@ -44,6 +58,7 @@ impl Masker {
             needles,
             pending: Zeroizing::new(Vec::new()),
             masked: false,
+            after_word: false,
         }
     }
 
@@ -69,29 +84,49 @@ impl Masker {
         let mut masked = false;
         while i < buf.len() {
             let rest = &buf[i..];
-            // The longest value complete here: the list is longest first.
-            let found = self.needles.iter().find(|n| rest.starts_with(n.as_slice()));
+            // A match can be complete even if an earlier (longer) candidate needs
+            // more input. Short matches also need to see the byte on their right.
+            let mut hold = false;
+            let mut found = None;
+            for n in &self.needles {
+                let short = n.len() < MIN_LEN;
+                if short && self.after_word {
+                    continue;
+                }
+                if rest.len() < n.len() {
+                    hold |= !last && n.starts_with(rest);
+                } else if rest.starts_with(n.as_slice()) {
+                    if short {
+                        match rest.get(n.len()) {
+                            None if !last => {
+                                hold = true;
+                                continue;
+                            }
+                            Some(&b) if word(b) => continue,
+                            _ => {}
+                        }
+                    }
+                    found = Some(n.len());
+                    break;
+                }
+            }
             if found.is_some() && !(i == 0 && self.masked) {
                 out.extend_from_slice(MASK);
             }
             // Hold while a longer value could still begin here, so the longest one is masked
             // however the output was cut into reads.
-            if !last
-                && self
-                    .needles
-                    .iter()
-                    .any(|n| n.len() > rest.len() && n.starts_with(rest))
-            {
+            if hold {
                 masked = found.is_some();
                 break;
             }
             match found {
-                Some(n) => i += n.len(),
+                Some(len) => i += len,
                 None => {
                     out.push(buf[i]);
                     i += 1;
                 }
             }
+            self.after_word = word(buf[i - 1]);
         }
         let held = Zeroizing::new(self.pending[i..].to_vec());
         self.pending = held;
@@ -131,11 +166,32 @@ mod tests {
             run(&["synthetic-secret"], &["ends with synth"]),
             "ends with synth"
         );
-        assert_eq!(run(&["abc"], &["abc"]), "abc", "too short to mask");
+        assert_eq!(run(&["abc"], &["abc"]), m);
         assert_eq!(
             run(&["secret", "secret-longer"], &["a secret-longer b secret"]),
             format!("a {m} b {m}")
         );
+    }
+
+    #[test]
+    fn short_tokens_need_both_boundaries_even_across_reads() {
+        let m = "<concealed by VaultOS>";
+        let values = ["x", "42", "abc", "é", "abc-long", "abcde"];
+        let text = "x: 42,'abc' é\nextra x2 _x 421 prefix42 abc_ élan abc-long abcde! abc";
+        let expected =
+            format!("{m}: {m},'{m}' {m}\nextra x2 _x 421 prefix42 abc_ élan {m} {m}! {m}");
+        for step in 1..=text.len() {
+            let mut masker = Masker::new(values);
+            let mut out = Vec::new();
+            for chunk in text.as_bytes().chunks(step) {
+                out.extend(masker.push(chunk));
+            }
+            out.extend(masker.finish());
+            assert!(out == expected.as_bytes(), "chunk size {step}");
+        }
+        assert_eq!(run(&["", " ", "\n"], &["a b\n"]), "a b\n");
+        assert_eq!(run(&["ab", "ab!"], &["ab!", "c"]), format!("{m}!c"));
+        assert_eq!(run(&["ab", "ab!"], &["ab!", " "]), format!("{m} "));
     }
 
     #[test]

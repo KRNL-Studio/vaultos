@@ -167,7 +167,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional subset of key names to write. Omit to write all."
+          "description": "Optional list of required keys. A missing or unapproved key fails the request before writing. Omit for all approved keys."
         },
         "merge": {
           "type": "boolean",
@@ -182,7 +182,7 @@
   },
   {
     "name": "run_with_secrets",
-    "description": "Run a command with an approved project's values in its environment, without writing a file or seeing a value. Requires run scope, and the command must start with one the human allowed for this agent (see whoami runCommands). Runs in cwd, inside an approved folder, with no stdin; the values are masked in the returned stdout and stderr. Keys awaiting approval are left out and listed in heldForApproval; values under 4 characters cannot be masked, so they are left out and listed in tooShortToMask. The program is looked up only in PATH folders outside temporary, shared and agent folders. Do not try to print values to get around masking.",
+    "description": "Run a command with an approved project's values in its environment, without writing a file or seeing a value. Requires run scope, and the command must start with one the human allowed for this agent (see whoami runCommands). Runs in cwd, inside an approved folder, with no stdin; the values are masked in the returned stdout and stderr. With keys omitted, pending keys are left out and listed in heldForApproval. The owner always withholds values under 4 bytes and lists their names in tooShortToMask because short values may occur inside other words. The program is looked up only in PATH folders outside temporary, shared and agent folders. Do not try to print values to get around masking.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -205,7 +205,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional subset of key names to give the command. Omit to give all approved keys."
+          "description": "Optional list of required keys. A missing or unapproved key prevents command startup. Omit for all approved keys. The short-value restriction still applies."
         },
         "timeout_seconds": {
           "type": "integer",

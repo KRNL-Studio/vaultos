@@ -22,7 +22,7 @@ use vaultos_cli::{
     Fail, Result,
 };
 use vaultos_client::Client;
-use vaultos_core::admin::{Admin, Request as AdminRequest};
+use vaultos_core::admin::{Admin, ProjectChange, Request as AdminRequest};
 use vaultos_core::agents::Selection;
 use vaultos_core::fs_safe::{self, LockFile};
 use vaultos_core::model::HUMAN;
@@ -84,7 +84,7 @@ enum Command {
         /// Stable machine-readable summary instead of the detailed local report
         #[arg(long)]
         json: bool,
-        /// Exit 0 healthy, 3 stopped, 4 locked, 6 sync failing. Silent unless --json
+        /// Exit 0 healthy, 3 stopped, 4 locked, 5 sync off, 6 sync failing
         #[arg(long)]
         check: bool,
         /// Notify VAULTOS_ALERT_URL on state changes only (for the health timer)
@@ -127,6 +127,9 @@ enum Command {
         file: PathBuf,
         #[arg(default_value = "dotenv", value_parser = ["dotenv", "json", "shell"])]
         format: String,
+        /// Require these approved keys (comma-separated or repeated)
+        #[arg(long, value_name = "KEYS")]
+        keys: Option<Vec<String>>,
     },
     /// Import a 1Password .1pux, Bitwarden .json or CSV export (an absolute path) into a
     /// project, creating it if needed. Attachments and passkeys are not imported
@@ -168,16 +171,15 @@ enum Command {
         #[arg(long)]
         names: bool,
     },
-    /// Run a command with secrets in its environment: a project's values, env files whose
-    /// values are vault:// references, and variables set to references. Their values are
-    /// masked in its output
+    /// Run with a project's approved values and vault:// references from the environment
+    /// or env files. Output masking covers values under 4 bytes as whole tokens only
     Run {
         /// Give the command this project's values (keys awaiting approval are left out)
         #[arg(long)]
         project: Option<String>,
-        /// Only these keys of --project (comma-separated or repeated)
+        /// Require these approved keys of --project (comma-separated or repeated)
         #[arg(long, requires = "project", value_name = "KEYS")]
-        keys: Vec<String>,
+        keys: Option<Vec<String>>,
         /// A dotenv file whose values may be vault:// references (repeatable)
         #[arg(long, value_name = "PATH")]
         env_file: Vec<PathBuf>,
@@ -214,7 +216,7 @@ enum Command {
     /// The approval relay's token
     #[command(subcommand)]
     Approver(ApproverCommand),
-    /// Change the master password
+    /// Change the master password and refresh this vault's managed Linux auto-unlock credential
     RotatePassword,
     /// Add, replace or remove the vault's Secret Key
     #[command(subcommand)]
@@ -375,8 +377,14 @@ enum AgentsCommand {
         scopes: Option<String>,
         #[command(flatten)]
         access: Access,
+        /// Add one project by name or ID, keeping the others (repeatable)
+        #[arg(long = "add-project", value_name = "P", conflicts_with_all = ["projects", "all_projects", "no_projects"])]
+        add_projects: Vec<String>,
+        /// Remove one project by name or ID, keeping the others (repeatable)
+        #[arg(long = "remove-project", value_name = "P", conflicts_with_all = ["projects", "all_projects", "no_projects"])]
+        remove_projects: Vec<String>,
         /// Remove every project grant
-        #[arg(long)]
+        #[arg(long, conflicts_with = "projects")]
         no_projects: bool,
         /// Remove every folder grant
         #[arg(long)]
@@ -1031,13 +1039,31 @@ impl Ctx {
         }
         let secret_key = self.secret_key(&store)?;
         store.unlock(&pw[0], secret_key.as_ref())?;
+        vaultos_core::validate::password(pw[1].expose())?;
+        #[cfg(target_os = "linux")]
+        let rotation = server::prepare_rotation(self, &pw[1], store.uses_secret_key()?)?;
         let changed = store.change_password(&pw[0], &pw[1], secret_key.as_ref());
+        // An unconfirmed directory flush still leaves the NEW vault in place.
+        #[cfg(target_os = "linux")]
+        let refreshed = match rotation {
+            Some(update) if matches!(&changed, Ok(()) | Err(Error::Unconfirmed(_))) => {
+                update.commit().map(|()| true)
+            }
+            _ => Ok(false),
+        };
         let audited = changed.is_ok() && audited(&mut store, "rotate_master_password");
         store.lock();
+        let note = "Unlock VaultOS again with the new password.";
+        #[cfg(target_os = "linux")]
+        let note = if refreshed? {
+            "Updated the saved auto-unlock credential. Start the service with `systemctl --user start vaultosd.service`."
+        } else {
+            note
+        };
         changed?;
         emit(&json!({
             "ok": true,
-            "note": "Unlock VaultOS again with the new password.",
+            "note": note,
             "warnings": warnings(audited),
         }))
     }
@@ -1061,18 +1087,28 @@ fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
             name,
             scopes,
             access,
+            add_projects,
+            remove_projects,
             no_projects,
             no_roots,
             run_commands,
             no_run_commands,
         } => {
             let scopes = scopes.map(|s| list(&[s]));
-            let projects = selection(
-                &access.projects,
-                access.all_projects,
-                no_projects,
-                "Use either --all-projects or --projects/--no-projects",
-            )?;
+            let projects = if add_projects.is_empty() && remove_projects.is_empty() {
+                selection(
+                    &access.projects,
+                    access.all_projects,
+                    no_projects,
+                    "Use either --all-projects or --projects/--no-projects",
+                )?
+                .map(ProjectChange::Replace)
+            } else {
+                Some(ProjectChange::Edit {
+                    add: add_projects,
+                    remove: remove_projects,
+                })
+            };
             let roots = selection(
                 &access.roots,
                 access.any_root,
@@ -1082,7 +1118,7 @@ fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
             let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
             if projects.is_none() && roots.is_none() && scopes.is_none() && commands.is_none() {
                 return Err(Fail::usage(
-                    "Specify --scopes, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
+                    "Specify --scopes, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
                 ));
             }
             ctx.admin(Admin::Grant {
@@ -1376,16 +1412,18 @@ fn run(cli: Cli) -> Result<()> {
             project,
             file,
             format,
+            keys,
         } => {
             if !file.is_absolute() {
                 return Err(Fail::usage("Specify an absolute file path"));
             }
             let format = vaultos_core::env::Format::parse(&format)?;
             let mut open = ctx.open()?;
+            let keys = keys.as_deref().map(list);
             emit(
                 &open
                     .store
-                    .inject(&project, &file, format, false, None, HUMAN)?,
+                    .inject(&project, &file, format, false, keys.as_deref(), HUMAN)?,
             )
         }
         Command::ImportItems { project, file } => {
@@ -1454,7 +1492,7 @@ fn run(cli: Cli) -> Result<()> {
             command,
         } => ctx.run_command(
             project.as_deref(),
-            &list(&keys),
+            keys.as_deref().map(list).as_deref(),
             &env_file,
             no_masking,
             command,
@@ -1974,7 +2012,7 @@ impl Ctx {
     fn run_command(
         &self,
         project: Option<&str>,
-        keys: &[String],
+        keys: Option<&[String]>,
         env_files: &[PathBuf],
         no_masking: bool,
         command: Vec<std::ffi::OsString>,
@@ -2015,7 +2053,6 @@ impl Ctx {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let refs: Vec<SecretRef> = named.iter().map(|(_, r)| r.clone()).collect();
-        let keys = (!keys.is_empty()).then_some(keys);
         let got = self.values(&refs, project.map(|p| (p, keys)), &format!("run {program}"))?;
         if !got.held.is_empty() {
             eprintln!(
