@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Sync format 3 adds per-project device lists. Projects default to all paired devices. Use `vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS` in the human CLI. Restrict Logins and other private projects before pairing a server. Previously shared data cannot be recalled. [Upgrade all clients and run `vaultos sync migrate` once](docs/SYNC.md#upgrade-from-sync-format-2) for an existing format 2 group.
+- Any owner device can pair or remove computers, assign roles and change a project's device list. Agent servers can sync their projects but cannot administer access. New projects still reach all devices by default.
+- `vaultos sync pair` and **Settings → Sync** compare codes and let you restrict private projects before a server receives its first data. Previously shared copies cannot be recalled.
+- With autosync enabled, verified pushes notify peers over Tailscale on UDP port 41739. The default polling interval is now 30 seconds.
+- [Upgrade every client before moving sync formats 2 or 3 to format 4](docs/SYNC.md#upgrade-from-sync-format-2-or-3). Run `vaultos sync migrate` on one trusted computer and confirm its code on each peer. Existing controllers become owners. With no controllers, only the migrating computer becomes an owner. All remaining devices start as agent servers.
 - The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
 
 - Agents: `vaultos-agent exec PROJECT [--keys A,B] -- COMMAND` runs a command with a project's approved values in its environment only, with the inject scope: no file is left behind and its output is masked. `--file KEY[=VAR]` gives a key to tools that only read files (an App Store Connect `.p8`) as a 0600 file whose path is in VAR, removed when the command ends.

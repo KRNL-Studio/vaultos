@@ -20,7 +20,7 @@ VaultOS is a local desktop vault with an MCP bridge. Organize credentials by pro
 - **Secrets for programs, not prompts.** `vault://` references with `vaultos read`, `render` and `run` (output masked); a `run` scope so an agent can start an allowed command with secrets it never sees; and `vaultos scan` to catch the vault's values in files, staged changes and Git history.
 - **SSH keys and commit signing.** An opt-in SSH agent serves your Ed25519 keys to ssh and Git, asking for Touch ID before each new program signs, and agents can ask for time-boxed access that you confirm.
 - **A full password manager too.** Logins, API keys, notes, SSH keys, databases, servers and certificates with tags, favorites and custom fields; one-time codes; a password and passphrase generator; a Trash and archive; per-item versions; encrypted attachments; Watchtower for weak, reused, old and expiring secrets with an opt-in breach check; and import from 1Password, Bitwarden and CSV.
-- **Optional encrypted sync.** Use a separate Git repository with age encryption, pinned peer signing identities, tamper checks, and explicit conflict acceptance.
+- **Optional encrypted sync.** [Pair computers and agent servers](docs/SYNC.md) through a private Git repository. Owners control project access. New projects sync to all devices by default. Autosync can receive Tailscale notifications.
 
 Injection reduces accidental disclosure in tool transcripts. **It does not stop an agent with filesystem or shell access from reading the resulting file.** VaultOS is not an operating-system sandbox or an enterprise access-control service. Read the [threat model](SECURITY.md) before deciding what to store.
 

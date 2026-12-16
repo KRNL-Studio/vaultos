@@ -147,28 +147,58 @@ the authenticator data followed by the SHA-256 of the client data. A test in
 with WebCrypto, and python-fido2's relying party server accepted a registration and an
 assertion during development.
 
-## Sync format 3
+## Sync format 4
 
-Each device keeps an age X25519 identity and an Ed25519 seed in the sealed vault metadata, and
-pins the other devices' public keys there. Every record and tombstone in the Git remote is
-age-encrypted to its project's pinned recipients (all by default); the plaintext is canonical JSON. Machine files
-(each device's id, label and public keys), `recipients.txt`, manifests and heartbeats are in the
-clear; machine files are trusted only after their fingerprints are compared out of band.
-Each push signs a manifest (Ed25519 over `"vaultos/v4/sync-manifest/3"` ‖ 0x00 ‖ canonical JSON
-naming every file and its hash) and a heartbeat (`"vaultos/v4/sync-heartbeat"` ‖ 0x00 ‖ …), and
-a pull verifies them against the pins before applying anything. Manifests sign ciphertext
-digests, so the remote learns no hash of a value; an older ciphertext restored from Git
-history is refused (`ROLLBACK`) once a manifest has seen the push that replaced it. The
-remote's host can withhold pushes, but not forge or alter one. The local `sync-index.json` keys
-record hashes with HMAC-SHA256 under HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`), so
-it holds no plain hash of a value. During migration, frozen format 2 manifests retain the old
-`vaultos/v4/sync-manifest` prefix. Format 3 entries include a project tag (SHA-256 of
-`project:<id>`) and the
-controller's last policy-change counter (zero before any policy). The controller must be
-a member. Its signed manifest defines the set, and peer manifests and the MACed index
-witness that policy. A changed set requires fresh age encryption of records and tombstones.
-See `crates/vaultos-sync/src/lib.rs`, `scope.rs` and
-[the sync guide](../SYNC.md).
+Each device keeps an age X25519 identity and an Ed25519 seed inside the
+sealed vault metadata. Sync signatures use Ed25519 over the UTF-8 context
+below, one zero byte and the canonical JSON of the signed object.
+
+| Object | Context |
+| --- | --- |
+| Device history record | `vaultos/v4/sync-devices/4` |
+| Joining device's public request | `vaultos/v4/sync-request/4` |
+| Manifest | `vaultos/v4/sync-manifest/4` |
+| Heartbeat | `vaultos/v4/sync-heartbeat` |
+
+`devices.json` contains signed records with `previous`, `by` and `change`.
+The first predecessor is empty. Each subsequent predecessor is the lowercase
+hex SHA-256 of the preceding canonical record, excluding its signature. The
+first hash identifies the group. A new group starts with one owner. Each
+other record must verify against an owner in the preceding state. A pair
+record binds the device id, label, both public keys and role. Later changes
+can update the role, remove the device or set a project list. The vault pins
+the group and the verified head at enrollment. The local index pins progress.
+
+The pairing code is the first 64 bits of SHA-256 of canonical JSON containing
+`group` and `identity` (id, label, signingPublicKey, agePublicKey), displayed
+as four hexadecimal groups. A migration code uses the first 64 bits of the
+signed initial record's hash. Both require comparison out of band. The
+migration verifies the previous trusted identities, preserves format 3
+controllers as owners and grants all other devices the agent-server role.
+Without controllers only the explicit migrator is an owner. Frozen format 2
+and 3 manifest digests keep their respective signature contexts
+`vaultos/v4/sync-manifest` and `vaultos/v4/sync-manifest/3`.
+
+Records and deletion markers are age files for the project's recipients.
+Manifests sign ciphertext digests, originating pushes, the device history
+head, project scopes and observed counters. The tag is SHA-256 of
+`project:<id>`. The epoch starts at zero and increases per policy change,
+continuing from any format 3 epoch. The `controller` field records the last
+author in format 4. Authority comes from the signed history. A pending rotation
+pins the old entry for each path. A disjoint transfer also binds prior holders
+to their next counters. Before re-encryption, the receiving device verifies
+the encrypted reference against the path and the signed project tag, just
+as it does on pull. A retired writer's entry needs a signed copy from a
+project recipient and a counter within the signed retirement bound.
+See [the sync guide](../SYNC.md#limit-a-server-to-one-project).
+
+The local `sync-index.json` keys record hashes with HMAC-SHA256 under
+HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`). The MAC over the
+canonical unsigned index uses the separate `vaultos/v4/sync-index/mac`
+context. Heartbeat addresses are public, signed hints. The single-byte
+UDP notification never substitutes for Git verification. See
+`crates/vaultos-sync/src/authority.rs`, `pairing.rs`, `scope.rs`, `lib.rs` and
+`nudge.rs`.
 
 ## Format v3 (read once, to upgrade)
 

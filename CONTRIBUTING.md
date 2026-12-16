@@ -13,7 +13,7 @@ VaultOS is a Rust workspace (`crates/`) with a Tauri desktop shell around the pa
 | `vaultos-client` | Finding the owner and the agent token for the CLIs and the bridge |
 | `vaultos-mcp` | The stdio MCP bridge |
 | `vaultos-cli` (`vaultos`, `vaultos-agent`) | The human CLI and the agent shell client |
-| `vaultos-sync` | Sync format 3 |
+| `vaultos-sync` | Sync format 4, signed device roles, project scopes and Tailscale notifications |
 | `vaultos-desktop` (`VaultOS`) | The Tauri app: windows, menu bar, Quick Access, keyring, Touch ID, export, service mode |
 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p vaultos-desktop --features ui-test --all-targets -- -D warnings` and `cargo test --workspace`: what CI runs on Linux and macOS. CI also runs `cargo deny check` (advisories, licences and sources; `deny.toml`).

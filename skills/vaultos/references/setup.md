@@ -69,7 +69,7 @@ exists.
 A vault created by VaultOS 0.2 or earlier opens only to be upgraded: the unlock
 screen offers **Upgrade this vault**. The upgrade is one-way and keeps a backup;
 never start it, or run `vaultos upgrade`, unless the human asked. Sync from 0.2
-does not carry over (see the [sync guide](../../../docs/SYNC.md)).
+does not carry over (see the [sync guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/SYNC.md)).
 
 ## Install on Linux
 
@@ -99,6 +99,15 @@ binary directory). Use the installed absolute `vaultos-mcp` path. The user
 units are initially inactive. Keep the same absolute test data override for
 the installer and clients. The human initializes a new vault before starting
 the owner and can enroll agents after unlocking it.
+
+Optional [encrypted sync](operations.md#optional-sync-and-removal) is a
+separate human decision. For a new server, the human uses a separate vault
+and `vaultos sync pair` to verify an existing owner. The owner compares the
+server's code, chooses **agent server** and reviews open projects before
+approving it. Every new project goes to every device by default. Restrict
+private projects before sharing data. Never grant a server owner status or
+turn on autosync as part of MCP setup. For a running Linux unit, see the
+[service instructions](https://github.com/KRNL-Studio/vaultos/blob/main/docs/LINUX-SERVER.md#sync-with-a-running-service).
 
 The tools from the desktop package can also run independently. Keep
 `vaultosd` next to `vaultos` or on `PATH`. For manual startup with a new vault,

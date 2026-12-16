@@ -10,11 +10,11 @@ anyone with root access, including the hosting provider, can unlock this vault.
 Software running as the service user can also use the credential. Read the
 [security model](../SECURITY.md#linux-server-unlock) before opting in.
 
-**Before pairing a server for sync**, [restrict private projects](SYNC.md#limit-a-server-to-one-project)
-on the trusted computer, including Logins if you use it. Projects default to
-all paired devices, including future ones. Set a new private project's scope
-before its first push. Local agent grants are separate. Narrowing a device
-list later cannot erase old copies or Git history.
+**Pair this machine as an agent server.** The owner device can
+[restrict private projects](SYNC.md#limit-a-server-to-one-project) such as
+Logins during pairing. All new projects go to all devices by default. Set a
+private project's list before its first push. Local agent grants are separate.
+Narrowing a list later cannot erase copies or Git history.
 
 ## Install and enroll
 
@@ -123,12 +123,49 @@ for custom tokens, grants and the optional temporary file used by `exec --file`.
 
 ## Sync with a running service
 
-`vaultos sync now` asks the unlocked owner for one round. For all other
-`vaultos sync` commands, including `scope` and `migrate`, stop the unit with
-`systemctl --user stop vaultosd.service` so the CLI can open the vault.
-Afterwards, run `systemctl --user start vaultosd.service` and unlock it if
-needed. For an existing format 2 group, follow the [migration steps](SYNC.md#upgrade-from-sync-format-2)
+`vaultos sync now` asks the unlocked service for a full round. All other
+CLI sync commands need the vault to themselves. For an existing format 2
+or 3 group, [migrate and confirm the code](SYNC.md#upgrade-from-sync-format-2-or-3)
 before resuming sync.
+
+Start the group on a trusted owner computer. Give the server its own new
+vault and Git access to the same private repository. On the server run
+
+```sh
+systemctl --user stop vaultosd.service
+vaultos sync pair --repo "$REPO" --label VPS
+```
+
+Enter the code displayed by `vaultos sync identity` on the owner. On the
+owner, run `vaultos sync pair`, choose **agent server**, compare the server's
+code and select private projects to restrict before admission. Pressing Enter
+skips the optional restrictions. Check for `delivered: true`. Then on the
+server run
+
+```sh
+vaultos sync pull
+vaultos sync devices
+vaultos sync scope list
+vaultos sync auto on
+systemctl --user start vaultosd.service
+vaultos unlock
+```
+
+Omit `sync auto on` to keep manual sync, or `vaultos unlock` when you have
+already configured unattended unlock. If a custom checkout is needed, set
+`VAULTOS_SYNC_REPO` to the same absolute path in the CLI and service. The
+[guided pairing instructions](SYNC.md#non-interactive-pairing) cover flags
+for scripts.
+
+While unlocked with autosync enabled, the service polls every **30 seconds**
+by default. A verified push also sends a one-byte hint to peers discovered
+through their signed heartbeats. The listener uses **UDP 41739** on the
+Tailscale IPv4 address only. There is no need to expose a public port or
+configure a peer list. Missing Tailscale, a busy port or dropped packets
+leave polling in place. An unauthenticated hint only prompts a rate-limited
+fetch and verified pull. See [automatic sync](SYNC.md#automatic-sync) for
+the timing, metadata and opt-out. Agent servers cannot approve peers, change
+roles or alter any project list. Grant local agents access separately.
 
 ## Lock, rotate or remove
 

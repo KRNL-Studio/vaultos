@@ -33,19 +33,22 @@ For actual replacement, quit all processes owning that **preview** directory, pr
 Keep the vault and its matching sync index together. The index remembers
 verified project policies and the latest counters seen from peers. A restored
 vault can still contain records from projects the device can no longer sync.
-Check local grants before giving agents access to those records. If you lose the
-device that controls a project, [restore that controller from a trusted backup
-or start a fresh group](SYNC.md#remove-a-device).
+Check local grants before giving agents access to those records. Any remaining owner can [remove a lost device](SYNC.md#remove-a-device)
+and change project lists. A project awaiting re-encryption still needs a
+previous recipient with a readable copy. Preserve that vault until the
+rotation completes. If you lose the last owner, restore a trusted backup
+or start a fresh group. An agent server cannot make itself an owner.
 
-For an existing **sync format 2** group, [upgrade all clients and migrate
-once](SYNC.md#upgrade-from-sync-format-2). This keeps vault format v4 and
-the all-devices default. Restrict private projects before pairing a server.
+For an existing **sync format 2 or 3** group, [upgrade all clients, migrate
+on one trusted computer and confirm the migration code on every peer](SYNC.md#upgrade-from-sync-format-2-or-3).
+This preserves vault format v4, explicit lists and the all-devices default.
+Restrict private projects before pairing a server.
 
 ## Upgrading from 0.2
 
 VaultOS 0.3 stores vaults in format v4. It opens a vault from 0.2 or an earlier preview (format v3) only to upgrade it, and only when you ask: the app shows **Upgrade this vault** on the unlock screen, and `vaultos upgrade` does the same from a terminal. The upgrade checks the new file against the old one before replacing anything and keeps the old file as `backups/vault-v3-<time>-<hash>.enc`. It is one-way: 0.2 cannot open the upgraded vault. Test it on a copy in a new `VAULTOS_DATA_DIR` first.
 
-Projects, agents and their grants, approvals, settings and history carry over; agent tokens keep working. Sync does not: this build uses sync format 3, so set up a new, empty sync repository afterwards ([sync guide](SYNC.md)). A password 0.2 remembered in the Keychain was stored by a different program, so macOS may ask once before 0.3 reads it. An always-on service installed for 0.2 runs the old Node backend: uninstall it and install the 0.3 one ([agent setup](AGENTS.md#background-access)).
+Projects, agents and their grants, approvals, settings and history carry over; agent tokens keep working. Sync does not: this build uses sync format 4, so set up a new, empty sync repository afterwards ([sync guide](SYNC.md)). A password 0.2 remembered in the Keychain was stored by a different program, so macOS may ask once before 0.3 reads it. An always-on service installed for 0.2 runs the old Node backend: uninstall it and install the 0.3 one ([agent setup](AGENTS.md#background-access)).
 
 After upgrading:
 

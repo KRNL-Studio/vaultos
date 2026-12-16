@@ -173,12 +173,18 @@ Project renames keep the project ID, existing agent grants and sync device list.
 
 `grant` replaces only the dimensions you name. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
 
-[Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which devices
-can read and update a project's synced records. New projects default to all
-paired devices, including future ones. Before pairing a server, restrict private
-projects on the trusted computer. Grant agents access separately on the server.
-The human CLI needs exclusive access for `sync scope` and `sync migrate`.
-Agent enrollment and grant changes can use the unlocked owner.
+[Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which
+machines can decrypt and update each project. Every new project defaults to
+all paired devices. Any owner device can change a list, pair devices and
+assign roles. Agent servers cannot. The human can use [`vaultos sync pair`](SYNC.md#pair-devices)
+to compare codes and restrict private projects before approving a server.
+This grants no local agent permissions. Grant those separately on the server.
+
+The human CLI needs exclusive access for `sync pair`, `sync role`, `sync scope`
+and [`sync migrate`](SYNC.md#upgrade-from-sync-format-2-or-3). Agent enrollment
+and grant changes can use the unlocked owner. With autosync enabled, a
+Tailscale hint prompts a verified pull and the service polls every 30 seconds
+by default. An agent token cannot initiate a round or change sync settings.
 
 ### Without the desktop
 
