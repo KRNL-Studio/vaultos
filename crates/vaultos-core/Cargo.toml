@@ -16,9 +16,9 @@ aes-gcm = "0.10"
 argon2 = { version = "0.5", features = ["zeroize"] }
 base64 = "0.22"
 chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
-hkdf = "0.12"
-hmac = "0.12"
+ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
+hkdf = "0.13"
+hmac = "0.13"
 idna = "1"
 miniz_oxide = "0.8"
 # Passkeys: ES256 (ECDSA P-256) signing for the browser extension.
@@ -29,8 +29,8 @@ regex = { version = "1.11", default-features = false, features = ["std", "unicod
 scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha1 = "0.10"
-sha2 = { version = "0.10", features = ["asm"] }  # hardware SHA-256 (ARMv8, SHA-NI)
+sha1 = "0.11"
+sha2 = "0.11"
 subtle = "2"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
