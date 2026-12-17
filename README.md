@@ -52,12 +52,14 @@ Once you run `vaultos start` and `vaultos unlock`, you can add keys and change g
 vaultos projects
 vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
 vaultos keys "Example App"              # metadata only
-vaultos agents grant NAME --projects "Example App"
+vaultos agents grant NAME --add-project "Example App"
 ```
 
-`--projects` replaces that agent's project list. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+Repeat `--add-project` or `--remove-project` to edit individual grants. `--projects` replaces the entire list. Each change prints the resulting projects. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
 
 ### Secrets for programs and SSH
+
+Agents with `run` permission can use `run_with_secrets` or `vaultos-agent run` for up to ten minutes. For longer builds or live output, [start a supervised job](docs/AGENTS.md#supervised-jobs) with `start_job` or `vaultos-agent job start`. The owner masks the output and stops the job if access ends or the vault locks. Use `vaultos job list` to check your agents' jobs.
 
 `vaultos run --project "Example App" -- npm start` starts a program with that project's values in its environment and masks them in its output; `vaultos read "vault://Example App/DB_URL"` prints one value and `vaultos render config.tmpl -o config.yml` fills a template. While the app is unlocked each of these asks for Touch ID. `vaultos scan --staged` in a pre-commit hook stops a commit that contains one of your values (`vaultos scan --update-index` once first).
 

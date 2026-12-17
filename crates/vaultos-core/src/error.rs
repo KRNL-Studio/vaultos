@@ -67,6 +67,10 @@ impl Error {
         Error::NotFound(msg.into())
     }
 
+    pub(crate) fn missing_key(key: &str) -> Error {
+        Error::not_found(format!("Key {key:?} was not found"))
+    }
+
     pub(crate) fn forbidden(msg: impl Into<String>) -> Error {
         Error::Forbidden(msg.into())
     }

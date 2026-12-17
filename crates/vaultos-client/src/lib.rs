@@ -446,6 +446,28 @@ impl Client {
         self.request_within(method, route, body, REQUEST_TIMEOUT)
     }
 
+    /// Both agent front ends supply the caller's PATH and the same explicit timeout.
+    /// A job only waits for startup. A synchronous run also needs time for group cleanup.
+    pub fn run_command(&self, mode: run::RunMode, mut body: Map<String, Value>) -> Result<Value> {
+        let seconds = mode
+            .timeout(body.get("timeout_seconds"))
+            .map_err(|e| ClientError::new(Code::Usage, e))?;
+        body.insert("timeout_seconds".into(), json!(seconds));
+        if let Ok(path) = std::env::var("PATH") {
+            body.insert("path".into(), json!(path));
+        }
+        let body = Value::Object(body);
+        match mode {
+            run::RunMode::Once => self.request_within(
+                "POST",
+                "/run",
+                Some(&body),
+                Duration::from_secs(seconds + 60),
+            ),
+            run::RunMode::Job => self.request("POST", "/jobs/start", Some(&body)),
+        }
+    }
+
     /// As [`Client::request`], waiting up to `timeout` for the reply (`POST /run` lasts as
     /// long as the command).
     pub fn request_within(

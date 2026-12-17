@@ -139,7 +139,13 @@ of `vaultos start`. Use `--enable-linger` only if requested for operation withou
 a login. The owner starts locked by default. On Linux with user-scoped systemd
 credentials, the human can explicitly opt in to startup unlock on a stopped,
 password-only vault with `vaultos server auto-unlock enable`. Then reload the
-user manager and start the service. Never enable this or its plaintext
+user manager and start the service. After setup, `vaultos status --check` exits
+5 for an unlocked owner with sync off and no failure. A halt or sync error
+exits 6 even with automatic sync off. Leave sync off unless the human opts in.
+For password rotation, stop the unit and have the human run `vaultos rotate-password`
+with the same vault and config home. It refreshes the managed credential using
+the existing method. Check the result before restarting the unit.
+Never enable unattended unlock or its plaintext
 `--plaintext-file` alternative as a workaround. Without a TPM, root and the
 hosting provider can unlock an unattended vault. Keep only agent-project
 secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
@@ -150,6 +156,10 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
    key, then use **Settings → Agents** to enroll this client. Start with `read`
    and `inject`, select the intended project, and approve an existing project
    folder. Empty project/folder grants do not mean unrestricted access.
+   For commands the owner runs, including supervised jobs, the human must
+   also grant `run` and allow the specific command in the approved folder.
+   A grant for `inject` alone covers local `vaultos-agent exec`. It does not
+   authorize the owner to start a job.
    With the desktop open and unlocked, either CLI can ask the human to review
    enrollment instead:
 
@@ -163,6 +173,11 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
    CLI saves it directly to `<data dir>/agents/NAME.token` (0600) or an
    absolute `--token-file PATH`. Configure the client for that file and
    skip the manual token save in step 2.
+
+   To update existing access the human can run `vaultos agents grant NAME
+   --add-project "Example App"` or `--remove-project "Example App"`. Repeat
+   these flags to edit more entries. `--projects` replaces the entire list.
+   Review `projectNames` and `allProjects` in the result.
 2. The token appears once. Have the human save it with an editor into a private
    file outside source control, with parent mode `0700` and file mode `0600`.
    Never put it in chat, shell command arguments/history, or client inline JSON.
@@ -201,6 +216,10 @@ override is supported, but the private file is preferred.
 Reconnect/restart this client's MCP server, discover its tools, then:
 
 1. Call `whoami` and verify identity, scopes, project IDs, and approved roots.
+   If the task needs command execution, check `runCommands` and the `run`
+   grant on the intended project. For [supervised jobs](operations.md#supervised-jobs)
+   verify that `start_job` and `job_output` are available. Use matching versions
+   of the owner and bridge. Check active jobs before restarting an owner.
    `vault_status` reports owner availability and version information; it alone
    does not prove agent authentication.
 2. Call `list_projects`, then `list_secrets` for the intended project. Empty lists

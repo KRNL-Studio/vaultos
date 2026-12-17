@@ -2,14 +2,29 @@
 
 ## Unreleased
 
+- `run_with_secrets` now defaults to the same ten-minute limit as `vaultos-agent run`. For longer work, `start_job` and `vaultos-agent job start` return an ID immediately. Agents can follow masked output, check progress and stop their own jobs. The human can inspect and stop any job with `vaultos job`. Jobs stop on loss of access, vault lock or owner shutdown.
+- Jobs have four slots separate from one-shot runs and a [configurable limit](docs/AGENTS.md#running-commands-with-secrets) of two per agent by default. HTTP 429 names the limit and lists only the caller's active job IDs. The owner-wide limit also reports how many jobs other agents hold. Agents share the 32 history records, recycling their own finished jobs first.
+- One-shot runs and jobs now stop if the owner or watchdog dies. Both audit the allowed command prefix, working folder and resolved executable. Job stops identify the agent, human or system responsible.
+- Fixed an intermittent ownership conflict when VaultOS restarted while another process was starting.
+
 - Any owner device can pair or remove computers, assign roles and change a project's device list. Agent servers can sync their projects but cannot administer access. New projects still reach all devices by default.
 - `vaultos sync pair` and **Settings → Sync** compare codes and let you restrict private projects before a server receives its first data. Previously shared copies cannot be recalled.
 - With autosync enabled, verified pushes notify peers over Tailscale on UDP port 41739. The default polling interval is now 30 seconds.
 - [Upgrade every client before moving sync formats 2 or 3 to format 4](docs/SYNC.md#upgrade-from-sync-format-2-or-3). Run `vaultos sync migrate` on one trusted computer and confirm its code on each peer. Existing controllers become owners. With no controllers, only the migrating computer becomes an owner. All remaining devices start as agent servers.
-- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
+- The per-project device lists introduced in sync format 3 carry over to format 4. Use `vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS` to review and restrict private projects before pairing.
+- Owners recheck pairing requests after review. Pairing, approvals, removals, role changes and project restrictions stay pending until Git confirms delivery. After a competing push, pull and repeat the change without resetting the checkout or losing rollback protection.
+- Migration confirmation checks the original controller of each pinned format 3 project and displays the proposed owners, agent servers and project counts before accepting the code.
+- A nudge-triggered pull updates received counts while preserving any undelivered push warning and the time of the last full sync.
+- Idle devices still poll every 30 seconds by default. They commit a signed heartbeat only when its contents change or 15 minutes have elapsed.
 
-- Agents: `vaultos-agent exec PROJECT [--keys A,B] -- COMMAND` runs a command with a project's approved values in its environment only, with the inject scope: no file is left behind and its output is masked. `--file KEY[=VAR]` gives a key to tools that only read files (an App Store Connect `.p8`) as a 0600 file whose path is in VAR, removed when the command ends.
-- Agents: `vaultos-agent inject PROJECT --temp` writes to the VaultOS secrets folder, `~/Library/Caches/VaultOS-Preview/secrets` on macOS, and the owner removes the file after `--ttl-minutes` (default 10). `inject PROJECT FILE` is unchanged; the docs now point to `exec` instead of injecting a file and sourcing it.
+- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
+- Explicit key selections fail before running a command or changing a file if any requested key is missing or unapproved. Errors name the unavailable keys or references. Human `vaultos inject` now accepts `--keys A,B`.
+- `vaultos-agent exec` and `vaultos run` mask short values on stdout and stderr, including key file contents. Values under four bytes use word boundaries that recognize Unicode punctuation, ANSI formatting and punctuation in the value. Short whitespace-only values trigger a warning naming the keys.
+- `vaultos agents grant NAME` accepts repeatable `--add-project P` and `--remove-project P`. `--projects` replaces the entire list. Every grant prints the resulting projects.
+- On Linux, `vaultos rotate-password` refreshes the managed auto-unlock credential using the existing systemd or 0600 password-file method. It stages the file after key derivation and defers termination signals during replacement. Rotating the password or enabling or disabling auto-unlock removes abandoned credential files.
+- [Server health](docs/LINUX-SERVER.md#health-and-alerts) reports sync off with exit 5 from `vaultos status --check`. A halt or sync error takes priority with exit 6 and can trigger an alert even when automatic sync is off. Exit 0 requires sync enabled.
+- `vaultos-agent exec PROJECT [--keys A,B] -- COMMAND` uses the inject scope and a one-use Unix socket to pass approved values without a plaintext handoff file. Update the owner and CLI together. Only `--file KEY[=VAR]` writes a 0600 key file in the VaultOS secrets folder. The CLI and owner clean up on exit, error or disconnection.
+- `vaultos-agent inject PROJECT --temp` writes to the VaultOS secrets folder, `~/Library/Caches/VaultOS-Preview/secrets` on macOS. The owner removes the file after `--ttl-minutes` (default 10).
 
 ## 0.3.0-preview.5 (2026-11-15)
 

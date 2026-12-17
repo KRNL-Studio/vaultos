@@ -10,6 +10,7 @@ pub mod autosync;
 pub mod browser;
 pub mod enrollment;
 pub mod human;
+mod jobs;
 pub mod server;
 pub mod ssh_agent;
 pub mod unlock;

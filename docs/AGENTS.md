@@ -53,7 +53,7 @@ Client configuration locations vary. Use your client's documented MCP settings. 
 | `run` | Start one of the commands the human allowed with an approved project's values in its environment; the agent gets the masked output, not the values |
 | `reveal` | Return raw secret values and content fingerprints |
 
-A human must approve enrollment and permanent grant changes. Agent credentials do not authorize either. Agents cannot approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token in the desktop to stop future API calls. Revocation does not erase files or values already disclosed.
+A human must approve enrollment and permanent grant changes. Agent credentials do not authorize either. Agents cannot approve their own records, adopt human-owned records, change settings, or undo human history via the API or MCP. Revoke a token to stop its supervised jobs and future API calls. Revocation does not erase files or values already disclosed.
 
 `import_env` accepts `createProject: true`. It creates the project only when no project with that name exists, requires the same `add` scope as `create_project`, and validates the source path first. An existing project that is not approved for the agent is still refused.
 
@@ -61,9 +61,61 @@ A human must approve enrollment and permanent grant changes. Agent credentials d
 
 ### Running commands with secrets
 
-The `run` scope lets an agent use secrets without receiving them. The human grants it with a list of allowed commands, each a program and optionally its first arguments, in Settings → Agents (Commands…) or with `vaultos agents grant NAME --scopes read,run --run-command "npm test" --run-command "cargo run"`. `run_with_secrets` takes `{project, command, cwd, keys?, timeout_seconds?}`: `command` is an argument list that must begin, word for word, with an allowed entry, `cwd` must be inside an approved folder, and `timeout_seconds` is 1 to 600 (default 120). The owner (the app or `vaultosd`) starts the command itself in a clean environment (see [SECURITY.md](../SECURITY.md#boundaries-and-limitations)), finding a bare program name on the caller's `PATH` less temporary, shared and agent-writable folders (allow an absolute path to pin the program), with the project's approved values in its environment (keys awaiting approval are left out and listed in `heldForApproval`; values under four characters cannot be masked, so they are left out and listed in `tooShortToMask`), and returns its exit code and up to 64 KB of stdout and stderr with every value replaced by `<concealed by VaultOS>`; the agent and the bridge never receive the values. At most four commands run at once; locking the vault stops them and withholds their output (423), and anything a command leaves running in its process group is killed when it exits. `vaultos-agent run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` does the same in the current folder (the timeout is 1 to 600, default 600) and prints the masked output when the command ends; the command gets no stdin. `whoami` lists the allowed commands as `runCommands`.
+Use `run_with_secrets` when you can wait for a command to finish within **ten minutes**. Use [a supervised job](#supervised-jobs) for longer work, live output or a client that may disconnect sooner.
 
-The allowed program does see the values, so choose entries that cannot be steered into printing or sending them: `sh -c`, `node -e` or `python` with any arguments are close to granting `reveal`. Masking catches exact values, not encoded or transformed ones.
+Both need the `run` scope, a project grant, an approved working folder and a command the human allowed in Settings → Agents → Commands or with `vaultos agents grant NAME --scopes read,run --run-command "npm test"`. Check `whoami` for `runCommands`. The command is an argument list that must begin, word for word, with an allowed entry. Never put values in arguments.
+
+`run_with_secrets` takes `{project, command, cwd, keys?, timeout_seconds?}`. The shell equivalent is `vaultos-agent run PROJECT [--keys A,B] [--timeout-seconds N] -- COMMAND` in the current folder. Both default to 600 seconds and accept 1–600. The owner returns the exit code and up to 64 KiB each of masked stdout and stderr. Dropping the request stops the command. A vault lock stops it and withholds its output.
+
+The owner supplies approved values in a clean environment with no stdin. It resolves a bare program name on the caller's filtered `PATH`, excluding temporary, shared and agent folders. Allow an absolute path to pin a program. Specify `keys` to require particular keys. A missing or unapproved key prevents either mode from starting. Omit `keys` to use all eligible values and check `heldForApproval` for pending keys. The owner always withholds values shorter than four bytes and lists them in `tooShortToMask` because whole-token masking can miss embedded values.
+
+The owner has four slots for one-shot runs and four separate slots for supervised jobs. Each agent can run two jobs at once by default. To change that limit for every agent, set `VAULTOS_MAX_JOBS_PER_AGENT` to an integer from 1 to 4 in the owner's environment before startup. Missing or invalid settings use 2. The owner enforces the limit across MCP and CLI clients using the same agent identity.
+
+HTTP 429 identifies the limit reached. For jobs it lists only your active job IDs. At the owner-wide limit you also see how many jobs other agents hold. An ID alone grants no access. Check `list_jobs` for your own work and wait for a slot before retrying.
+
+The allowed program can use the values. An interpreter or a script the agent can edit may let it disclose them. [Masking](../SECURITY.md#boundaries-and-limitations) catches exact values, including ones split across reads. Encoded, transformed or partial copies can escape it.
+
+### Supervised jobs
+
+Start a job with `start_job` using the same arguments as `run_with_secrets`. Choose a lifetime in seconds from 1 to 86,400. The default is one hour. For example, if the human has allowed `npm test`, a two-hour test run could use these arguments.
+
+```json
+{
+  "project": "Example App",
+  "command": ["npm", "test"],
+  "cwd": "/absolute/project",
+  "keys": ["EXAMPLE_API_KEY"],
+  "timeout_seconds": 7200
+}
+```
+
+The call returns a `jobId` immediately. Pass that string as `job_id` on later calls. The job survives a closed terminal or disconnected MCP bridge. To run the same test from the approved folder, use the following shell commands. Replace `ID` with the returned ID and `N` with the last `nextOffset`.
+
+```sh
+vaultos-agent job start "Example App" --keys EXAMPLE_API_KEY --timeout-seconds 7200 -- npm test
+vaultos-agent job list
+vaultos-agent job status ID
+vaultos-agent job logs ID --offset 0
+vaultos-agent job logs ID --offset N
+vaultos-agent job stop ID
+```
+
+| MCP tool | Arguments | Result |
+| --- | --- | --- |
+| `list_jobs` | `{}` | This agent's active and recent jobs. Check here before retrying an interrupted start. |
+| `job_status` | `{job_id}` | `state`, `exitCode`, `stopReason` and start metadata. |
+| `job_output` | `{job_id, offset?}` | A page of combined, masked stdout and stderr in `output`, with the next cursor. |
+| `job_stop` | `{job_id}` | Requests termination of the whole process group. Repeating the request is safe. |
+
+Start at offset 0. Pass `nextOffset` unchanged on the next read. It counts bytes in the masked stream. Drain pages while `hasMore` is true, then poll at intervals while `state` is `running` or `stopping`. After `exited`, `stopped`, `timed_out` or `failed`, drain any remaining output. Only `exited` has an exit code. A nonzero code means the command failed.
+
+The owner keeps the most recent 256 KiB per job in memory and returns up to 32 KiB per page. If you fall behind, `truncated` is true and `offset` gives the first available byte. Finished jobs expire after one hour. Agents share 32 records and can use spare space. When the registry fills, an agent at its share replaces its own oldest finished job first. An agent below its share can reclaim space from the largest history. A failed start never displaces a record.
+
+Only the starting agent with current access can inspect or stop its jobs. The human can use `vaultos job list`, `status ID`, `logs ID [--offset N]` or `stop ID` with the master password and any required Secret Key. Revoking access, reissuing the token or ending a required temporary grant stops the job and blocks the agent from its old output.
+
+The signed audit records the allowed command prefix, working folder and resolved executable for both modes. It omits extra arguments, values and output. Job starts, stops and exits include the job ID. A stop records the requesting agent, `human` for an owner request, or `system` for automatic stops.
+
+A full vault lock, owner shutdown or handover stops jobs and forgets their output. A watchdog kills the process group if the owner crashes during a one-shot run or a job. If the watchdog exits unexpectedly, the owner kills the group. Restarting never restores or replays a job. Check the effect of an interrupted deploy before starting another one. The job itself does not prevent idle lock.
 
 ### Request enrollment in the running desktop
 
@@ -100,7 +152,9 @@ An agent that needs more than it was enrolled with can ask instead of failing: `
 
 Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
 
-`inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list exports no keys; omitted keys requests all permitted, approved records.
+`inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list requests no keys. Omit `keys` to request all approved records, with pending keys listed in `heldForApproval`.
+
+For `inject_secrets`, `run_with_secrets`, `start_job` and their shell equivalents, every explicitly requested key must exist, have a value and be approved. Missing, archived, trashed or pending keys fail the request and the error names the unavailable keys. No command starts and no target is overwritten. The restricted run scope still withholds short values as described above.
 
 ## Shell agents: `vaultos-agent`
 
@@ -120,7 +174,11 @@ vaultos-agent run PROJECT [--keys A,B] -- npm test           # run scope; output
 vaultos-agent request-access --project PROJECT --scope read --reason "why"
 ```
 
-Prefer `exec` whenever a command only needs the values while it runs: it writes no file, so there is nothing for an agent to `cat` into its chat. It uses the inject scope and runs COMMAND here, as the agent, with the project's approved values in its environment (keys awaiting approval are left out and named on stderr), streams its output with every value replaced by `<concealed by VaultOS>`, and exits with its exit code; there is no time limit and stdin is passed through. Under the hood the owner writes the values to a new private folder in the VaultOS secrets folder and `exec` reads and deletes that file before starting the command. `--file KEY[=VAR]` (repeatable) is for tools that only read a key from a file, such as an App Store Connect `.p8`: KEY is written to a 0600 file in that folder instead of the environment, VAR (default `KEY_FILE`) is set to its path, and the folder is removed when the command ends, or by the owner soon after if `exec` is killed.
+For an allowed command the owner should supervise, use [`job start`](#supervised-jobs) with `run` permission. For an interactive local command, use `exec`. It uses the `inject` scope and runs locally as the agent, passes through stdin, streams output without a time limit and returns the command's exit code. The owner sends approved values over a one-use Unix socket to the requesting process. No plaintext handoff file is written. Update the owner and CLI together. With `--keys` omitted the command gets all approved values and stderr lists keys awaiting approval.
+
+For a tool that needs a key file, repeat `--file KEY[=VAR]` as needed. Each named key is required, even when omitted from `--keys`. Only these keys go to 0600 files in a private VaultOS secrets folder. The command receives the path in VAR (default `KEY_FILE`) in place of the value. The CLI cleans up on completion or error. If a signal kills the CLI, the owner removes the folder when its connection closes.
+
+Both `vaultos-agent exec` and `vaultos run` mask exact values on stdout and stderr with `<concealed by VaultOS>`, including `--file` contents. For values shorter than four bytes, a letter, digit or underscore at either end needs a word boundary on that side. Unicode punctuation and ANSI color codes count as boundaries. For example, a PIN of `42` is masked in `“42”` and `PIN：42` and stays visible inside `a42b`. Short whitespace-only values would hide ordinary spacing, so stderr warns once with their key names. Embedded short values and transformed output can still be visible. Use trusted commands and avoid printing credentials.
 
 The **VaultOS secrets folder** is the one place VaultOS writes short-lived secret files: `~/Library/Caches/VaultOS-Preview/secrets` on macOS, `$XDG_RUNTIME_DIR/VaultOS-Preview/secrets` (else `~/.cache/VaultOS-Preview/secrets`) on Linux, and `<data directory>-secrets` beside a vault kept elsewhere with `VAULTOS_DATA_DIR`. It is 0700; each use gets its own 0700 folder named `<expiry>-<random>` holding 0600 files. `inject PROJECT --temp` (inject scope, no approved folder needed, since the owner picks the path) writes there and prints the file's path; the owner removes it after `--ttl-minutes` (1 to 60, default 10). `inject PROJECT FILE` still writes, and merges into, a file you name inside an approved folder; use it only for a file that has to stay, such as a project's `.env` for a dev server.
 
@@ -145,7 +203,10 @@ vaultos remove Staging API_KEY                      # move to Trash
 vaultos project delete Staging --yes                # delete the project and its items
 vaultos agents list
 vaultos agents enroll NAME --token-file /absolute/private/NAME.token --scopes read,inject --projects "Example App" --roots /absolute/project
-vaultos agents grant NAME --all-projects             # or --projects A,B | --no-projects, --roots | --any-root | --no-roots, --scopes
+vaultos agents grant NAME --add-project Web --add-project API
+vaultos agents grant NAME --remove-project Web
+vaultos agents grant NAME --projects A,B             # replace the entire project list
+vaultos agents grant NAME --all-projects             # includes future projects
 vaultos agents revoke NAME
 vaultos pending list
 vaultos pending approve PROJECT KEY                  # or --all [--project P]
@@ -155,7 +216,7 @@ vaultos rotate-password
 vaultos secret-key set --new-secret-key-file /absolute/private/vault.secret-key    # or: secret-key remove
 vaultos secret-key kit /absolute/private/emergency-kit.pdf   # the Emergency Kit: a printable PDF with the Secret Key
 vaultos backup /absolute/new/dated-backup-directory
-vaultos inject PROJECT /absolute/project/.env        # replaces the file
+vaultos inject PROJECT /absolute/project/.env --keys A,B   # replaces the file
 vaultos import-items PROJECT /absolute/export.1pux   # or a Bitwarden .json or a .csv export
 vaultos otp PROJECT KEY                              # prints the item's current one-time code
 vaultos generate                                     # or --words 5, --pin --length 6, --no-symbols
@@ -171,7 +232,11 @@ vaultos ssh keys                                     # public keys the app's SSH
 
 Project renames keep the project ID, existing agent grants and sync device list. Sync sends records and uses the project name when creating a project on another device. Renaming a project does not rename an existing project on a peer.
 
-`grant` replaces only the dimensions you name. `rotate-password` uses the same recoverable rotation as the desktop; with `--password-stdin` the second line is the new password. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. `vaultos inject` uses human authority and replaces its target; agents use `vaultos-agent inject`, which merges. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+Each `grant` prints the resulting `projectNames`, project IDs in `projects` and the `allProjects` flag, even after a scope or folder change. Use repeatable `--add-project P` and `--remove-project P` with names or IDs to edit the list together. An edit cannot both add and remove the same project. Keep edits separate from `--projects`, `--no-projects` and `--all-projects`. For an all-projects grant, choose an explicit list with `--projects` before editing individual entries. Other grants stay unchanged unless you specify them.
+
+`vaultos inject` replaces its target using human authority. The agent's `inject` merges by default. For human `inject` and `run --project`, use `--keys A,B` or repeat `--keys` to require individual approved keys. Missing keys and unresolved `vault://` references fail before output, file replacement or command startup.
+
+`rotate-password` takes the new password on the second line with `--password-stdin`. It refreshes [managed Linux auto-unlock](LINUX-SERVER.md#lock-rotate-or-remove) when configured for this vault. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
 
 [Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which
 machines can decrypt and update each project. Every new project defaults to
@@ -200,6 +265,8 @@ can enroll agents and change grants while the service is unlocked.
 The service starts locked unless the human opts in to unattended unlock.
 Use `vaultos status --json` for the owner's summary and
 [`vaultos status --check`](LINUX-SERVER.md#health-and-alerts) for monitoring.
+For an unlocked owner, a halt or sync error takes priority and exits 6, even
+after a manual sync. With automatic sync off and no failure, the check exits 5.
 
 The same tools run a vault with no window, for a server or a terminal-only setup. The human runs these; each password prompt is hidden.
 
