@@ -171,6 +171,9 @@ class Terminal:
 
     def restored(self):
         after = termios.tcgetattr(self.slave)
+        # The macOS kernel sets PENDIN itself when a terminal returns to
+        # canonical mode and clears it at the next read. Compare all the rest.
+        after[3] &= ~termios.PENDIN
         assert after == self.original, "terminal flags or control characters changed"
         assert self.data.rfind(PASTE_OFF) > self.data.rfind(PASTE_ON) >= 0, "paste mode still on"
         # Confirm canonical input and echo still work on the very same PTY.
