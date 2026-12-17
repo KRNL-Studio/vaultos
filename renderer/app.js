@@ -254,6 +254,7 @@ function render() {
         projects: renderProjects,
         project: renderProject,
         secret: renderSecret,
+        activity: renderActivity,
         history: renderHistory,
         settings: renderSettings,
         agents: renderAgents,
@@ -509,7 +510,7 @@ async function renderProjects() {
     if (revision !== renderVersion) return;
     searchPanel(scroll, revision);
     const tools = el(`<div class="actionrow"></div>`);
-    for (const [label, name] of [ [ "Watchtower", "watchtower" ], [ "Trash", "trash" ] ]) {
+    for (const [label, name] of [ [ "Activity", "activity" ], [ "Watchtower", "watchtower" ], [ "Trash", "trash" ] ]) {
         const b = el(`<button class="btn ghost sm"></button>`);
         b.textContent = label;
         b.onclick = () => {

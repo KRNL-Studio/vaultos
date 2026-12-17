@@ -23,6 +23,8 @@ mkdirSync(data, {
     mode: 0o700
 });
 writeFileSync(path.join(data, "desktop-prefs.json"), JSON.stringify({
+    // The flow closes and reopens the window. Linux otherwise quits on close.
+    menuBar: true,
     shortcut: ""
 }), {
     mode: 0o600

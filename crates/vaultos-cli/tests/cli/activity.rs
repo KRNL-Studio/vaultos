@@ -1,0 +1,231 @@
+//! Exercise the actual human command with a private temporary vault.
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::sync::mpsc::channel;
+use vaultos_core::activity::{Fields as ActivityFields, Outcome};
+
+fn seed(env: &Env) -> Store {
+    let mut s = Store::new(&env.data).unwrap();
+    s.unlock(&SecretString::new(PW), None).unwrap();
+    let agent = s
+        .enrol_agent("codex", None, &[], &[], Wildcards::default())
+        .unwrap();
+    s.audit(
+        "run",
+        &format!("Example App (1 keys): tool {VALUE}"),
+        "human",
+    )
+    .unwrap();
+    s.audit("sync_halted", &format!("failed {VALUE}"), "autosync")
+        .unwrap();
+    s.audit(
+        "reveal",
+        "Example App/HUMAN_KEY",
+        &format!("agent:{}", agent.id),
+    )
+    .unwrap();
+    s.audit_event(
+        "review",
+        "human",
+        &ActivityFields {
+            agent: Some("codex".into()),
+            outcome: Outcome::Denied,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Anchor all four entries without generating a fifth.
+    s.create_project("Anchor", "human").unwrap();
+    s
+}
+
+#[test]
+fn activity_json_text_filters_and_sharing_controls() {
+    let env = Env::with_vault();
+    seed(&env);
+    let text = env.admin(&["audit"]);
+    assert_eq!(text.code, 0);
+    assert!(text.stdout.contains("codex used HUMAN_KEY in Example App"));
+    assert!(!text.stdout.contains(VALUE));
+    let all = env.admin(&["audit", "--json", "--verify"]);
+    assert!(!all.stdout.contains(VALUE) && !all.stdout.contains("tool "));
+    let data = all.json();
+    assert_eq!(data["verified"], true);
+    assert_eq!(data["entries"][0]["seq"], 4);
+    assert_eq!(data["entries"][3]["seq"], 1);
+    let at = data["entries"][1]["at"].as_str().unwrap();
+    let filtered = env
+        .admin(&[
+            "audit",
+            "--agent",
+            "Codex",
+            "--project",
+            "Example App",
+            "--key",
+            "HUMAN_KEY",
+            "--action",
+            "reveal",
+            "--outcome",
+            "success",
+            "--device",
+            "local",
+            "--since",
+            at,
+            "--until",
+            at,
+            "--json",
+        ])
+        .json();
+    assert_eq!(filtered["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["entries"][0]["seq"], 3);
+    for (flag, value) in [
+        ("--key", "missing"),
+        ("--agent", "missing"),
+        ("--project", "Other"),
+        ("--action", "missing"),
+        ("--device", "Other"),
+        ("--outcome", "pending"),
+        ("--since", "2100-01-01"),
+        ("--until", "2000-01-01"),
+    ] {
+        assert_eq!(
+            env.admin(&["audit", "--json", flag, value]).json()["entries"],
+            json!([]),
+            "{flag}"
+        );
+    }
+    assert_eq!(
+        env.admin(&["audit", "--outcome", "denied", "--json"])
+            .json()["entries"][0]["seq"],
+        4
+    );
+    assert_eq!(env.admin(&["audit", "--since", "invalid"]).code, 2);
+    assert_eq!(
+        env.admin(&["audit", "--sharing", "off", "--json"]).json()["sharing"],
+        false
+    );
+    assert_eq!(env.admin(&["audit", "--json"]).json()["sharing"], false);
+    assert_eq!(
+        env.admin(&["audit", "--sharing", "on", "--json"]).json()["sharing"],
+        true
+    );
+}
+
+#[test]
+fn activity_verify_reports_first_damage_even_outside_filters_and_never_repairs() {
+    let env = Env::with_vault();
+    seed(&env);
+    let log = env.data.join(vaultos_core::audit::FILE);
+    let text = std::fs::read_to_string(&log).unwrap();
+    for (damage, first) in [
+        (text.replace("sync_halted", "untrusted"), 2),
+        (
+            text.lines().take(2).collect::<Vec<_>>().join("\n") + "\n",
+            3,
+        ),
+        (text.trim_end().to_owned(), 4),
+    ] {
+        std::fs::write(&log, &damage).unwrap();
+        let out = env.admin(&["audit", "--verify", "--action", "absent", "--json"]);
+        assert_eq!(out.code, 2);
+        let data: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(data["verified"], false);
+        assert_eq!(data["devices"][0]["problem"]["from"], first);
+        assert_eq!(data["entries"], json!([]));
+        assert!(!out.stdout.contains("untrusted") && !out.stdout.contains(VALUE));
+        let plain = env.admin(&["audit", "--verify"]);
+        assert_eq!(plain.code, 2);
+        assert!(plain.stdout.contains(&format!("entry {first}")));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), damage);
+    }
+}
+
+#[test]
+fn activity_follow_releases_the_lock_and_streams_only_new_matching_rows() {
+    let env = Env::with_vault();
+    seed(&env);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
+        .args([
+            "--password-stdin",
+            "audit",
+            "--follow",
+            "--action",
+            "reveal",
+            "--json",
+        ])
+        .env("HOME", &env.root)
+        .env("VAULTOS_DATA_DIR", &env.data)
+        .env_remove("VAULTOS_SYNC_REPO")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{PW}").unwrap();
+    let reader = BufReader::new(child.stdout.take().unwrap());
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let first = receive.recv_timeout(Duration::from_secs(10));
+    // This separate owner must be able to open and append while following.
+    let off = env.admin(&["audit", "--sharing", "off"]);
+    let mut store = Store::new(&env.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    store
+        .audit("reveal", "Example App/SECOND", "human")
+        .unwrap();
+    let next = receive.recv_timeout(Duration::from_secs(10));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(off.code, 0);
+    let first: Value = serde_json::from_str(&first.expect("initial row")).unwrap();
+    let second: Value = serde_json::from_str(&next.expect("new row")).unwrap();
+    assert_eq!(first["seq"], 3);
+    assert_eq!(second["seq"], 6);
+    assert_eq!(second["keys"], json!(["SECOND"]));
+}
+
+#[test]
+fn activity_through_a_live_owner_requires_the_human_password() {
+    use vaultos_daemon::server::run_embedded;
+    let env = Env::with_vault();
+    seed(&env);
+    let cfg = Config {
+        data_dir: env.data.clone(),
+        idle_lock: None,
+        wait_for_owner: false,
+        sync_repo: None,
+        confirm: None,
+    };
+    let (ready, handle) = channel();
+    let (done, exited) = channel();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()));
+        let _ = done.send(result);
+    });
+    let owner = handle.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_ne!(env.admin(&["audit"]).code, 0);
+    assert_eq!(env.admin(&["unlock"]).code, 0);
+    let wrong = env.human(&["--password-stdin", "audit", "--json"], "wrong\n");
+    assert_ne!(wrong.code, 0);
+    assert!(!wrong.stdout.contains("HUMAN_KEY"));
+    let ok = env.admin(&["audit", "--agent", "codex", "--json"]);
+    assert!(!ok.stdout.contains(VALUE));
+    assert_eq!(ok.json()["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        env.admin(&["audit", "--sharing", "off", "--json"]).json()["sharing"],
+        false
+    );
+    assert!(!owner.with_store(|s| s.shares_activity()).unwrap());
+    owner.shutdown();
+    exited
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+}

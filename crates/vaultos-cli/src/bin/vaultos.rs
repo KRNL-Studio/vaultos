@@ -4,6 +4,8 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
+#[path = "vaultos/audit.rs"]
+mod audit;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/health.rs"]
@@ -111,6 +113,8 @@ enum Command {
     /// Inspect or stop any agent's jobs through the unlocked owner (requires the password)
     #[command(subcommand)]
     Job(vaultos_cli::JobCommand),
+    /// Read and verify activity on this device and the owner's paired devices
+    Audit(audit::Args),
     /// List projects
     Projects,
     /// List a project's key names and metadata
@@ -829,6 +833,10 @@ impl Ctx {
                 let mut open = self.unlock_owned(self.store()?, lock, password)?;
                 let mut first = true;
                 operation(&mut |command| {
+                    // Reading evidence must never trigger a save or reset a damaged log.
+                    if let Admin::Activity(query) = command {
+                        return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
+                    }
                     // Preserve the usual human-unlock cleanup, except for previews.
                     if first
                         && !matches!(
@@ -1221,7 +1229,8 @@ impl Ctx {
         for (name, bytes) in index.into_iter().chain(log) {
             fs_safe::atomic_write(&target.join(name), &bytes)?;
         }
-        say("Encrypted vault, audit log and sync index backed up. Restoring needs the password and Secret Key; agent tokens and machine credentials were not copied.")
+        vaultos_sync::activity::backup(dir, target)?;
+        say("Encrypted vault, audit log, sync index and received activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.")
     }
 
     fn rotate_password(&self) -> Result<()> {
@@ -1594,6 +1603,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
+        Command::Audit(args) => audit::run(&ctx, args),
         Command::Projects => ctx.admin(Admin::Projects),
         Command::Project(command) => ctx.admin(match command {
             ProjectCommand::Show { project } => Admin::Project { project },

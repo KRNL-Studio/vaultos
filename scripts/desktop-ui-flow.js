@@ -67,6 +67,49 @@
         return Promise.all([ a, window.vault.unlock(second) ]);
     };
 
+    const checkActivity = async () => {
+        // Enough real, signed events to cross the first page.
+        for (let i = 0; i < 41; i++) await window.vault.reveal("Example App", "DEMO_API_KEY");
+        await click("Activity");
+        await text("Log verified");
+        await text("You used DEMO_API_KEY in Example App");
+        const list = await query(".activity-list");
+        assert(list.children.length === 40, "Activity loads one page at a time");
+        assert(!document.body.innerText.includes(value), "Activity never shows the secret");
+        assert(!JSON.stringify(await window.vault.activity({})).includes(value), "Activity IPC carries no values");
+        await click("Load older entries");
+        await until(() => list.children.length > 40, "older activity");
+        assert(document.activeElement === list.children[40], "focus moves to the first older entry");
+        const form = await query(".activity-filter");
+        form.querySelector("summary").click();
+        for (const name of [ "device", "project", "key", "action", "outcome", "agent", "since", "until" ]) {
+            assert(form.elements[name].labels.length === 1, "the " + name + " filter has a label");
+        }
+        fill(form.elements.device, "local");
+        fill(form.elements.outcome, "success");
+        fill(form.elements.key, "ABSENT");
+        await click("Apply filters");
+        await text("No matching activity.");
+        fill(form.elements.project, "Example App");
+        fill(form.elements.key, "DEMO_API_KEY");
+        fill(form.elements.action, "reveal");
+        await click("Apply filters");
+        await until(() => list.children.length === 40, "filtered activity");
+        await click("Clear filters");
+        await until(() => !form.elements.key.value && !form.querySelector("button").disabled, "the filters to clear");
+        const sharing = await query(".activity-checks [role=switch]");
+        assert(sharing.checked, "new activity is shared by default");
+        sharing.click();
+        await text("You paused activity sharing");
+        assert(!sharing.checked, "the sharing setting persists when the page reloads");
+        sharing.click();
+        await text("You turned on activity sharing");
+        assert(sharing.checked, "activity sharing can resume");
+        await ui("log", "Activity verified, filtered and paged. Sharing paused and resumed.");
+        (await button("Projects", false)).click();
+        await button("Example App", false);
+    };
+
     const phases = {
         // Setup, locked IPC, create, reveal, lock, unlock, popups, sync pull, search.
         main: async () => {
@@ -96,6 +139,8 @@
             await button("Unlock");
             assert(!document.body.innerText.includes(value), "lock hides the revealed value");
             assert(await failure(window.vault.reveal("Example App", "DEMO_API_KEY")), "lock must revoke IPC access");
+            assert(await failure(window.vault.activity({})), "lock protects activity");
+            assert(await failure(window.vault.setActivitySharing(false)), "lock protects the sharing setting");
             fill(await field("Master password"), password);
             await click("Unlock");
             await button("Example App", false);
@@ -106,6 +151,7 @@
             const found = await window.vault.search("demo");
             assert(found.length === 1 && found[0].key === "DEMO_API_KEY", "search finds the item");
             assert(!JSON.stringify(found).includes(value), "search results carry no values");
+            await checkActivity();
             // Typed items: the generator, a one-time code field, the Trash and Watchtower.
             const pin = await window.vault.generate({
                 kind: "pin",
@@ -191,6 +237,9 @@
         quick: async () => {
             const q = await query("#q:not([disabled])");
             assert(typeof window.vault === "undefined", "Quick Access has no main-window API");
+            assert(await failure(window.__TAURI__.core.invoke("vault", {
+                channel: "activity", args: [ {} ]
+            })), "Quick Access cannot use Activity IPC");
             const found = await window.quick.search("demo");
             assert(found.length === 1, "Quick Access finds the item");
             assert(!JSON.stringify(found).includes(value), "Quick Access never receives values");
@@ -232,7 +281,7 @@
             }
             await ui("finish", {
                 ok: true,
-                report: "Desktop flow passed: setup, locked IPC, create, reveal, lock, unlock, blocked popups, sync pull reason, search, typed items, Trash, Watchtower, Secret Key and Emergency Kit, Quick Access, close to menu bar, overlapping unlocks, lock before sleep."
+                report: "Desktop flow passed: setup, locked IPC, create, reveal, lock, unlock, blocked popups, sync pull reason, search, Activity filters, paging and sharing, typed items, Trash, Watchtower, Secret Key and Emergency Kit, Quick Access, close to menu bar, overlapping unlocks, lock before sleep."
             });
         }
     };

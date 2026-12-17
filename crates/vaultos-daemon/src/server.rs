@@ -845,6 +845,13 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if let Admin::Activity(query) = command {
+                let page = shared
+                    .autosync
+                    .activity(store, &query)
+                    .map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(serde_json::json!(page)));
+            }
             if let Admin::Job(query) = command {
                 let result = shared
                     .jobs

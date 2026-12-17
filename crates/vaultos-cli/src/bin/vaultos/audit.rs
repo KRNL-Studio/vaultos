@@ -1,0 +1,242 @@
+//! The human CLI owns only the filter, credentials and output stream.
+//! Re-enter the normal owner path for changes, releasing the offline lock
+//! between reads so a follower cannot prevent a writer from starting.
+use super::*;
+use vaultos_core::activity::{Outcome, Query};
+use vaultos_sync::activity::{Page, Row, Source};
+
+#[derive(Debug, clap::Args)]
+pub(super) struct Args {
+    /// Earliest recorded time (inclusive, YYYY-MM-DD UTC or RFC 3339)
+    #[arg(long)]
+    since: Option<String>,
+    /// Latest recorded time (inclusive, YYYY-MM-DD UTC or RFC 3339)
+    #[arg(long)]
+    until: Option<String>,
+    /// Agent name, id or actor
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    project: Option<String>,
+    #[arg(long)]
+    key: Option<String>,
+    /// Action code, for example reveal, inject or job-exit
+    #[arg(long)]
+    action: Option<String>,
+    #[arg(long, value_parser = outcome)]
+    outcome: Option<Outcome>,
+    /// Paired device label, id or "local"
+    #[arg(long)]
+    device: Option<String>,
+    /// Number of recent matches to show initially (0 with --follow for new entries only)
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+    /// Machine-readable result. With --follow, one JSON event per line
+    #[arg(long)]
+    json: bool,
+    /// Keep reading new entries until interrupted
+    #[arg(long, conflicts_with = "stop_backend")]
+    follow: bool,
+    /// Check every signature, link and receipt, regardless of filters. Exit 2 on a problem
+    #[arg(long)]
+    verify: bool,
+    /// Turn sharing from this device on or off. Paused entries stay local
+    #[arg(long, value_parser = ["on", "off"], conflicts_with_all = ["follow", "verify", "since", "until", "agent", "project", "key", "action", "outcome", "device", "limit"])]
+    sharing: Option<String>,
+}
+
+fn outcome(s: &str) -> std::result::Result<Outcome, String> {
+    serde_json::from_value(json!(s))
+        .map_err(|_| "Use success, denied, failed, pending or recorded".into())
+}
+
+fn summary(source: &Source) -> String {
+    let state = if let Some(p) = &source.problem {
+        let when = match (&source.problem_at, &source.problem_after) {
+            (Some(at), _) => format!(" at {at}"),
+            (None, Some(at)) => format!(" after {at}"),
+            _ => String::new(),
+        };
+        format!(
+            "verification problem from entry {}{when}. {}",
+            p.from, p.message
+        )
+    } else if source.sharing.is_none() {
+        "no activity checkpoint received yet".to_owned()
+    } else {
+        format!("verified through entry {}", source.through)
+    };
+    let mut line = format!("{} ({}) — {state}", source.label, source.id);
+    if source.removed {
+        line.push_str(" · removed");
+    } else if source.sharing == Some(false) {
+        line.push_str(" · sharing paused");
+    }
+    if source.skew {
+        line.push_str(" · clock difference or delayed delivery");
+    }
+    if source.excluded > 0 {
+        line.push_str(&format!(
+            " · {} entries outside this device’s time as an owner",
+            source.excluded
+        ));
+    }
+    line
+}
+
+fn line(row: &Row, json: bool) -> Result<()> {
+    if json {
+        return say(&serde_json::to_string(row).map_err(|_| Fail::new("Cannot encode activity"))?);
+    }
+    let removed = if row.removed { ", removed" } else { "" };
+    let skew = if row.skew { ", check clock" } else { "" };
+    say(&format!(
+        "{}  {}{removed}{skew}  #{}  {}  [{} · {}]",
+        row.at,
+        row.device,
+        row.seq,
+        row.description,
+        row.action,
+        row.outcome.as_str()
+    ))
+}
+
+fn fetch(ctx: &Ctx, password: &SecretString, query: &Query, limit: usize) -> Result<Page> {
+    let owner = ctx.admin_owner()?;
+    let mut q = query.clone();
+    let mut out: Option<Page> = None;
+    ctx.with_admin(owner, Some(password.clone()), |send| {
+        loop {
+            let have = out.as_ref().map_or(0, |p| p.entries.len());
+            q.limit = Some(limit.saturating_sub(have).clamp(1, 200));
+            let mut page: Page =
+                serde_json::from_value(send(Admin::Activity(Box::new(q.clone())))?)
+                    .map_err(|_| Fail::new("Invalid activity reply from the owner"))?;
+            if limit == 0 {
+                page.entries.clear();
+            }
+            if let Some(current) = &mut out {
+                current.entries.append(&mut page.entries);
+                current.next = page.next;
+                if !page.verified {
+                    current.verified = false;
+                    current.devices = page.devices;
+                }
+            } else {
+                out = Some(page);
+            }
+            let Some(current) = &out else { break };
+            let Some(next) = &current.next else { break };
+            if current.entries.len() >= limit || next == &q.before {
+                break;
+            }
+            q.before.clone_from(next);
+        }
+        Ok(Value::Null)
+    })?;
+    out.ok_or_else(|| Fail::new("No activity reply from the owner"))
+}
+
+fn stamp(ctx: &Ctx) -> Vec<Option<(u64, std::time::SystemTime)>> {
+    [
+        vaultos_core::audit::FILE,
+        vaultos_sync::activity::STATE_FILE,
+        VAULT_FILE,
+    ]
+    .iter()
+    .map(|file| {
+        let meta = std::fs::symlink_metadata(ctx.data_dir.join(file)).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    })
+    .collect()
+}
+
+pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    if let Some(mode) = args.sharing {
+        let result = ctx.execute(ctx.admin_owner()?, None, || {
+            Ok(Admin::ShareActivity {
+                enabled: mode == "on",
+            })
+        })?;
+        return if args.json {
+            emit(&result)
+        } else {
+            say(&format!("Activity sharing is {mode} on this device."))
+        };
+    }
+    if args.limit == 0 && !args.follow && !args.verify {
+        return Err(Fail::usage("Use a positive limit or --follow"));
+    }
+    let mut query = Query {
+        since: args.since,
+        until: args.until,
+        agent: args.agent,
+        project: args.project,
+        key: args.key,
+        action: args.action,
+        outcome: args.outcome,
+        device: args.device,
+        ..Query::default()
+    };
+    query.filter().map_err(|e| Fail::usage(e.to_string()))?;
+    let password = ctx.passwords(1, false)?.remove(0);
+    let mut initial = true;
+    loop {
+        let before = stamp(ctx);
+        let page = fetch(
+            ctx,
+            &password,
+            &query,
+            if initial { args.limit } else { usize::MAX },
+        )?;
+        if args.json && !args.follow {
+            emit(&page)?;
+        } else {
+            for device in &page.devices {
+                if args.verify || device.problem.is_some() || device.sharing.is_none() {
+                    let status = summary(device);
+                    if args.json || !args.verify {
+                        eprintln!("{status}");
+                    } else {
+                        say(&status)?;
+                    }
+                }
+            }
+            if args.follow {
+                // A live stream runs forward in each device's sequence.
+                for row in page.entries.iter().rev() {
+                    line(row, args.json)?;
+                }
+            } else if !args.verify {
+                for row in &page.entries {
+                    line(row, false)?;
+                }
+                if page.entries.is_empty() {
+                    say("No matching activity.")?;
+                }
+            }
+        }
+        if args.verify && !page.verified {
+            return Err(Fail::quiet(2));
+        }
+        if !args.follow {
+            return Ok(());
+        }
+        for device in page.devices {
+            if query
+                .after
+                .get(&device.id)
+                .is_some_and(|seq| *seq > device.through)
+            {
+                return Err(Fail::new(
+                    "Activity was truncated or reset. Run vaultos audit --verify",
+                ));
+            }
+            query.after.insert(device.id, device.through);
+        }
+        initial = false;
+        while stamp(ctx) == before {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
