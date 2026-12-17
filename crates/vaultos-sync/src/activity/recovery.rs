@@ -141,6 +141,53 @@ impl Sync {
         }
     }
 
+    /// When `prepare_ff` or a rewind drops this device's own unpushed commits
+    /// past `base`, roll `archive.published` and `archive.published_commit`
+    /// back to `base`'s committed own checkpoint (preserving `received`,
+    /// `reports`, `acknowledged`, and `problems`) so the next push re-publishes
+    /// those entries for the new owners with no false gap or restart. Best-effort:
+    /// an activity archive issue must never block secrets from syncing.
+    pub(crate) fn rollback_unpushed_activity(&self, keys: &Keys, base: &str) {
+        let Ok(mut archive) = Archive::load(&self.data_dir, keys) else {
+            return;
+        };
+        let needs_rollback = match archive.published_commit.as_deref() {
+            Some(commit) => !self.git.contains(base, commit).unwrap_or(false),
+            None => archive.published.is_some(),
+        };
+        if !needs_rollback {
+            return;
+        }
+        let header = SignedHead::path(&keys.machine_id);
+        let at_base = self
+            .git
+            .rev_file(base, &header, MAX_HEAD as usize)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SignedHead>(&bytes).ok())
+            .filter(|signed| {
+                let h = &signed.head;
+                h.device == keys.machine_id
+                    && keys.group.as_deref().is_none_or(|g| h.group == g)
+                    && verify_signed(
+                        &keys.signing_public(),
+                        CONTEXT,
+                        &json!(h),
+                        &signed.signature,
+                    )
+            });
+        match at_base {
+            Some(signed) => {
+                archive.published = Some(signed);
+                archive.published_commit = Some(base.to_owned());
+            }
+            None => {
+                archive.published = None;
+                archive.published_commit = None;
+            }
+        }
+        let _ = archive.save(self, keys);
+    }
+
     /// Git needs every writer's files clean, including deletions and staged
     /// changes. Only move immediate children, so a substituted directory
     /// link can never redirect a rename outside the checkout.

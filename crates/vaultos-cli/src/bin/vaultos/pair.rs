@@ -311,6 +311,9 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, mode: PairMode<'_>)
     let waiting = sync.pending(store)?;
     if server {
         if waiting["joining"] != true && waiting["awaitingApproval"] != true {
+            if sync.git.is_repo() {
+                sync.prepare_ff(store)?;
+            }
             return Ok(json!({"identity": sync.identity(store)?}));
         }
         sync.resume_request(store)?;

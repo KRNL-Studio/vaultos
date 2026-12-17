@@ -27,6 +27,16 @@ pub const STATE_FILE: &str = "activity-state.enc";
 pub const CACHE_DIR: &str = "activity-segments";
 const DIR: &str = "audit";
 
+pub(crate) fn is_own_path(rel: &str, id: &str) -> bool {
+    if rel == SignedHead::path(id) {
+        return true;
+    }
+    let prefix = format!("{DIR}/{id}-");
+    rel.strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(".age"))
+        .is_some_and(|hex| is_hex(hex, 16))
+}
+
 /// A slot is never reused for a later range. Its path is derived, never
 /// supplied by the sender. The public directory contains no event text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

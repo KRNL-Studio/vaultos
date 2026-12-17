@@ -44,6 +44,7 @@ impl Running {
             .env("VAULTOS_SYNC_REPO", home.join("repo"))
             .env("VAULTOS_SYNC_NUDGE", nudge)
             .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(home)
             .stdin(Stdio::null())
@@ -294,7 +295,21 @@ fn a_nudge_cannot_hide_an_undelivered_push() {
     }
     let divergence = sb.git.divergence().expect("divergence");
     assert_eq!(divergence.behind, 0);
-    assert!(divergence.ahead > 0);
+    assert_eq!(divergence.ahead, 0);
+    drop(receiver);
+    let mut b_after = Store::new(server.join("data")).expect("b store");
+    b_after
+        .unlock(&SecretString::new(PASSWORD), None)
+        .expect("unlock b");
+    assert!(b_after
+        .find_item("Unsent", "EXAMPLE")
+        .expect("find unsent")
+        .is_some());
+    assert_eq!(
+        sb.status(&mut b_after).expect("status")["outgoing"],
+        1,
+        "unsent edit stays queued for regeneration on the next push"
+    );
 }
 
 #[test]
@@ -369,12 +384,14 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
             .current_dir(&checkout)
             .env("HOME", &primary)
             .env("GIT_ALLOW_PROTOCOL", "file")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .args(args)
             .status()
             .expect("git");
         assert!(status.success());
     };
+    let head_before_tamper = sb.git.head();
     git(&["pull", "-q", "--ff-only", "origin", "main"]);
     let rel = format!("records/{}.age", "0".repeat(64));
     std::fs::write(checkout.join(&rel), b"unsigned").expect("unsigned file");
@@ -401,7 +418,16 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         .owner("POST", "/remote/available", None)
         .expect_err("cannot request while halted");
     assert_eq!(error.status, Some(503));
-    assert_eq!(sa.git.head(), sb.git.head(), "no push after rejection");
+    assert_eq!(
+        sb.git.head(),
+        head_before_tamper,
+        "verify-before-move must leave HEAD untouched on rejection"
+    );
+    assert_eq!(
+        sa.git.head(),
+        sb.git.remote_head(),
+        "no push after rejection"
+    );
     drop(receiver);
     let mut verified = Store::new(server.join("data")).expect("synthetic store");
     verified

@@ -183,7 +183,8 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
         }
         assert!(Instant::now() < end, "remote webview timed out");
         if !confirmed && Instant::now() >= next {
-            server.fetch().expect("fetch decisions");
+            server.fetch_refs().expect("fetch decisions");
+            server.prepare_ff(&agent).expect("verify decisions");
             let plan = server
                 .reload_and_pull(&mut agent, false)
                 .expect("verify decisions");
@@ -197,7 +198,8 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    server.fetch().expect("fetch decisions");
+    server.fetch_refs().expect("fetch decisions");
+    server.prepare_ff(&agent).expect("verify decisions");
     let inbox = server
         .reload_and_pull(&mut agent, false)
         .expect("verify decisions")

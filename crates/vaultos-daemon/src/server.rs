@@ -242,6 +242,10 @@ impl Handle {
         self.0.autosync.refresh(&self.0);
     }
 
+    pub fn resume_sync(&self) {
+        self.0.autosync.resume(&self.0);
+    }
+
     /// Runs one sync round now, as `POST /sync` does. Blocks; call it off the UI thread.
     pub fn sync_round(&self) -> Result<Value, vaultos_sync::SyncError> {
         self.0.autosync.round(&self.0, true)

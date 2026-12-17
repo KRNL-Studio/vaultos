@@ -19,6 +19,7 @@ const PW: &str = "synthetic-autosync-password";
 fn git(args: &[&str]) {
     let out = Command::new("git")
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();

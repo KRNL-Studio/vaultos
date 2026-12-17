@@ -15,7 +15,9 @@ fn advertise(root: &Path, head: &str) {
 }
 
 pub(super) fn inbox(peer: &mut Peer) -> Option<Inbox> {
-    peer.sync.fetch().expect("fetch");
+    peer.sync
+        .fetch_and_prepare(&peer.store)
+        .expect("fetch and verify");
     peer.sync
         .reload_and_pull(&mut peer.store, false)
         .expect("verified pull")
@@ -182,10 +184,9 @@ fn signing_as_an_owner_is_insufficient_after_demotion_or_removal() {
                 .untrust_remote(&mut owner.store, &backup.id)
                 .expect("remove");
             assert_eq!(change["delivered"], true);
-            server.sync.fetch().expect("fetch removal");
             let halted = server
                 .sync
-                .reload_and_pull(&mut server.store, false)
+                .pull_remote(&mut server.store, false)
                 .expect_err("must confirm removal");
             assert!(halted.message.contains("removed from sync"));
             server
@@ -250,7 +251,10 @@ fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request(
     // Even if the checkout already contains the vote, a remote no longer
     // advertising that tip cannot get a decision out of this pull.
     advertise(root.path(), &vote);
-    server.sync.fetch().expect("fetched");
+    server
+        .sync
+        .fetch_and_prepare(&server.store)
+        .expect("fetched");
     // An ordinary wildcard fetch can succeed with no matching branch
     // and leave the cached origin/main (including the answer) intact.
     assert!(std::process::Command::new("git")
@@ -261,10 +265,14 @@ fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request(
         .success());
     server.sync.fetch().expect_err("missing remote branch");
     advertise(root.path(), &ask);
-    assert!(inbox(&mut server).is_none());
+    // Rewinding an unverified pull back to `ask` leaves no approval answers;
+    // even once `vote` is verified and pinned, advertising `ask` later yields None.
+    assert!(inbox(&mut server).is_none_or(|i| i.answers.is_empty()));
     advertise(root.path(), &vote);
     let delivered = inbox(&mut server).expect("latest tip");
     assert!(matches!(&delivered.answers[..], [answer] if sent.accepts(answer)));
+    advertise(root.path(), &ask);
+    assert!(inbox(&mut server).is_none());
 
     let cleared = send(&server, &[]);
     assert_ne!(cleared, vote);

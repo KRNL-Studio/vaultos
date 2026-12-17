@@ -327,7 +327,7 @@ impl Sync {
         let index = self.read_index(&keys)?;
         auth.verify_pin(&keys, &index)?;
         auth.require_member(&keys)?;
-        index.check_withheld_delivered(&auth)?;
+        index.check_withheld_delivered(&auth, &keys.machine_id)?;
         if index.authority.as_deref() != Some(auth.head())
             || index.transition.is_some()
             || index.has_unacknowledged_delivery()

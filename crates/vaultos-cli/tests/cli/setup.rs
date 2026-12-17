@@ -174,6 +174,7 @@ impl Server {
         let mut cmd = command_for(&self.env, &self.env.path("tools with spaces/vaultos"));
         cmd.env("PATH", self.path("fake-bin"))
             .env("FAKE_PID", std::process::id().to_string())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .args(["server", "setup"]);
@@ -426,6 +427,7 @@ fn keyed_vault_stays_manual_and_never_installs_a_password_credential() {
 fn local_git(env: &Env, args: &[&str]) {
     let status = piped(
         command_for(env, "git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .args(args),
@@ -437,6 +439,7 @@ fn local_git(env: &Env, args: &[&str]) {
 fn human(env: &Env, args: &[&str]) -> serde_json::Value {
     let out = piped(
         command(env)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .arg("--password-stdin")
@@ -887,7 +890,8 @@ fn device_admission_and_promotion_show_the_target_and_require_a_fresh_code() {
     let (server_code, id) = pending_ids(&output);
     let prompt = |args: &[&str]| {
         let mut cmd = command(&owner);
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .args(args);
         let mut tty = Pty::start(cmd);

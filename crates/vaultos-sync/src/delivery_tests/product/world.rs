@@ -19,6 +19,8 @@ const PRIVATE: &str = "Private";
 
 fn git_in(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .args(args)
         .current_dir(dir)
         .output()
@@ -890,6 +892,221 @@ impl World {
         self.converge_online();
     }
 
+    fn race_data_and_activity_vs_control(&mut self) {
+        self.converge_online();
+        let writer_idx = if self.offline != Some(2) { 2 } else { 1 };
+        if self.offline == Some(0) || self.offline == Some(writer_idx) {
+            return;
+        }
+        let key = format!("RACE_DATA_{}", self.counter);
+        let val = self.next_val("raced");
+        write(&mut self.peers[writer_idx], SHARED, &key, None, &val);
+        let _ = self.peers[writer_idx]
+            .store
+            .reveal(SHARED, &key, HUMAN)
+            .expect("race audit");
+        self.secrets
+            .insert((SHARED.to_owned(), key.clone(), None), val.clone());
+        let staged = self.peers[writer_idx]
+            .sync
+            .stage_push(&self.peers[writer_idx].store, None)
+            .expect("stage raced data+activity");
+
+        // Owner1 wins the race with a real control change (promote then demote Server1).
+        let target_id = self.peers[2].id.clone();
+        let new_role = if self.rng.usize(2) == 0 {
+            Role::Owner
+        } else {
+            Role::AgentServer
+        };
+        let owner = &mut self.peers[0];
+        let _ = owner.sync.set_role(&mut owner.store, &target_id, new_role);
+        // Ensure remote definitely moved even if Server1 already had new_role.
+        let flip = if new_role == Role::Owner {
+            Role::AgentServer
+        } else {
+            Role::Owner
+        };
+        assert_eq!(
+            owner
+                .sync
+                .set_role(&mut owner.store, &target_id, flip)
+                .expect("control race winner")["delivered"],
+            true
+        );
+        // Restore Server1 to AgentServer if flipped so role invariants remain steady.
+        if flip == Role::Owner {
+            assert_eq!(
+                owner
+                    .sync
+                    .set_role(&mut owner.store, &target_id, Role::AgentServer)
+                    .expect("restore server role")["delivered"],
+                true
+            );
+        }
+        assert_eq!(
+            self.peers[writer_idx].sync.deliver(&staged)["delivered"],
+            false
+        );
+        self.peers[writer_idx].restart();
+        self.converge_online();
+        check(&mut self.peers[0], SHARED, &key, None, &val);
+    }
+
+    fn race_conflict_choice_vs_control(&mut self) {
+        self.converge_online();
+        if self.offline == Some(0) || self.offline == Some(1) {
+            return;
+        }
+        let key = format!("RACE_CONF_{}", self.counter);
+        let base = self.next_val("rcbase");
+        write(&mut self.peers[0], SHARED, &key, None, &base);
+        self.peers[0].push();
+        self.peers[1].pull();
+
+        let v0 = self.next_val("rc0");
+        let v1 = self.next_val("rc1");
+        write(&mut self.peers[0], SHARED, &key, None, &v0);
+        self.peers[0].push();
+        write(&mut self.peers[1], SHARED, &key, None, &v1);
+
+        let choice = if self.rng.usize(2) == 0 {
+            ConflictChoiceKind::Local
+        } else {
+            ConflictChoiceKind::Remote
+        };
+        let winner = if choice == ConflictChoiceKind::Local {
+            v1.clone()
+        } else {
+            v0.clone()
+        };
+        {
+            let owner2 = &mut self.peers[1];
+            let err = owner2
+                .sync
+                .pull_remote(&mut owner2.store, false)
+                .expect_err("expected conflict before race");
+            assert!(err.conflicts > 0);
+            let review = owner2
+                .sync
+                .conflicts(&mut owner2.store)
+                .expect("conflict review");
+            let row = review
+                .conflicts
+                .iter()
+                .find(|r| r.local.key == key)
+                .expect("conflict row");
+            owner2.git(&["config", "remote.origin.receivepack", "false"]);
+            let resolved = owner2
+                .sync
+                .resolve_conflicts(
+                    &mut owner2.store,
+                    &review.digest,
+                    &[ConflictChoice {
+                        id: row.id.clone(),
+                        choice,
+                    }],
+                )
+                .expect("resolve conflict");
+            owner2.git(&["config", "--unset", "remote.origin.receivepack"]);
+            assert!(matches!(
+                resolved,
+                Resolution::Saved {
+                    delivered: false,
+                    ..
+                }
+            ));
+        }
+
+        // Owner1 delivers a control change while Owner2's conflict choice commit is unpushed.
+        let target_id = self.peers[2].id.clone();
+        {
+            let owner1 = &mut self.peers[0];
+            assert_eq!(
+                owner1
+                    .sync
+                    .set_role(&mut owner1.store, &target_id, Role::Owner)
+                    .expect("promote")["delivered"],
+                true
+            );
+            assert_eq!(
+                owner1
+                    .sync
+                    .set_role(&mut owner1.store, &target_id, Role::AgentServer)
+                    .expect("demote")["delivered"],
+                true
+            );
+        }
+
+        self.peers[1].restart();
+        self.secrets
+            .insert((SHARED.to_owned(), key.clone(), None), winner.clone());
+        self.converge_online();
+        check(&mut self.peers[0], SHARED, &key, None, &winner);
+    }
+
+    fn race_env_change_vs_control(&mut self) {
+        self.converge_online();
+        if self.offline == Some(0) || self.offline == Some(1) {
+            return;
+        }
+        let key = format!("RACE_ENV_{}", self.counter);
+        let base = self.next_val("rebase");
+        let dev0 = self.next_val("redev0");
+        let prod0 = self.next_val("reprod0");
+        write(&mut self.peers[0], SHARED, &key, None, &base);
+        write(&mut self.peers[0], SHARED, &key, Some("dev"), &dev0);
+        write(&mut self.peers[0], SHARED, &key, Some("prod"), &prod0);
+        self.peers[0].push();
+        self.peers[1].pull();
+
+        let dev1 = self.next_val("redev1");
+        let prod1 = self.next_val("reprod1");
+        write(&mut self.peers[1], SHARED, &key, Some("dev"), &dev1);
+        let staged = self.peers[1]
+            .sync
+            .stage_push(&self.peers[1].store, None)
+            .expect("stage env edit");
+
+        // Owner1 edits the independent prod slot AND pushes a control change.
+        write(&mut self.peers[0], SHARED, &key, Some("prod"), &prod1);
+        self.peers[0].push();
+        let target_id = self.peers[2].id.clone();
+        {
+            let owner1 = &mut self.peers[0];
+            assert_eq!(
+                owner1
+                    .sync
+                    .set_role(&mut owner1.store, &target_id, Role::Owner)
+                    .expect("promote")["delivered"],
+                true
+            );
+            assert_eq!(
+                owner1
+                    .sync
+                    .set_role(&mut owner1.store, &target_id, Role::AgentServer)
+                    .expect("demote")["delivered"],
+                true
+            );
+        }
+        assert_eq!(self.peers[1].sync.deliver(&staged)["delivered"], false);
+
+        self.peers[1].restart();
+        self.secrets
+            .insert((SHARED.to_owned(), key.clone(), None), base.clone());
+        self.secrets.insert(
+            (SHARED.to_owned(), key.clone(), Some("dev".into())),
+            dev1.clone(),
+        );
+        self.secrets.insert(
+            (SHARED.to_owned(), key.clone(), Some("prod".into())),
+            prod1.clone(),
+        );
+        self.converge_online();
+        check(&mut self.peers[0], SHARED, &key, Some("dev"), &dev1);
+        check(&mut self.peers[0], SHARED, &key, Some("prod"), &prod1);
+    }
+
     fn fault_push_rejected(&mut self) {
         let idx = self.pick_online(Some(SHARED));
         self.peers[idx].pull();
@@ -1222,6 +1439,9 @@ enum Step {
     FaultStaleHost,
     FaultOffline,
     FaultDamagedActivity,
+    RaceDataAndActivity,
+    RaceConflictChoice,
+    RaceEnvChange,
 }
 
 #[test]
@@ -1230,33 +1450,60 @@ fn multi_device_simulation() {
     let root = tempfile::tempdir().expect("simulation home");
     let mut world = World::new(seed, root.path());
 
-    // Every seed exercises all product features and faults in a shuffled order.
-    let mut plan = vec![
-        Step::Add,
-        Step::Edit,
-        Step::Rotate,
-        Step::Rename,
-        Step::Move,
-        Step::Delete,
-        Step::EnvConfigAndRemove,
-        Step::LinkChange,
-        Step::RestrictPrivate,
-        Step::CancelPairing,
-        Step::RemoveRetiring,
-        Step::RemoteApprove,
-        Step::RemoteDeny,
-        Step::ConflictNormal,
-        Step::ConflictOverride,
-        Step::FaultRejected,
-        Step::FaultAcceptedFailed,
-        Step::FaultStaleHost,
-        Step::FaultOffline,
-        Step::FaultDamagedActivity,
-    ];
+    // Every seed on Linux (or when VAULTOS_SIM_SEED / VAULTOS_SIM_FULL is set)
+    // exercises all product features, races and faults in a shuffled order.
+    // Default macOS `cargo test` uses a compact fixed subset so macOS CI stays
+    // well inside its timeout while deterministic race/crash/SIGKILL tests all run.
+    let full = !cfg!(target_os = "macos")
+        || std::env::var_os("VAULTOS_SIM_SEED").is_some()
+        || std::env::var_os("VAULTOS_SIM_FULL").is_some();
+    let mut plan = if full {
+        vec![
+            Step::Add,
+            Step::Edit,
+            Step::Rotate,
+            Step::Rename,
+            Step::Move,
+            Step::Delete,
+            Step::EnvConfigAndRemove,
+            Step::LinkChange,
+            Step::RestrictPrivate,
+            Step::CancelPairing,
+            Step::RemoveRetiring,
+            Step::RemoteApprove,
+            Step::RemoteDeny,
+            Step::ConflictNormal,
+            Step::ConflictOverride,
+            Step::FaultRejected,
+            Step::FaultAcceptedFailed,
+            Step::FaultStaleHost,
+            Step::FaultOffline,
+            Step::FaultDamagedActivity,
+            Step::RaceDataAndActivity,
+            Step::RaceConflictChoice,
+            Step::RaceEnvChange,
+        ]
+    } else {
+        vec![
+            Step::Add,
+            Step::Rotate,
+            Step::EnvConfigAndRemove,
+            Step::LinkChange,
+            Step::RestrictPrivate,
+            Step::CancelPairing,
+            Step::RemoveRetiring,
+            Step::RemoteApprove,
+            Step::ConflictNormal,
+            Step::FaultDamagedActivity,
+            Step::RaceDataAndActivity,
+            Step::RaceEnvChange,
+        ]
+    };
+    let default_extra = if full { 2 } else { 0 };
     let extra = std::env::var("VAULTOS_SIM_EXTRA_STEPS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2);
+        .unwrap_or(default_extra);
     let fillers = [Step::Add, Step::Edit, Step::Rotate, Step::FaultRejected];
     for _ in 0..extra {
         let pick = fillers[world.rng.usize(fillers.len())];
@@ -1291,6 +1538,9 @@ fn multi_device_simulation() {
                 offline_countdown = 3;
             }
             Step::FaultDamagedActivity => world.fault_damaged_activity(),
+            Step::RaceDataAndActivity => world.race_data_and_activity_vs_control(),
+            Step::RaceConflictChoice => world.race_conflict_choice_vs_control(),
+            Step::RaceEnvChange => world.race_env_change_vs_control(),
         }
         if world.offline.is_some() {
             if offline_countdown == 0 {

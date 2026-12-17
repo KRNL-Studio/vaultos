@@ -87,6 +87,8 @@ impl Env {
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
             .env("VAULTOS_DATA_DIR", &self.data)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("VAULTOS_SYNC_REPO")
             .env_remove("VAULTOS_AGENT_TOKEN")
             .env_remove("VAULTOS_AGENT_TOKEN_FILE")

@@ -584,23 +584,38 @@ retrying `cancel` or `dismiss` returns to publishing the `void` replacement. If
 the withheld entry remains on the remote and is verified by `vaultos sync pull`,
 VaultOS pins the remote history (preserving any peer records pushed on top of
 it), audits the delivery, and stops with `CONTROL_DELIVERED` naming the normal
-undo command (`vaultos sync untrust ID`, `vaultos sync role ID ROLE`,
-`vaultos sync scope set PROJECT --devices ...`, or re-enrolling a removed
-device). Status stays `CONTROL_DELIVERED` and new data pushes are held until
-you either run that undo command or acknowledge the notice with
-`vaultos sync dismiss TARGET` / `vaultos sync cancel` (which reports
-`deliveredOnRemote: true`, `pinned: true`, and `undoCommand`). Run
-`vaultos sync pull`, review the current devices and projects, then undo or
-repeat the change as needed. Any restrictions already delivered during pairing
-remain in force. A normal sync can continue once no tracked access notice
-remains. Keep `sync-index.json` intact so rollback and replay detection still
-work.
+undo command (`vaultos sync untrust ID`, `vaultos sync role ID ROLE`—or asking
+another owner to run it if your own device was demoted to `agent-server`,
+`vaultos sync scope set tag:TAG --devices all|ID,...` restoring the previous
+device set, or initializing and pairing a new device identity if a removed
+device must be replaced, because retired IDs and keys are refused). Status stays
+`CONTROL_DELIVERED` and new data pushes are held until you undo the change
+(including confirming another owner's removal with `vaultos sync untrust ID`) or
+acknowledge the notice with `vaultos sync dismiss TARGET` / `vaultos sync cancel`
+(which reports `acknowledged: true`, `deliveredOnRemote: true`, `pinned: true`,
+and `undoCommand`, exits 0, and resumes autosync). If the host has since hidden
+that pinned entry back to its pre-change commit, `vaultos sync cancel` and
+`vaultos sync dismiss` refuse to acknowledge it (so `push` never republishes an
+unwanted change) and instead publish an owner-signed `void` rooted at the
+pre-change remote commit. Run `vaultos sync pull`, review the current devices
+and projects, then undo or repeat the change as needed. Any restrictions already
+delivered during pairing remain in force. A normal sync can continue once no
+tracked access notice remains. Keep `sync-index.json` intact so rollback and
+replay detection still work.
 
-A manual push refuses a stale checkout. Pull first. Git refuses automatic
-rebases across changes to the format, device history or recipients. Preserve
-both checkouts, the vault and index if histories diverge. Do not publish
-commits encrypted for the old audience. Recover a consistent, trusted state
-before reapplying local edits under the verified policy.
+VaultOS verifies fetched remote commits in a temporary detached worktree before
+moving the local checkout. A failed verification or locked vault leaves `HEAD`
+and `sync-index.json` untouched; `sync pending` only fetches refs and inspects
+remote objects without advancing `HEAD`. When a manual push races a newer remote
+commit, push refuses (`REMOTE_CHANGED`) instead of blindly rebasing—pull first.
+If this device has unpushed data commits that raced an honest owner's access
+change, `pull` verifies the remote history first, advances the checkout in one
+recorded step, drops only this device's unpushed data commits, and lets the next
+push re-encrypt local vault edits for the current recipients without publishing
+stale ciphertext or discarding another device's records. Git still refuses
+automatic rebases across local unpushed control changes or cryptographic forks;
+see [recovering from a host-manufactured fork or stale sync index](RECOVERY.md#recovering-from-a-host-manufactured-fork-or-stale-sync-index)
+if histories diverge.
 
 Unexpected signatures, changed keys, unauthorized writes, damaged ciphertext,
 missing signed files and rollbacks stop sync. Sync refuses tracked Git control
@@ -669,10 +684,11 @@ example, if the host exposes it or a peer that has not received the `void`
 accepts it first), `cancel` reports `seenOnRemote: true` without clearing
 tracking; once verified and pinned by `vaultos sync pull`, sync stops with
 `CONTROL_DELIVERED` and `cancel` reports `deliveredOnRemote: true`,
-`pinned: true`, and the normal `undoCommand` to reverse it. Pure fast-forward
-pulls also record their base commit before verification so if a host serves and
-later withdraws an invalid or withheld commit, the next ordinary
-`vaultos sync pull` rewinds cleanly and reaches `IN_SYNC` without manual Git.
+`pinned: true`, and the normal `undoCommand` to reverse it. Pulls verify the
+fetched remote commit in a temporary detached worktree before moving the local
+checkout, and record their base commit across the checkout advance so even an
+interrupted pull whose remote commit is later withdrawn rewinds cleanly on the
+next ordinary `vaultos sync pull` without manual Git.
 VaultOS clears any stale staging worktree it created without touching unrelated
 worktrees. If interrupted during migration, retry `sync migrate`.
 Finish outstanding access changes and rotations before a portable backup.

@@ -359,6 +359,76 @@ exec git "$@"
         }
     }
 
+    struct UnrelatedHelpers {
+        children: Vec<std::process::Child>,
+    }
+
+    impl UnrelatedHelpers {
+        fn start(root: &Path) -> Self {
+            let other = root.join("unrelated-git-repo");
+            assert!(Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["init", "-q", "-b", "main"])
+                .arg(&other)
+                .status()
+                .expect("init unrelated repo")
+                .success());
+            let mut children = Vec::new();
+            children.push(
+                Command::new("git")
+                    .current_dir(&other)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["cat-file", "--batch"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("start unrelated git cat-file --batch"),
+            );
+            if let Ok(check) = Command::new("git")
+                .current_dir(&other)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["fsmonitor--daemon", "status"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                let stderr = String::from_utf8_lossy(&check.stderr);
+                if !stderr.contains("not a git command") && !stderr.contains("not supported") {
+                    if let Ok(mut fsmon) = Command::new("git")
+                        .current_dir(&other)
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .args(["fsmonitor--daemon", "run"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                        if fsmon.try_wait().ok().flatten().is_none() {
+                            children.push(fsmon);
+                        }
+                    }
+                }
+            }
+            Self { children }
+        }
+    }
+
+    impl Drop for UnrelatedHelpers {
+        fn drop(&mut self) {
+            for child in &mut self.children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     #[test]
     fn sigkill_mid_push() {
         if let Some(dir) = std::env::var_os(KILL_CHILD) {
@@ -382,6 +452,8 @@ exec git "$@"
         let mut rng = Rng::new(seed ^ 0x516b_1111);
         let root = tempfile::tempdir().expect("kill home");
         let home = root.path();
+        // Keep unrelated long-lived Git processes alive before any lock is created.
+        let _helpers = UnrelatedHelpers::start(home);
         std::fs::write(home.join("simulation-only"), []).expect("marker");
         let (mut a, mut b) = super::super::super::pair(home);
         a.store.create_project("Demo", HUMAN).expect("project");

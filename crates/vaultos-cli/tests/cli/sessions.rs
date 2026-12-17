@@ -943,13 +943,15 @@ fn local_multiplexer_ancestors_are_recognized_even_without_environment_markers()
     for name in ["tmux", "screen", "zellij"] {
         let shell = env.work.join(name);
         // Close the writer in a separate process so a concurrent test fork
-        // cannot transiently hold it open across this exec.
+        // cannot transiently hold it open across this exec. On macOS `/bin/sh`
+        // re-execs `/bin/bash`, so copy `/bin/bash` to keep the expected name.
+        let source = if cfg!(target_os = "macos") {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
         assert_eq!(
-            piped(
-                std::process::Command::new("cp").arg("/bin/sh").arg(&shell),
-                ""
-            )
-            .code,
+            piped(std::process::Command::new("cp").arg(source).arg(&shell), "").code,
             0
         );
         #[cfg(target_os = "macos")]

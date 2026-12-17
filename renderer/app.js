@@ -2236,6 +2236,12 @@ async function renderSync() {
                 const dismiss = el('<button class="btn ghost sm">' + (change.deliveredOnRemote ? "Acknowledge" : "Dismiss notice") + "</button>");
                 dismiss.onclick = () => busy(dismiss, change.deliveredOnRemote ? "Acknowledging…" : "Dismissing…", async () => {
                     const result = await human("syncDismiss", target);
+                    if (result?.acknowledged) {
+                        announce(result.undoCommand
+                            ? "Notice acknowledged. Undo the pinned change with: " + result.undoCommand
+                            : "Notice acknowledged.");
+                        return;
+                    }
                     if (result?.deliveredOnRemote) {
                         throw new Error(result.error || "The discarded access change took effect on the remote and is pinned. Review access and undo it if unwanted.");
                     }

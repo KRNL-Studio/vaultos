@@ -192,6 +192,22 @@ fn race(change: Change) {
     }
     assert_eq!(writer.sync.deliver(&staged)["delivered"], false);
     writer.restart();
+    if matches!(change, Change::Control(Action::Remove)) {
+        // Removing a peer requires each remaining device to confirm untrust
+        // before accepting the updated device list.
+        let halted = writer
+            .sync
+            .pull_remote(&mut writer.store, false)
+            .expect_err("must confirm peer removal");
+        assert!(
+            halted.message.contains("removed from sync"),
+            "unexpected removal error: {halted}"
+        );
+        writer
+            .sync
+            .untrust(&mut writer.store, &server.id)
+            .expect("confirm removal");
+    }
     let mut active = vec![&mut writer, &mut owner];
     if !matches!(change, Change::Control(Action::Remove)) {
         active.push(&mut server);
@@ -233,3 +249,260 @@ race_test!(data_vs_promotion, Change::Control(Action::Role));
 race_test!(data_vs_demotion, Change::Demote);
 race_test!(data_vs_removal, Change::Control(Action::Remove));
 race_test!(data_vs_cancellation, Change::Cancel);
+
+#[test]
+fn conflict_choice_vs_control_race() {
+    use crate::conflicts::{Choice as ConflictChoiceKind, ConflictChoice, Resolution};
+
+    let seed = seed();
+    let home = tempfile::tempdir().expect("conflict race home");
+    let (mut owner1, mut server, mut owner2) = trio(home.path());
+    owner1.store.create_project("Demo", HUMAN).expect("project");
+    write(&mut owner1, "Demo", "SHARED", None, "v0");
+    write(&mut owner1, "Demo", "BOTH_KEY", None, "b0");
+    write(&mut owner1, "Demo", "REMOTE_KEY", None, "r0");
+    owner1.push();
+    converge(&mut [&mut owner1, &mut owner2, &mut server]);
+
+    // Both owners concurrently edit all three keys to create real disputes.
+    write(&mut owner1, "Demo", "SHARED", None, "owner1-v1");
+    write(&mut owner1, "Demo", "BOTH_KEY", None, "owner1-b1");
+    write(&mut owner1, "Demo", "REMOTE_KEY", None, "owner1-r1");
+    owner1.push();
+
+    write(&mut owner2, "Demo", "SHARED", None, "owner2-v1");
+    write(&mut owner2, "Demo", "BOTH_KEY", None, "owner2-b1");
+    write(&mut owner2, "Demo", "REMOTE_KEY", None, "owner2-r1");
+
+    // owner2 pulls, sees all three disputes, and resolves them with Local, Both, Remote.
+    let err = owner2
+        .sync
+        .pull_remote(&mut owner2.store, false)
+        .expect_err("dispute expected");
+    assert_eq!(err.conflicts, 3, "expected 3 disputes: {err}");
+    let review = owner2.sync.conflicts(&mut owner2.store).expect("review");
+    assert_eq!(review.conflicts.len(), 3);
+    let mut choices = Vec::new();
+    let mut both_copy_name = String::new();
+    for row in &review.conflicts {
+        let choice = match row.local.key.as_str() {
+            "SHARED" => ConflictChoiceKind::Local,
+            "BOTH_KEY" => {
+                both_copy_name = row.both_name.clone();
+                ConflictChoiceKind::Both
+            }
+            "REMOTE_KEY" => ConflictChoiceKind::Remote,
+            other => panic!("unexpected conflict key {other}"),
+        };
+        choices.push(ConflictChoice {
+            id: row.id.clone(),
+            choice,
+        });
+    }
+
+    // Force owner2's push during resolve_conflicts to fail delivery after committing
+    // locally, while owner1 simultaneously delivers a control change (scope restriction).
+    owner2.git(&["config", "remote.origin.receivepack", "false"]);
+    let resolved = owner2
+        .sync
+        .resolve_conflicts(&mut owner2.store, &review.digest, &choices)
+        .expect("resolve conflicts");
+    owner2.git(&["config", "--unset", "remote.origin.receivepack"]);
+    match resolved {
+        Resolution::Saved {
+            resolved: count,
+            delivered,
+            ..
+        } => {
+            assert_eq!(count, 3);
+            assert!(!delivered, "delivery should fail to leave commit unpushed");
+        }
+        other => panic!("expected Saved resolution, got {other:?}"),
+    }
+
+    // owner1 wins the race with a real control change (promote server to Owner).
+    assert_eq!(
+        owner1
+            .sync
+            .set_role(&mut owner1.store, &server.id, Role::Owner)
+            .expect("promote")["delivered"],
+        true
+    );
+
+    owner2.restart();
+    converge(&mut [&mut owner2, &mut owner1, &mut server]);
+    for peer in [&mut owner1, &mut owner2, &mut server] {
+        check(peer, "Demo", "SHARED", None, "owner2-v1");
+        check(peer, "Demo", "BOTH_KEY", None, "owner2-b1");
+        check(peer, "Demo", &both_copy_name, None, "owner1-b1");
+        check(peer, "Demo", "REMOTE_KEY", None, "owner1-r1");
+    }
+    let _ = seed;
+}
+
+#[test]
+fn activity_batch_vs_control_race() {
+    let seed = seed();
+    let home = tempfile::tempdir().expect("activity race home");
+    let (mut owner1, mut server, mut owner2) = trio(home.path());
+    owner1.store.create_project("Demo", HUMAN).expect("project");
+    write(&mut owner1, "Demo", "TRACKED", None, "initial");
+    owner1.push();
+    converge(&mut [&mut owner1, &mut owner2, &mut server]);
+
+    // Establish an initial activity checkpoint from server.
+    let _ = server
+        .store
+        .reveal("Demo", "TRACKED", HUMAN)
+        .expect("baseline reveal");
+    server.push();
+    converge(&mut [&mut owner1, &mut owner2, &mut server]);
+
+    // Server creates a new activity batch and stages it locally (unpushed commit
+    // touching audit/<server>.json + segment + activity-state.enc published_commit).
+    let marker_key = format!("AUDIT_RACE_{seed}");
+    write(&mut server, "Demo", &marker_key, None, "synthetic-audit");
+    let _ = server
+        .store
+        .reveal("Demo", &marker_key, HUMAN)
+        .expect("race reveal");
+    let staged = server
+        .sync
+        .stage_push(&server.store, None)
+        .expect("stage server activity+data");
+
+    // Owner1 wins the race with an owner audience change (demote owner2),
+    // which changes auth.head() and the activity encryption recipients.
+    assert_eq!(
+        owner1
+            .sync
+            .set_role(&mut owner1.store, &owner2.id, Role::AgentServer)
+            .expect("demote owner2")["delivered"],
+        true
+    );
+    assert_eq!(server.sync.deliver(&staged)["delivered"], false);
+
+    server.restart();
+    converge(&mut [&mut server, &mut owner1, &mut owner2]);
+    check(&mut owner1, "Demo", &marker_key, None, "synthetic-audit");
+
+    // Verify server's activity was re-encrypted for the current owner audience
+    // and delivered with zero gaps, zero restarts, and zero problems.
+    let page = owner1
+        .sync
+        .activity(
+            &owner1.store,
+            &vaultos_core::activity::Query {
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .expect("read activity");
+    let server_src = page
+        .devices
+        .iter()
+        .find(|d| d.id == server.id)
+        .expect("server device in activity");
+    assert!(
+        server_src.problems.is_empty() && server_src.gaps.is_empty() && server_src.problem.is_none(),
+        "VAULTOS_SIM_SEED={seed}: unexpected server activity problems/gaps after race: {server_src:?}"
+    );
+    assert!(
+        page.entries.iter().any(|row| row.device_id == server.id
+            && row.action == "reveal"
+            && row.keys.iter().any(|k| k == &marker_key)),
+        "VAULTOS_SIM_SEED={seed}: missing server activity row for {marker_key} after race"
+    );
+}
+
+#[test]
+fn environment_change_vs_control_race() {
+    let seed = seed();
+    let home = tempfile::tempdir().expect("env race home");
+    let (mut owner1, mut server, mut owner2) = trio(home.path());
+    for project in ["Demo", "Consumer"] {
+        owner1
+            .store
+            .create_project(project, HUMAN)
+            .expect("project");
+    }
+    for env in ["dev", "prod"] {
+        owner1
+            .store
+            .configure_environment("Demo", env, Some(env == "prod"), HUMAN)
+            .expect("configure env");
+    }
+    write(&mut owner1, "Demo", "API_KEY", None, "base-val");
+    write(&mut owner1, "Demo", "API_KEY", Some("dev"), "dev-0");
+    write(&mut owner1, "Demo", "API_KEY", Some("prod"), "prod-0");
+    write(&mut owner1, "Demo", "ALT_SRC", None, "alt-val");
+    owner1
+        .store
+        .link_item("Consumer", "LINKED", "Demo", "API_KEY", false, HUMAN)
+        .expect("initial link");
+    owner1.push();
+    converge(&mut [&mut owner1, &mut owner2, &mut server]);
+
+    // Concurrent #106 catalog + override merge: both owners create "qa" and edit
+    // different override slots of Demo/API_KEY. owner1 pushes first; owner2 pulls
+    // (producing a #106 merged catalog + merged record), updates the link, and
+    // stages its push. Before owner2 delivers, owner1 wins with a control change!
+    owner1
+        .store
+        .configure_environment("Demo", "qa", Some(false), HUMAN)
+        .expect("owner1 qa");
+    write(&mut owner1, "Demo", "API_KEY", Some("prod"), "prod-1");
+    owner1.push();
+
+    owner2
+        .store
+        .configure_environment("Demo", "qa", Some(false), HUMAN)
+        .expect("owner2 qa");
+    owner2
+        .store
+        .configure_environment("Demo", "staging", Some(false), HUMAN)
+        .expect("owner2 staging");
+    write(&mut owner2, "Demo", "API_KEY", Some("dev"), "dev-1");
+    write(&mut owner2, "Demo", "API_KEY", Some("staging"), "staging-1");
+    owner2
+        .store
+        .delete_item("Consumer", "LINKED", HUMAN)
+        .expect("trash old link");
+    owner2
+        .store
+        .purge_item("Consumer", "LINKED", HUMAN)
+        .expect("purge old link");
+    owner2
+        .store
+        .link_item("Consumer", "LINKED", "Demo", "ALT_SRC", false, HUMAN)
+        .expect("relink to ALT_SRC");
+    owner2.pull();
+
+    let staged = owner2
+        .sync
+        .stage_push(&owner2.store, None)
+        .expect("stage merged env+link");
+
+    // owner1 wins the race with a real control change AND another prod edit.
+    write(&mut owner1, "Demo", "API_KEY", Some("prod"), "prod-2");
+    owner1.push();
+    assert_eq!(
+        owner1
+            .sync
+            .set_role(&mut owner1.store, &server.id, Role::Owner)
+            .expect("promote server")["delivered"],
+        true
+    );
+    assert_eq!(owner2.sync.deliver(&staged)["delivered"], false);
+
+    owner2.restart();
+    converge(&mut [&mut owner2, &mut owner1, &mut server]);
+    for peer in [&mut owner1, &mut owner2, &mut server] {
+        check(peer, "Demo", "API_KEY", None, "base-val");
+        check(peer, "Demo", "API_KEY", Some("dev"), "dev-1");
+        check(peer, "Demo", "API_KEY", Some("prod"), "prod-2");
+        check(peer, "Demo", "API_KEY", Some("staging"), "staging-1");
+        check(peer, "Consumer", "LINKED", None, "alt-val");
+    }
+    let _ = seed;
+}

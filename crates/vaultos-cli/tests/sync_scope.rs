@@ -105,6 +105,7 @@ impl Device {
             .env("XDG_RUNTIME_DIR", &self.home)
             .env("XDG_STATE_HOME", &self.home)
             .env("VAULTOS_SYNC_NUDGE", "off")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .current_dir(&self.home);
@@ -405,7 +406,8 @@ fn pair_checks_both_codes_and_limits_private_projects_before_adding_the_first_re
     let request: Value = serde_json::from_slice(&request.stdout).expect("request");
     assert_eq!(request["pending"], true);
     assert_eq!(a.sync(&["pending"])["pending"][0]["id"], server.id);
-    // Even a normal push by the owner while deciding shares no keys with the requester.
+    // Even a normal pull and push by the owner while deciding shares no keys with the requester.
+    a.pull();
     a.push();
     assert_eq!(server.decryptable(&records()), 0);
     assert!(!server.run(&["sync", "pull"], "").status.success());
@@ -844,6 +846,7 @@ fn migration_confirmation_gates_on_explicit_yes_or_reviewed_owners_flag() {
             .args(args)
             .current_dir(&d.repo)
             .env("HOME", &d.home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
             .status()

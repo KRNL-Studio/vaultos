@@ -376,7 +376,10 @@ fn an_admitted_owner_rejects_backdated_new_ranges_and_expiries() {
     server.pull();
     server.audit("AFTER");
     server.push();
-    later.sync.fetch().expect("fetch without accepting");
+    later
+        .sync
+        .fetch_and_prepare(&later.store)
+        .expect("fetch without accepting");
     let current = later.audit_head(&server);
     let keys = server.sync.keys(&server.store).expect("keys");
     let live = current["head"]["parts"]

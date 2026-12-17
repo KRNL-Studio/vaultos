@@ -617,6 +617,7 @@ fn refuses_old_and_foreign_repositories_and_a_tampered_index() {
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();

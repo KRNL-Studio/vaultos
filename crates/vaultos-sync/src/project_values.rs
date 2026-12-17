@@ -7,15 +7,15 @@ use vaultos_core::environments::{Catalog, Environment, NORMAL};
 /// Keep only device-keyed fingerprints of the last repository versions. The
 /// entire table (including which items even have overrides) is sealed inside
 /// the authenticated index. Bind each row to the existing whole-record base.
-#[derive(Serialize, Deserialize, PartialEq)]
-struct Parts {
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub(super) struct Parts {
     whole: String,
     normal: String,
     overrides: BTreeMap<String, String>,
 }
 
 impl Parts {
-    fn new(keys: &Keys, hash: &str, r: &Record) -> Self {
+    pub(super) fn new(keys: &Keys, hash: &str, r: &Record) -> Self {
         // These fields change on edits to *either* kind of value.
         let mut normal = r.clone();
         normal.rev = 1;
@@ -84,6 +84,48 @@ impl Index {
         if bases.is_empty() {
             self.value_bases = None;
         } else if changed || !existing.is_empty() {
+            let plain = Zeroizing::new(
+                serde_json::to_vec(&bases)
+                    .map_err(|_| SyncError::plain("Cannot save sync merge bases"))?,
+            );
+            self.value_bases = Some(Sealed::seal(
+                &keys.index_key("project-values"),
+                keys.machine_id.as_bytes(),
+                &plain,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_value_bases(
+        &mut self,
+        keys: &Keys,
+        updates: &BTreeMap<String, Option<Parts>>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        if self.value_bases.is_none() && updates.values().all(Option::is_none) {
+            return Ok(());
+        }
+        let mut bases = self.bases(keys)?;
+        let mut changed = false;
+        for (name, parts) in updates {
+            match parts {
+                Some(p) if self.records.get(name) == Some(&p.whole) => {
+                    if bases.get(name) != Some(p) {
+                        bases.insert(name.clone(), p.clone());
+                        changed = true;
+                    }
+                }
+                _ => {
+                    changed |= bases.remove(name).is_some();
+                }
+            }
+        }
+        if bases.is_empty() {
+            self.value_bases = None;
+        } else if changed {
             let plain = Zeroizing::new(
                 serde_json::to_vec(&bases)
                     .map_err(|_| SyncError::plain("Cannot save sync merge bases"))?,

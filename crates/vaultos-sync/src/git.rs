@@ -110,14 +110,6 @@ fn scrub_urls(text: &str) -> String {
     out
 }
 
-/// Git's own control files, wherever they are.
-fn control_file(rel: &str) -> bool {
-    matches!(
-        rel.rsplit('/').next().unwrap_or(rel),
-        ".gitignore" | ".gitattributes" | ".gitmodules"
-    )
-}
-
 fn clean_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -207,8 +199,32 @@ fn run_capture(
     .args(args)
     .envs(GIT_ENV)
     .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    #[cfg(test)]
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.stdin(Stdio::null());
-    capture(cmd, timeout, binary)
+    let out = capture(cmd, timeout, binary);
+    #[cfg(all(test, debug_assertions))]
+    {
+        vaultos_core::fs_safe::test_io::step("git-after");
+        if out.ok {
+            let step = match (args.first().copied(), args.get(1).copied()) {
+                (Some("fetch"), _) => Some("git:fetch"),
+                (Some("push"), _) => Some("git:push"),
+                (Some("merge"), _) => Some("git:merge"),
+                (Some("reset"), _) => Some("git:reset"),
+                (Some("rebase"), _) => Some("git:rebase"),
+                (Some("commit"), _) => Some("git:commit"),
+                (Some("worktree"), Some("add")) => Some("git:worktree-add"),
+                (Some("worktree"), Some("remove")) => Some("git:worktree-remove"),
+                _ => None,
+            };
+            if let Some(step) = step {
+                vaultos_core::fs_safe::test_io::step(step);
+            }
+        }
+    }
+    out
 }
 
 fn capture(mut cmd: Command, timeout: Duration, binary: Option<&mut Vec<u8>>) -> Out {
@@ -283,8 +299,6 @@ fn capture(mut cmd: Command, timeout: Duration, binary: Option<&mut Vec<u8>>) ->
         String::from_utf8_lossy(&stdout).trim_end().to_owned()
     };
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
-    #[cfg(all(test, debug_assertions))]
-    vaultos_core::fs_safe::test_io::step("git-after");
     match status {
         Some(s) if s.success() => Out {
             ok: true,
@@ -712,15 +726,8 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
-    /// Read a committed regular file from the fetched remote-tracking branch
-    /// without touching the working tree. Refuses symlinks and oversized blobs.
-    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
-            return Err("no branch or remote".into());
-        };
-        self.committed_file(&format!("{remote}/{branch}"), rel, max_bytes)
-    }
-
+    /// Read a committed regular file from `at` without touching the working
+    /// tree. Refuses symlinks and oversized blobs.
     pub(super) fn committed_file(
         &self,
         at: &str,
@@ -765,6 +772,91 @@ impl GitRepo {
             return Err("Incomplete Git object".into());
         }
         Ok(bytes)
+    }
+
+    pub(super) fn rev_file(
+        &self,
+        rev: &str,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.committed_file(rev, rel, max_bytes)
+    }
+
+    /// Read a committed regular file from the fetched remote-tracking branch
+    /// without touching the working tree. Refuses symlinks and oversized blobs.
+    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        self.committed_file(&format!("{remote}/{branch}"), rel, max_bytes)
+    }
+
+    /// List regular filenames directly inside `dir` on the fetched remote
+    /// tracking branch without touching the working tree.
+    pub(super) fn remote_list_dir(&self, dir: &str) -> Result<Vec<String>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        let remote_ref = format!("{remote}/{branch}");
+        let prefix = format!("{dir}/");
+        let ls = self.git(&["ls-tree", "--name-only", "-z", &remote_ref, "--", &prefix]);
+        if !ls.ok {
+            return Err(ls.error);
+        }
+        Ok(ls
+            .out
+            .split('\0')
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(super) fn merge_base(&self, a: &str, b: &str) -> Result<String, String> {
+        let r = self.git(&["merge-base", a, b]);
+        if r.ok && !r.out.is_empty() {
+            Ok(r.out)
+        } else {
+            Err(r.error)
+        }
+    }
+
+    pub(super) fn diff_paths(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        let r = self.git(&["diff", "--name-only", "-z", from, to]);
+        if !r.ok {
+            return Err(r.error);
+        }
+        Ok(r.out
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(super) fn touches_control_files(&self, from: &str, to: &str) -> Result<bool, String> {
+        let r = self.git(&[
+            "diff",
+            "--quiet",
+            from,
+            to,
+            "--",
+            super::MARKER,
+            super::AUTHORITY,
+            "recipients.txt",
+        ]);
+        if r.ok {
+            Ok(false)
+        } else {
+            // Confirm both revs are valid so we distinguish a real diff from a bad rev.
+            let check = self.git(&["rev-parse", "--verify", from]);
+            let check2 = self.git(&["rev-parse", "--verify", to]);
+            if check.ok && check2.ok {
+                Ok(true)
+            } else {
+                Err(r.error)
+            }
+        }
     }
 
     /// Unregister only the stale Git worktree entry whose `gitdir` points at
@@ -837,6 +929,7 @@ impl GitRepo {
     /// rotation or commit cannot strand the branch on a private fork.
     pub(super) fn add_detached(&self, path: &Path, base: &str) -> Result<(), String> {
         check_staging_checkout(path)?;
+        self.recover_commit()?;
         self.unregister_detached(path)?;
         let dir = path.to_str().ok_or("Invalid staging path")?;
         let result = self.git(&["worktree", "add", "--quiet", "--detach", "--", dir, base]);
@@ -1048,11 +1141,40 @@ impl GitRepo {
         if staged.out.is_empty() {
             return done(false);
         }
-        let c = self.git(&["commit", "--quiet", "-m", message]);
+        let identity = self.fallback_identity_env();
+        let c = run(
+            &self.dir,
+            &["commit", "--quiet", "-m", message],
+            LOCAL,
+            &identity,
+        );
         if !c.ok {
             return fail(c.error);
         }
         done(true)
+    }
+
+    fn fallback_identity_env(&self) -> Vec<(String, String)> {
+        let mut env = Vec::new();
+        let has_name = self.git(&["config", "--get", "user.name"]);
+        if !has_name.ok || has_name.out.trim().is_empty() {
+            if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+                env.push(("GIT_AUTHOR_NAME".into(), "VaultOS Sync".into()));
+            }
+            if std::env::var_os("GIT_COMMITTER_NAME").is_none() {
+                env.push(("GIT_COMMITTER_NAME".into(), "VaultOS Sync".into()));
+            }
+        }
+        let has_email = self.git(&["config", "--get", "user.email"]);
+        if !has_email.ok || has_email.out.trim().is_empty() {
+            if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+                env.push(("GIT_AUTHOR_EMAIL".into(), "sync@vaultos.local".into()));
+            }
+            if std::env::var_os("GIT_COMMITTER_EMAIL").is_none() {
+                env.push(("GIT_COMMITTER_EMAIL".into(), "sync@vaultos.local".into()));
+            }
+        }
+        env
     }
 
     /// Of `paths`, the files whose staged content is not their bytes on disk: an attribute,
@@ -1142,7 +1264,13 @@ impl GitRepo {
                 format!("uncommitted changes block the rebase: {}", files.join(", ")),
             );
         }
-        let r = self.git(&["rebase", "--quiet", &format!("{remote}/{branch}")]);
+        let identity = self.fallback_identity_env();
+        let r = run(
+            &self.dir,
+            &["rebase", "--quiet", &format!("{remote}/{branch}")],
+            LOCAL,
+            &identity,
+        );
         if r.ok {
             return Remote {
                 ok: true,
@@ -1154,45 +1282,27 @@ impl GitRepo {
         Remote::fail("GIT_HISTORY_DIVERGED", r.error)
     }
 
-    /// Pushes HEAD, rebasing once onto the remote if it moved, then fetches again to check
-    /// the remote now holds this commit.
+    /// Pushes HEAD and fetches again to confirm the remote holds this commit.
+    /// Never blindly rebases onto unverified remote commits or across access changes:
+    /// a lost race reports `REMOTE_CHANGED` so the caller verifies the remote first
+    /// and regenerates local ciphertext for the current recipient set.
     pub fn push(&self) -> Remote {
         let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
             return Remote::fail("NO_REMOTE", "no git remote configured");
         };
         let refspec = format!("HEAD:{branch}");
-        let mut r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
+        let r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
         if !r.ok {
             let f = self.fetch();
             if !f.ok {
                 return Remote::fail("REMOTE_UNREACHABLE", f.error);
             }
-            let rb = self.rebase_on_remote();
-            if !rb.ok {
-                return rb;
+            if self.divergence().is_ok_and(|d| d.behind > 0) {
+                return Remote::fail(
+                    "REMOTE_CHANGED",
+                    "The remote has newer commits. Pull and verify before pushing.",
+                );
             }
-            // The rebase brought in commits nothing has verified yet. Their ciphertext is
-            // checked by the next pull before anything is applied; a Git control file changes
-            // what this checkout commits from now on, so it stops the push here.
-            match self.tracked_paths(&["."]) {
-                Ok(all) => {
-                    let control: Vec<String> =
-                        all.into_iter().filter(|f| control_file(f)).collect();
-                    if !control.is_empty() {
-                        return Remote::fail(
-                            "SIGNATURE_INVALID",
-                            format!(
-                                "The remote added Git control files that change what sync commits; remove them with git rm: {}",
-                                control.join(", ")
-                            ),
-                        );
-                    }
-                }
-                Err(e) => return Remote::fail("GIT_HISTORY_DIVERGED", e),
-            }
-            r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
-        }
-        if !r.ok {
             return Remote::fail("PUSH_REJECTED", r.error);
         }
         let readback = self.net(&["fetch", "--quiet", &remote], &remote);
@@ -1307,5 +1417,39 @@ mod tests {
             scrub_urls("ssh://git.example.invalid/r.git and git@host:r.git"),
             "ssh://git.example.invalid/r.git and git@host:r.git"
         );
+    }
+
+    #[test]
+    fn commits_without_local_identity_and_preserves_user_identity() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo = root.path().join("cloned");
+        assert!(Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-q", "-b", "main"])
+            .arg(&repo)
+            .status()
+            .expect("git init")
+            .success());
+        let git = GitRepo::new(&repo);
+        std::fs::write(repo.join("one"), b"first").expect("write");
+        let first = git.commit_paths(&["one".into()], "first", &[]);
+        assert!(first.committed, "{:?}", first.error);
+        // Never mutate local .git/config to inject a fallback identity.
+        assert!(!git.git(&["config", "--local", "--get", "user.name"]).ok);
+        assert!(!git.git(&["config", "--local", "--get", "user.email"]).ok);
+
+        // When the user configured an identity, keep it untouched.
+        assert!(git.git(&["config", "user.name", "Custom User"]).ok);
+        assert!(
+            git.git(&["config", "user.email", "custom@example.invalid"])
+                .ok
+        );
+        std::fs::write(repo.join("two"), b"second").expect("write");
+        let second = git.commit_paths(&["two".into()], "second", &[]);
+        assert!(second.committed, "{:?}", second.error);
+        let author = git.git(&["log", "-1", "--format=%an <%ae>"]);
+        assert!(author.ok);
+        assert_eq!(author.out, "Custom User <custom@example.invalid>");
     }
 }

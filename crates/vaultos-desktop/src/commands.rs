@@ -814,7 +814,13 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             v["autoSync"] = app.sync_status().unwrap_or(Value::Null);
             Ok(v)
         }
-        "syncPush" => sync_call(app, |sync, s| sync.push_remote(s, None)).await,
+        "syncPush" => {
+            let out = sync_call(app, |sync, s| sync.push_remote(s, None)).await?;
+            if out["delivered"] == true {
+                app.resume_sync();
+            }
+            Ok(out)
+        }
         "syncPull" => sync_call(app, |sync, s| sync.pull_remote(s, false)).await,
         "syncInit" => {
             let label = a.str(0, "machine label")?;

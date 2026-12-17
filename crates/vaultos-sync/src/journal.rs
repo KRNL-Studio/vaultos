@@ -60,7 +60,10 @@ impl Sync {
         if bytes.len() as u64 > MAX_MANIFEST {
             return Err(SyncError::plain("Sync push journal too large"));
         }
-        Ok(atomic_write(&self.journal_path(), &bytes)?)
+        atomic_write(&self.journal_path(), &bytes)?;
+        #[cfg(all(test, debug_assertions))]
+        vaultos_core::fs_safe::test_io::step("journal_write");
+        Ok(())
     }
 
     /// HEAD usually has all the old bytes. A local folder, a first commit,
