@@ -342,6 +342,9 @@ pub fn refresh_tray(app: &AppHandle) {
     }
     // Notifications name no keys: they can show on the lock screen.
     let last = s.last_pending.swap(pending, Ordering::SeqCst);
+    if last != pending && s.human_unlocked() {
+        s.emit("main", "vault:reviews-changed");
+    }
     if lock(&s.prefs).notify_approvals && pending > last {
         let body = if pending == 1 {
             "1 request is waiting in Projects.".to_owned()
@@ -533,7 +536,7 @@ pub fn menu_event(app: &AppHandle, id: &str) {
         "lock" => state(app).lock(true),
         "settings" => show_main(app, Some(json!({ "name": "settings" }))),
         "search" => show_main(app, Some(json!({ "name": "search" }))),
-        "pending" => show_main(app, Some(json!({ "name": "projects" }))),
+        "pending" => show_main(app, Some(json!({ "name": "reviews" }))),
         "github" => {
             let _ = open_external("https://github.com/KRNL-Studio/vaultos#readme");
         }

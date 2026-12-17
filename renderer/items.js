@@ -620,6 +620,7 @@ async function renderWatchtower() {
 const ACTION_LABELS = {
     create_secret: "Created",
     update_secret: "Edited",
+    conflict_version: "Other version from sync",
     update_meta: "Details changed",
     trash_secret: "Moved to the Trash",
     restore_secret: "Restored",

@@ -145,9 +145,9 @@ pub(super) fn run(ctx: &Ctx, connect: Connect) -> Result<()> {
     let approval = if summary.get("deletedProjectIds").is_some() {
         "A requested project was deleted. Review vaultos requests and dismiss that request with vaultos deny before requesting access again."
     } else if summary["awaitingEnrollment"] == true {
-        "Review enrollment and any requested projects together in VaultOS → Projects."
+        "Review enrollment and any requested projects together in VaultOS → Projects → Needs your review."
     } else if summary["pending"].as_array().is_some_and(|a| !a.is_empty()) {
-        "Project access requires approval. Review with vaultos requests and use vaultos approve ID, or use VaultOS → Projects."
+        "Project access requires approval. Review with vaultos requests and use vaultos approve ID, or use VaultOS → Projects → Needs your review."
     } else {
         "No new project access is awaiting approval."
     };

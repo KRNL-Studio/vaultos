@@ -1,12 +1,12 @@
 //! Real CLI, independent synthetic vaults, homes and checkouts, one local bare remote.
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::process::CommandExt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 use vaultos_core::canon::canonical_json;
 use vaultos_core::crypto::{b64, hkdf, hmac_sha256, sha256_hex, sign_ed25519, unb64_array};
 use vaultos_core::secret::{Key32, SecretValue};
@@ -87,10 +87,9 @@ impl Device {
         d
     }
 
-    fn run(&self, args: &[&str], value: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
-            .arg("--password-stdin")
-            .args(args)
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
+        command
             .env("VAULTOS_DATA_DIR", &self.data)
             .env("VAULTOS_SYNC_REPO", &self.repo)
             .env("HOME", &self.home)
@@ -102,7 +101,15 @@ impl Device {
             .env("VAULTOS_SYNC_NUDGE", "off")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
-            .current_dir(&self.home)
+            .current_dir(&self.home);
+        command
+    }
+
+    fn run(&self, args: &[&str], value: &str) -> Output {
+        let mut child = self
+            .command()
+            .arg("--password-stdin")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -778,132 +785,19 @@ fn run_interactive_cli(
     answer: &str,
     inspect: impl FnOnce(&str),
 ) -> Output {
-    fn until(tty: &mut std::fs::File, prompt: &str) -> String {
-        let mut bytes = Vec::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !bytes.ends_with(prompt.as_bytes()) {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .expect("timed out waiting for terminal prompt");
-            let mut fd = libc::pollfd {
-                fd: tty.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let wait_ms = remaining.as_millis().min(15_000) as libc::c_int;
-            // SAFETY: fd points to one initialized poll descriptor.
-            assert_eq!(
-                unsafe { libc::poll(&mut fd, 1, wait_ms) },
-                1,
-                "waiting for {prompt}; saw: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-            let mut buf = [0; 1024];
-            let n = tty.read(&mut buf).expect("read tty");
-            assert!(
-                n > 0,
-                "terminal closed before {prompt}; saw: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-            bytes.extend_from_slice(&buf[..n]);
-        }
-        String::from_utf8(bytes).expect("utf8 tty output")
-    }
+    terminal::interact(device.command().args(args), PASSWORD, |tty| {
+        inspect(&tty.until("[y/N] "));
+        tty.reply(answer);
+    })
+}
 
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty writes two fresh descriptors. No name or settings requested.
-    let (mut tty, terminal) = unsafe {
-        use std::ptr::null_mut;
-        assert_eq!(
-            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
-            0
-        );
-        for fd in [master, slave] {
-            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        }
-        (
-            std::fs::File::from_raw_fd(master),
-            std::fs::File::from_raw_fd(slave),
-        )
-    };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
-    command
-        .args(args)
-        .env("VAULTOS_DATA_DIR", &device.data)
-        .env("VAULTOS_SYNC_REPO", &device.repo)
-        .env("HOME", &device.home)
-        .env("XDG_CONFIG_HOME", &device.home)
-        .env("XDG_DATA_HOME", &device.home)
-        .env("XDG_CACHE_HOME", &device.home)
-        .env("XDG_RUNTIME_DIR", &device.home)
-        .env("XDG_STATE_HOME", &device.home)
-        .env("VAULTOS_SYNC_NUDGE", "off")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_ALLOW_PROTOCOL", "file")
-        .current_dir(&device.home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: the child only performs system calls on its own descriptors
-    // before exec. The parent keeps its terminal and session unchanged.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().expect("spawn interactive CLI");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(b"y\n")
-        .expect("pipe decoy yes");
-    until(&mut tty, "Master password: ");
-    writeln!(tty, "{PASSWORD}").expect("send password");
-    let details = until(&mut tty, "[y/N] ");
-    inspect(&details);
-    writeln!(tty, "{answer}").expect("send confirmation");
-    // macOS blocks the session leader's exit until its terminal output is read.
-    let drain = std::thread::spawn(move || {
-        let mut buf = [0; 1024];
-        while matches!(tty.read(&mut buf), Ok(n) if n > 0) {}
-    });
-    let mut stdout_pipe = child.stdout.take().expect("stdout");
-    let mut stderr_pipe = child.stderr.take().expect("stderr");
-    let read_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let read_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        match child.try_wait().expect("poll child") {
-            Some(status) => break status,
-            None if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            None => {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("interactive CLI did not exit within 20s");
-            }
-        }
-    };
-    drop(terminal);
-    drain.join().expect("drain tty");
-    Output {
-        status,
-        stdout: read_out.join().expect("stdout"),
-        stderr: read_err.join().expect("stderr"),
-    }
+#[test]
+fn interrupt_at_the_password_prompt_restores_terminal_echo() {
+    use std::os::unix::process::ExitStatusExt;
+    let root = group();
+    let device = Device::unconfigured(root.path(), "Owner");
+    let out = terminal::interact(device.command().args(["sync", "resolve"]), "\x03", |_| {});
+    assert_eq!(out.status.signal(), Some(libc::SIGINT));
 }
 
 #[test]
@@ -1089,4 +983,266 @@ fn migration_confirmation_gates_on_explicit_yes_or_reviewed_owners_flag() {
     assert_eq!(body["confirmed"], true, "{body}");
     assert_eq!(body["role"], "agent-server");
     assert!(pinned_group(&c).is_string());
+}
+
+#[test]
+fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result() {
+    let root = group();
+    let a = Device::join(root.path(), "Laptop", "owner", &[]);
+    let b = Device::join(root.path(), "Office", "owner", &[&a]);
+    for key in ["LEFT", "RIGHT"] {
+        a.put("Work", key, "synthetic-initial");
+    }
+    a.push();
+    b.pull();
+    for key in ["LEFT", "RIGHT", "NEW"] {
+        a.put("Work", key, "synthetic-local");
+        b.put("Work", key, "synthetic-other");
+    }
+    b.push();
+    assert!(!a.run(&["sync", "pull"], "").status.success());
+    let status = a.run(&["sync", "status"], "");
+    assert_eq!(status.status.code(), Some(2));
+    let info: Value = serde_json::from_slice(&status.stdout).expect("sync status");
+    assert_eq!(info["state"], "CONFLICTS_PENDING");
+    let text = a.run(&["sync", "conflicts"], "");
+    let text = std::str::from_utf8(&text.stdout).expect("plain listing");
+    assert!(text.contains("LEFT") && text.contains("Office") && text.contains("Value different"));
+    assert!(text.contains("separate items") && text.contains("NEW_COPY"));
+    assert!(!text.contains("synthetic-"));
+    let list = a.sync(&["conflicts", "--json"]);
+    assert!(!list.to_string().contains("synthetic-"));
+    let rows = list["conflicts"].as_array().expect("rows");
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .any(|row| row["separateItems"] == true && row["local"]["key"] == "NEW"));
+    let push = a.run(&["sync", "push"], "");
+    assert!(!push.status.success());
+    assert!(String::from_utf8_lossy(&push.stderr).contains("Concurrent changes need review"));
+    b.pull();
+    b.read("Work", "LEFT", "synthetic-other");
+    b.read("Work", "RIGHT", "synthetic-other");
+    b.read("Work", "NEW", "synthetic-other");
+    let choice = |row: &Value| {
+        let keep = if row["local"]["key"] == "LEFT" {
+            "both"
+        } else {
+            "remote"
+        };
+        format!("{}={keep}", row["id"].as_str().expect("id"))
+    };
+    let (first, second, third) = (choice(&rows[0]), choice(&rows[1]), choice(&rows[2]));
+    let digest = list["digest"].as_str().expect("digest");
+    for invalid in [
+        vec![],
+        vec!["--non-interactive"],
+        vec!["--choice", &first],
+        vec!["--digest", digest, "--choice", &first],
+        vec![
+            "--digest", digest, "--choice", &first, "--choice", &first, "--choice", &third,
+        ],
+    ] {
+        let args = [&["sync", "resolve"][..], &invalid].concat();
+        assert!(!a.run(&args, "").status.success());
+    }
+    b.put("Work", "RIGHT", "synthetic-changed");
+    b.push();
+    let stale = a.run(
+        &[
+            "sync", "resolve", "--digest", digest, "--choice", &first, "--choice", &second,
+            "--choice", &third,
+        ],
+        "",
+    );
+    assert!(!stale.status.success());
+    let out: Value = serde_json::from_slice(&stale.stdout).expect("new review");
+    assert_eq!(out["status"], "changed");
+    a.read("Work", "LEFT", "synthetic-local");
+    a.read("Work", "RIGHT", "synthetic-local");
+    let review = &out["review"];
+    let fresh = review["conflicts"].as_array().expect("new conflicts");
+    assert_eq!(fresh.len(), 3);
+    let saved = a.sync(&[
+        "resolve",
+        "--non-interactive",
+        "--digest",
+        review["digest"].as_str().expect("new digest"),
+        "--choice",
+        &choice(&fresh[0]),
+        "--choice",
+        &choice(&fresh[1]),
+        "--choice",
+        &choice(&fresh[2]),
+    ]);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["delivered"], true);
+    assert_eq!(saved["resolved"], 3);
+    b.pull();
+    for peer in [&a, &b] {
+        peer.read("Work", "LEFT", "synthetic-local");
+        peer.read("Work", "LEFT_COPY", "synthetic-other");
+        peer.read("Work", "RIGHT", "synthetic-changed");
+        peer.read("Work", "NEW", "synthetic-other");
+        assert_eq!(peer.sync(&["conflicts", "--json"])["conflicts"], json!([]));
+    }
+}
+
+#[test]
+fn conflict_cli_interactive_reveals_only_to_the_terminal_and_confirms_the_whole_set() {
+    let root = group();
+    let a = Device::join(root.path(), "Laptop", "owner", &[]);
+    let b = Device::join(root.path(), "Office", "owner", &[&a]);
+    a.put("Work", "FIRST", "synthetic-initial");
+    a.put("Work", "SECOND", "synthetic-initial");
+    a.push();
+    b.pull();
+    for key in ["FIRST", "SECOND"] {
+        a.put("Work", key, "synthetic-this");
+        b.put("Work", key, "synthetic-that");
+    }
+    b.push();
+    let resolve = |review: fn(&mut terminal::Terminal)| {
+        terminal::interact(a.command().args(["sync", "resolve"]), PASSWORD, review)
+    };
+    const PROMPT: &str = "or [q]uit? ";
+    let cancel = resolve(|tty| {
+        assert!(!tty.until(PROMPT).contains("synthetic-"));
+        tty.reply("show remote");
+        assert!(tty.until(PROMPT).contains("synthetic-that"));
+        tty.reply("b");
+        tty.until(PROMPT);
+        tty.reply("r");
+        let summary = tty.until("[y/N] ");
+        assert!(summary.contains("FIRST") && summary.contains("SECOND"));
+        tty.reply("");
+    });
+    assert!(!cancel.status.success());
+    for output in [cancel.stdout, cancel.stderr] {
+        assert!(!String::from_utf8_lossy(&output).contains("synthetic-"));
+    }
+    assert_eq!(
+        a.sync(&["conflicts", "--json"])["conflicts"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        2
+    );
+    // A reveal also checks the pair. If a peer moved during review, the
+    // terminal must keep the first selection and ask about just the new pair.
+    let mut changed = "";
+    let refreshed = terminal::interact(a.command().args(["sync", "resolve"]), PASSWORD, |tty| {
+        tty.until(PROMPT);
+        tty.reply("l");
+        let next = tty.until(PROMPT);
+        changed = if next.contains("FIRST") {
+            "FIRST"
+        } else {
+            "SECOND"
+        };
+        b.put("Work", changed, "synthetic-refreshed");
+        b.push();
+        tty.reply("show remote");
+        let prompt = tty.until(PROMPT);
+        assert!(prompt.contains("Kept choices for 1 unchanged") && prompt.contains(changed));
+        assert!(!prompt.contains("synthetic-"));
+        tty.reply("b");
+        tty.until("[y/N] ");
+        tty.reply("no");
+    });
+    assert!(!refreshed.status.success());
+    assert!(!String::from_utf8_lossy(&refreshed.stdout).contains("synthetic-"));
+    let confirmed = resolve(|tty| {
+        tty.until(PROMPT);
+        tty.reply("n");
+        let summary = tty.until("[y/N] ");
+        assert!(summary.contains("FIRST") && summary.contains("SECOND"));
+        assert!(summary.contains("Value different"));
+        tty.reply("yes");
+    });
+    assert!(confirmed.status.success());
+    let saved: Value = serde_json::from_slice(&confirmed.stdout).expect("result");
+    assert_eq!(saved["delivered"], true);
+    b.pull();
+    for key in ["FIRST", "SECOND"] {
+        let value = if key == changed {
+            "synthetic-refreshed"
+        } else {
+            "synthetic-that"
+        };
+        a.read("Work", key, value);
+        b.read("Work", key, value);
+    }
+}
+
+#[test]
+fn conflict_cli_recovers_an_older_interrupted_push_before_listing_the_actual_choices() {
+    let root = group();
+    let a = Device::join(root.path(), "Laptop", "owner", &[]);
+    let b = Device::join(root.path(), "Office", "owner", &[&a]);
+    a.put("Work", "MOVED", "synthetic-base");
+    a.put("Work", "PEER", "synthetic-base");
+    let mut store = a.store();
+    store.create_project("Other", "human").expect("project");
+    for (from, to) in [("Work", "Other"), ("Other", "Work")] {
+        store.move_item(from, "MOVED", to, "human").expect("move");
+    }
+    let moved = store
+        .sync_records()
+        .expect("records")
+        .into_iter()
+        .find(|r| r.record.key == "MOVED")
+        .expect("moved record");
+    let name = vaultos_sync::opaque(&format!("{}:{}", moved.project_id, moved.record.id));
+    let path = format!("records/{name}.age");
+    let keys = store.sync_keys().expect("keys").expect("enrolled");
+    let seed = Key32::from_bytes(
+        unb64_array(keys.open()["signingSeed"].as_str().expect("seed"), "seed").expect("key"),
+    );
+    drop(store);
+    a.push();
+    b.pull();
+    b.put("Work", "PEER", "synthetic-peer");
+    b.push();
+    assert_eq!(a.sync(&["conflicts", "--json"])["conflicts"], json!([]));
+    a.put("Work", "MOVED", "synthetic-edited");
+
+    // Recreate the old names-only journal independently of the new writer.
+    // The old record has been replaced, but its manifest is still at HEAD.
+    let key = hkdf(
+        seed.expose(),
+        a.id.as_bytes(),
+        b"vaultos/v4/sync-index/journal",
+    );
+    let mut j = json!({"format": 4, "names": [path]});
+    j["mac"] = json!(b64(&hmac_sha256(&key, canonical_json(&j).as_bytes())));
+    let journal = a.data.join("sync-push.journal");
+    std::fs::write(&journal, j.to_string()).expect("legacy journal");
+    std::fs::write(a.repo.join(path), b"interrupted write").expect("unsigned file");
+    a.put("Work", "PEER", "synthetic-local");
+
+    let review = a.sync(&["conflicts", "--json"]);
+    assert!(!journal.exists());
+    let rows = review["conflicts"].as_array().expect("review");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["local"]["key"], "PEER");
+    for action in ["pull", "push"] {
+        let out = a.run(&["sync", action], "");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Concurrent changes need review"));
+    }
+    let saved = a.sync(&[
+        "resolve",
+        "--digest",
+        review["digest"].as_str().expect("digest"),
+        "--choice",
+        &format!("{}=both", rows[0]["id"].as_str().expect("id")),
+    ]);
+    assert_eq!(saved["delivered"], true);
+    b.pull();
+    for peer in [&a, &b] {
+        peer.read("Work", "MOVED", "synthetic-edited");
+        peer.read("Work", "PEER", "synthetic-local");
+        peer.read("Work", "PEER_COPY", "synthetic-peer");
+    }
 }

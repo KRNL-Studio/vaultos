@@ -503,7 +503,11 @@ impl Store {
                 restorable: e.payload.is_some()
                     && matches!(
                         e.action.as_str(),
-                        "create_secret" | "update_secret" | "move_secret" | "delete_secret"
+                        "create_secret"
+                            | "update_secret"
+                            | "move_secret"
+                            | "delete_secret"
+                            | "conflict_version"
                     ),
                 entry: HistorySummary {
                     id: e.id.clone(),
@@ -520,8 +524,9 @@ impl Store {
     }
 
     /// Makes the item as it was after the change `history_id` (before it, for a deletion) its
-    /// current version. Who owns it, which agents may edit it and its approval stay as they
-    /// are now, and so do its attachments. The restore is itself a change that Undo reverts.
+    /// current version. Keep ownership, delegation and attachments. If either
+    /// version needs approval, the restored value still needs review. The
+    /// restore is itself a change that Undo reverts.
     pub fn restore_version(&mut self, history_id: &str, actor: &str) -> Result<String> {
         forbidden_unless_human(actor, "restoring a version")?;
         self.mutate(|k, st| {
@@ -541,18 +546,28 @@ impl Store {
                 .filter(|_| {
                     matches!(
                         e.action.as_str(),
-                        "create_secret" | "update_secret" | "move_secret" | "delete_secret"
+                        "create_secret"
+                            | "update_secret"
+                            | "move_secret"
+                            | "delete_secret"
+                            | "conflict_version"
                     )
                 })
                 .and_then(|v| serde_json::from_value(v).ok())
                 .ok_or_else(|| Error::invalid("This change has no version to restore"))?;
             let now = now_iso();
-            let found = st.projects.iter().enumerate().find_map(|(pi, p)| {
+            let mut matches = st.projects.iter().enumerate().filter_map(|(pi, p)| {
                 p.items
                     .iter()
                     .position(|i| i.id == version.id)
                     .map(|ii| (pi, ii))
             });
+            let found = matches.next();
+            if matches.next().is_some() {
+                return Err(Error::Conflict(
+                    "More than one item has this version's ID".into(),
+                ));
+            }
             let mut next = version.clone();
             next.updated_at.clone_from(&now);
             next.modified_by = HUMAN.to_owned();
@@ -562,10 +577,16 @@ impl Store {
                     let p = &st.projects[pi];
                     let cur = k.record(p, &p.items[ii])?;
                     next.key.clone_from(&cur.key);
-                    next.rev = cur.rev.max(version.rev) + 1;
+                    next.rev = cur
+                        .rev
+                        .max(version.rev)
+                        .checked_add(1)
+                        .ok_or_else(|| Error::invalid("Invalid revision"))?;
                     next.owner.clone_from(&cur.owner);
                     next.editable_by.clone_from(&cur.editable_by);
-                    next.inject_approved = cur.inject_approved;
+                    // A version waiting for review stays pending even if
+                    // the version it replaces was already approved.
+                    next.inject_approved = cur.inject_approved && version.inject_approved;
                     next.attachments.clone_from(&cur.attachments);
                     next.secret_changed_at = if secret_changed(&cur, &next) {
                         now.clone()
@@ -592,7 +613,10 @@ impl Store {
                             version.key, st.projects[pi].meta.name
                         )));
                     }
-                    next.rev = version.rev + 1;
+                    next.rev = version
+                        .rev
+                        .checked_add(1)
+                        .ok_or_else(|| Error::invalid("Invalid revision"))?;
                     // Their files went with the item.
                     next.attachments.clear();
                     let item = k.item_from_record(&st.projects[pi], &next)?;

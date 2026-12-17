@@ -511,6 +511,7 @@ impl Sync {
             .ok_or_else(|| SyncError::plain("No device with that id"))?
             .label
             .clone();
+        self.recover_push(store)?;
         let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         if checked.files.iter().any(|(path, entry)| {
             auth.rotations

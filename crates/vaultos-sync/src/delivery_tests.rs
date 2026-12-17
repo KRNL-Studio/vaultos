@@ -2630,3 +2630,5 @@ fn atomic_void_staging_eliminates_two_write_crash_window() {
         "IN_SYNC"
     );
 }
+
+mod conflict_tests;

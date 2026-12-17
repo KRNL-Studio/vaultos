@@ -256,17 +256,23 @@ See the [threat model](../SECURITY.md#sync-format-4).
 | Command | What it does |
 | --- | --- |
 | `vaultos sync status` | Checks the local snapshot and fetches the remote ref. Exits 2 unless `IN_SYNC` |
-| `vaultos sync push` | Encrypts local changes, signs, commits known paths, pushes and verifies the remote ref. Exits 2 unless delivered |
+| `vaultos sync push` | Checks for unresolved conflicts, encrypts local changes, signs, commits known paths, pushes and verifies the remote ref. Exits 2 unless delivered |
 | `vaultos sync pull` | Fetches, verifies and merges, stopping on concurrent edits |
 | `vaultos sync plan` | Previews the local checkout by project and key name without values |
-| `vaultos sync accept-conflicts` | Fetches and merges after you review and accept the conflict winners |
+| `vaultos sync conflicts [--json]` | Fetches and verifies both versions for each conflict, with values hidden |
+| `vaultos sync resolve` | Reviews the whole set, saves the confirmed choices together and pushes |
+| `vaultos sync accept-conflicts` | Keeps the automatic winners from the latest pull. Follow with `vaultos sync push` |
 | `vaultos sync now` | Asks the running unlocked process for a full round, retrying a halt |
 | `vaultos sync auto off` | Turns off automatic rounds and the nudge listener |
 
 A one-sided edit normally merges automatically. Concurrent edits require
-review. Back up both devices and inspect `sync plan`. The higher revision
-wins, then the later edit time, with deterministic tie breaking. A project
-or key name already used by another id stops the merge. Before applying
+[review](#review-conflicts). The older `accept-conflicts` shortcut uses
+the higher revision, then the later edit time, with deterministic tie
+breaking. Once accepted, the winners become the basis of the next push,
+including when both versions had the same revision. A project or key name
+already used by another ID can stop the merge. If both devices independently
+created the same key, review offers the same three choices as for edits.
+Before applying
 changes in a single save, a pull backs up `vault.enc` under `backups/`,
 keeping the latest 20 copies and any from the last 30 days.
 
@@ -282,6 +288,80 @@ Git commands use no hooks or interactive prompts. Over SSH, VaultOS can reuse
 a connection for five minutes using a private control socket. An existing
 `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` takes precedence. Network
 waits in automatic rounds leave the vault available to agents.
+
+## Review conflicts
+
+When sync stops with `CONFLICTS_PENDING`, open **Settings → Sync → Review
+conflicts**, or run `vaultos sync conflicts` and then `vaultos sync resolve`
+in a terminal. Each side shows the project, key, device and change time.
+The device on the other side is the verified writer of the sync file.
+The comparison names changed fields. Values, passwords and concealed fields
+show only whether they match. **Reveal** uses the desktop's usual check.
+In the terminal, `show local` and `show remote` display values on the
+controlling terminal only. Each reveal is audited.
+
+- **Keep this device’s version** (`local`) or **Keep the other version**
+  (`remote`) keeps that side's edits, rename or deletion.
+- **Keep both** (`both`) leaves the local edit at the original ID and saves
+  the other edit at the displayed name, such as `API_KEY_COPY` or
+  `API_KEY_COPY_2`. For a deletion versus an edit, it keeps the deletion
+  at the original ID and saves the edit under the new name. The copy is
+  human-owned and has no delegated editors. A pending value stays pending.
+  Attachment files are bound to their original item and do not travel
+  with a copy.
+- If two devices created **separate items with the same name**, the review
+  shows both and proposes a free name. **Keep both** renames the second
+  item. Keeping just one moves the other to Trash under that proposed name.
+  Both items keep their own IDs and attachment references.
+- **Use the newer version for all** (`n`) uses the edit or deletion time
+  on each item. Check the selections if the clocks differ. Equal times
+  use the automatic winner.
+
+Confirm the complete set to save it. Until then the vault is unchanged.
+A review fetches the checkout and advances verified rollback protection.
+Viewing a conflict or stopping a pull leaves both edits in place. Manual
+and automatic pushes check again and stop with `CONFLICTS_PENDING` until
+the owner decides, even when Git is already up to date.
+Confirmation fetches again and checks the vault, both versions, the proposed
+names, device membership and project permissions. A changed review saves
+nothing. The desktop and terminal keep selections for unchanged comparisons.
+Review the changed ones, then confirm the full set again.
+If `CONTROL_PENDING` blocks these choices, use `vaultos sync cancel` to
+cancel the undelivered access change. Check the cancellation result,
+resolve the conflicts, then review the access change again. A push that
+would deliver an access change also stops for unresolved conflicts.
+Saving conflict choices cannot approve an access change.
+
+If a project is still being re-encrypted, use a current device that held
+the previous key and can read both versions. It can resolve the conflict
+and finish re-encryption on push. A device that can only pass along the
+old files cannot choose a version.
+
+A confirmed merge saves once, including ordinary incoming changes, then
+uses the normal signed push. Look for `delivered: true`. If delivery fails
+after a save, check `vaultos sync status` and retry delivery with
+`vaultos sync push`. Avoid replaying a decision. Other devices still need
+to pull. On the deciding device, use the item's **Versions** to recover
+the other edit or **Trash** to recover an item moved there. Permanent
+deletions remove the item and its history. Use **Keep both** if you also
+want the edited value, or retain the pre-merge backup.
+
+For an explicit decision, copy the digest and **every** item ID from one
+`vaultos sync conflicts --json` result on this device. For example, for
+two conflicts use the following command with your reviewed IDs.
+
+```sh
+vaultos sync resolve --non-interactive --digest "$DIGEST" \
+  --choice "$ID1=local" --choice "$ID2=both"
+```
+
+The digest and complete set of choices are the confirmation. With
+`--password-stdin`, both are required. Duplicate, missing or unknown IDs
+cannot apply a partial decision. A stale digest returns `status: changed`
+and a new `review` with a nonzero exit. Match unchanged IDs and review
+the other rows before using the new digest. Agent tokens cannot list
+these comparisons, reveal a side or resolve conflicts. An agent server
+can only resolve records it can verify and write.
 
 ## Remove a device
 
@@ -396,12 +476,28 @@ Investigate integrity failures or restore trusted copies.
 
 ## An interrupted push
 
-A normal push journals the names it is changing in `sync-push.journal`.
-The next push, pull or automatic round finishes these writes before trusting
-any of them. A bad journal MAC excuses nothing. For rotations, VaultOS stages
-encrypted bytes under `sync-rotation/` in the private data directory. An
-authenticated transition binds the old digests, replacement manifest, history
-and marker.
+Keep the vault, its private data directory and the checkout together. If a
+write failed because the disk filled up, free space first. Retry the command
+or open **Review conflicts**. Leave `sync-push.journal`, `sync-push/` and
+`sync-index.json` in place. Recovery can resume even if it stops again.
+
+Before changing files, a push records their names and the next signed
+counter in an authenticated journal. If the push stopped before signing,
+VaultOS restores the previous signed files from the current Git commit.
+For a folder without Git or changes awaiting a commit, it saves the
+previous encrypted files privately under `sync-push/`. It removes unfinished
+new files that had no signed predecessor. If the new signature is already
+in place, VaultOS keeps it and finishes updating the local index.
+
+Recovery leaves vault edits intact and checks the complete signed snapshot
+before comparing versions. If two devices edited the same item, [review
+the conflicts](#review-conflicts) before pushing. An invalid journal gives
+no permission to repair files. If verification fails, preserve the files
+and investigate the integrity error.
+
+For rotations, VaultOS stages encrypted bytes under `sync-rotation/` in
+the private data directory. An authenticated transition binds the old
+digests, replacement manifest, history and marker.
 
 VaultOS prepares device and project access changes in a private detached Git
 checkout under `sync-control-*/`, refusing symlinks or paths outside its own
@@ -411,11 +507,14 @@ a planned `void`) is persisted in a single atomic authenticated write to
 advance only after Git confirms the exact commit reached the remote; read-only
 `sync status` never mutates `HEAD` or accepts pending changes. If a push stops
 or its response is lost, keep the private data directory, index and Git
-checkout together. Run `vaultos sync push` to finish a `CONTROL_PENDING`
-change, or `vaultos sync cancel` to abandon an undelivered pending change. An
-unprepared local staging step can be canceled offline, but once a signed entry
-has been prepared for pushing, `vaultos sync cancel` refuses while the remote
-is unreachable, checks whether the remote already received the entry, and
+checkout together. If there are no conflicts, run `vaultos sync push` to finish a
+`CONTROL_PENDING` change. Use `vaultos sync cancel` to abandon an undelivered
+change. With unresolved conflicts, finish cancellation or a pending
+`vaultos sync dismiss TARGET` before [reviewing the edits](#review-conflicts).
+Those commands can publish the signed withdrawal without sending either edit.
+An unprepared local staging step can be canceled offline. Once an entry has been
+prepared for pushing, `vaultos sync cancel` refuses while the remote is
+unreachable, checks whether the remote already received the entry, and
 publishes an owner-signed `void` replacement at the same history position
 through the same pending-until-delivered path. Until Git confirms delivery of
 the `void` replacement, `cancel` reports `canceled: false` and

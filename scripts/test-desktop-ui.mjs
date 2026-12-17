@@ -14,7 +14,12 @@ mkdirSync(saved, { mode: 0o700 });
 
 // A sync checkout whose remote does not exist, so a pull fails before it touches the vault.
 const syncRepo = path.join(dir, "sync-repository");
-execFileSync("git", [ "init", "-q", syncRepo ]);
+execFileSync("git", [ "init", "-q", "-b", "main", syncRepo ]);
+execFileSync("git", [ "-C", syncRepo, "config", "user.name", "VaultOS UI test" ]);
+execFileSync("git", [ "-C", syncRepo, "config", "user.email", "test@vaultos.local" ]);
+// After the failed pull, the debug fixture moves this empty bare repository
+// into place and pairs a second temporary vault for conflict review.
+execFileSync("git", [ "init", "--bare", "-q", "-b", "main", path.join(dir, "ready.git") ]);
 execFileSync("git", [ "-C", syncRepo, "remote", "add", "origin", path.join(dir, "unreachable.git") ]);
 
 // The test must not take the human's Quick Access shortcut while it runs.
@@ -23,6 +28,8 @@ mkdirSync(data, {
     mode: 0o700
 });
 writeFileSync(path.join(data, "desktop-prefs.json"), JSON.stringify({
+    // The close-and-reopen phases require the menu bar to keep the app alive.
+    menuBar: true,
     shortcut: ""
 }), {
     mode: 0o600
@@ -42,6 +49,8 @@ let code = await new Promise(resolve => {
         env: {
             ...process.env,
             VAULTOS_DATA_DIR: data,
+            GIT_ALLOW_PROTOCOL: "file",
+            VAULTOS_SYNC_NUDGE: "off",
             VAULTOS_SYNC_REPO: syncRepo,
             VAULTOS_UI_TEST_SCRIPT: path.join(root, "scripts", "desktop-ui-flow.js"),
             VAULTOS_UI_TEST_SAVE_DIR: saved
@@ -52,17 +61,23 @@ let code = await new Promise(resolve => {
         console.error("Desktop flow timed out.");
         child.kill("SIGTERM");
     }, 600000);
-    let rest = "";
+    let rest = "", completed = false;
     const other = [];
     child.stderr.on("data", chunk => {
         const lines = (rest + chunk).split("\n");
         rest = lines.pop();
         for (const line of lines) {
-            if (line.startsWith("ui-test: ")) console.log(line.slice(9)); else other.push(line);
+            if (line === "ui-test: complete") completed = true;
+            else if (line.startsWith("ui-test: ")) console.log(line.slice(9));
+            else other.push(line);
         }
     });
-    child.on("exit", status => {
+    child.on("close", status => {
         clearTimeout(timer);
+        if (!completed && status === 0) {
+            console.error("Desktop app exited before all phases finished.");
+            status = 1;
+        }
         // The app's own output helps only when the flow fails.
         if (status !== 0 && other.length) console.error(other.slice(-40).join("\n"));
         resolve(status ?? 1);

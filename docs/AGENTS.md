@@ -16,7 +16,7 @@ vaultos connect codex --project "Example App" --project Staging
 ```
 
 1. Supply the master password at the hidden prompt and `--secret-key-file PATH` if required. Each `--project` names an existing project or its ID. Omit it to set up the client without requesting project access. `--name NAME` chooses a plain agent name in place of `claude` or `codex`.
-2. In **Projects** or **Settings → Agents**, review **Agent access requests**. Check each agent's projects, scopes, folders and permitted commands. Select one or several rows and choose **Approve** or **Deny**. When the desktop owns the vault, a new token stays inactive until you approve enrollment and the projects together in the desktop. Denying that enrollment revokes the unused credential.
+2. From **Projects** or **Settings → Agents**, open **Needs your review** and look under **Agent access requests**. Check each agent's projects, scopes, folders and permitted commands. Select one or several rows and choose **Approve** or **Deny**. When the desktop owns the vault, a new token stays inactive until you approve enrollment and the projects together in the desktop. Denying that enrollment revokes the unused credential.
 3. Restart the tool. Ask it to call `whoami` and `list_projects` via MCP. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. New agents have `read` and `inject`. No folder is included. For a persistent `.env`, grant a specific folder in **Settings → Agents** or use `vaultos agents grant NAME --roots /absolute/project`.
 
 With `vaultosd`, the background service or no running owner, your password
@@ -40,7 +40,7 @@ Requests that arrive after review stay pending. A changed selection needs a
 fresh review. Granting a requested project with `--add-project` removes it
 from the request. Removing that grant later does not reopen the request.
 Use `vaultos requests` to see the remaining projects and their new request ID.
-`vaultos pending` handles a separate decision about injecting agent-created keys.
+The [key review](#review-agent-changes) shares the screen and count with access requests. A key decision never grants project access.
 
 ### Preview, reuse and backups
 
@@ -286,9 +286,11 @@ vaultos agents grant NAME --remove-project Web
 vaultos agents grant NAME --projects A,B             # replace the entire project list
 vaultos agents grant NAME --all-projects             # includes future projects
 vaultos agents revoke NAME
-vaultos pending list
-vaultos pending approve PROJECT KEY                  # or --all [--project P]
-vaultos pending deny PROJECT KEY                     # removes the agent-created record (undo via history)
+vaultos pending                                     # keys and project access requests
+vaultos pending list                                # keys only
+vaultos pending approve ID1 ID2
+vaultos pending decline ID3 ID4                     # deny also works
+vaultos pending approve --all --project Staging     # review the selection on your terminal
 vaultos approver set --token-file /absolute/private/approver.token   # also: approver status, approver clear
 vaultos rotate-password
 vaultos secret-key set --new-secret-key-file /absolute/private/vault.secret-key    # or: secret-key remove
@@ -332,7 +334,38 @@ by default. Idle devices refresh their signed heartbeat every 15 minutes.
 A pull prompted by a hint cannot clear an undelivered push warning.
 If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
+After an [interrupted push](SYNC.md#an-interrupted-push), keep the private
+sync files and checkout together. The human can reopen conflict review
+to resume recovery and decide any concurrent edits.
 An agent token cannot initiate a round or change sync settings.
+
+### Review agent changes
+
+An agent's new key or edit needs approval before injection, even if you
+approved an earlier version or delegated the key. Open **Projects → Needs your
+review**. Keys are grouped by project and show the submitting agent, time,
+whether a value is being replaced and the device label when available.
+Older records can lack a device or agent name. Choose **Reveal** to inspect a
+value using the usual reveal check. Select individual keys or **Select all**
+in **Keys for .env**, then **Approve** or **Decline**. Confirm the batch once
+with Touch ID when enabled for human actions, or with the master password.
+
+Approving releases only the reviewed versions. Declining an edit restores
+the last approved value when the local item history has an unbroken chain of
+agent edits. Other declined keys move to Trash. A key that changed during
+review is skipped. The other selected keys are saved together and each gets
+an audit entry. A new arrival stays pending.
+
+The human CLI returns `keys` and `accessRequests` from `vaultos pending`.
+Use the `id` from each **key** row with `vaultos pending approve` or
+`vaultos pending decline`. These IDs replace the old project and key
+arguments. The CLI displays the selection for terminal confirmation.
+Both commands support `--all` and optional `--project PROJECT` with it.
+With `--password-stdin`, supply explicit IDs. The result lists `decided`
+rows, `restored` IDs and `stale` IDs. Stale IDs give a nonzero exit even
+when other decisions succeeded. List again before handling skipped keys.
+Use `vaultos approve` or `vaultos deny` separately for **access** requests.
+Update the owner and CLI together.
 
 ### Import a .env file
 
@@ -401,7 +434,27 @@ vaultos approve --all                         # check the displayed projects and
 
 ## Approval relay
 
-An external approver (for example a phone-notification daemon you run) can relay your approve/deny decisions with `POST /pending/decide` and body `{"project","key","approve":true|false}`. It needs the session token from `daemon.json` and an `X-Vault-Approver` secret whose SHA-256 is stored in the vault by `vaultos approver set --token-file PATH`; agent tokens are not accepted. The relay is off until configured, decides only keys that are awaiting approval, and denial removes the agent-created record. `approver clear` turns it off. The desktop's pending banner also has **Approve all**. The relay must connect as the vault's user: the socket refuses every other account, root included, so a relay that runs as root has to drop to that user for each request.
+An external approver, such as a notification service you run, can relay
+your decisions on pending keys. It is off by default. Use
+`vaultos approver set --token-file PATH` to create its private token file.
+The vault stores the token's SHA-256 hash. `vaultos approver clear` revokes
+it. Connect to the local socket as the vault's user, even if the service
+starts as root. Both calls require the bearer session token from
+`daemon.json` and the relay secret in `X-Vault-Approver`. Requests with an
+agent token are refused.
+
+1. Call `GET /pending/reviews` when preparing the prompt. Each row has an
+   `id`, project and key names, agent and device when known, `updatedAt`
+   and `replacesExisting`. There are no values or access requests.
+2. Send the ID from **that prompt** to `POST /pending/decide`, for example
+   `{"id":"<review ID>","approve":true}`. Use `false` to decline. A relay
+   that sends only the project and key must be updated. Missing IDs return
+   HTTP 400. A changed or already decided item returns HTTP 409. Show a
+   fresh prompt before sending a new decision.
+
+Declining an edit restores the previous approved value when the local
+history links it to this edit (`restored: true`). A new item or one with
+no recoverable approved predecessor goes to the Trash (`removed: true`).
 
 ## Background access
 

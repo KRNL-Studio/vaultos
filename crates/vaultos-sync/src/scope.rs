@@ -285,9 +285,9 @@ pub(super) fn verify_legacy(
     current
 }
 
-/// Re-encryption cannot use the ordinary names-only push journal. Some
-/// tombstones only exist in the checkout. Stage the new age files privately,
-/// then authenticate both sides of the replacement in the local index.
+/// Re-encryption also changes the signed access policy. Stage the new
+/// age files privately, then authenticate both sides of the replacement
+/// in the local index.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Transition {
     signed: Value,

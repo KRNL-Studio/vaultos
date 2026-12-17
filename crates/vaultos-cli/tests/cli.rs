@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, reason = "test")]
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -528,10 +531,9 @@ fn the_daemon_serves_the_agent_cli() {
         injected["file"],
         json!(env.work.join("rel/.env").to_string_lossy())
     );
-    assert_eq!(
-        env.agent(&["pending"], "", &token).json()[0]["key"],
-        "AGENT_KEY"
-    );
+    let waiting = env.agent(&["pending"], "", &token).json();
+    assert_eq!(waiting[0]["key"], "AGENT_KEY");
+    assert!(waiting[0].get("id").is_none());
     let ran = env.agent(
         &[
             "run",
@@ -641,16 +643,13 @@ fn the_daemon_serves_the_agent_cli() {
     assert_eq!(sync.code, 1);
     assert!(sync.stderr.contains("Sync is an owner action"));
 
+    let review = env.admin(&["pending"]).json();
+    let id = review["keys"][0]["id"].as_str().unwrap();
     assert_eq!(env.human(&["lock"], "").json()["locked"], true);
-    // Admin commands can stop the daemon first when asked to.
-    let approved = env.admin(&[
-        "--stop-backend",
-        "pending",
-        "approve",
-        "Example App",
-        "AGENT_KEY",
-    ]);
-    assert_eq!(approved.json()["key"], "AGENT_KEY");
+    // Admin commands can stop the daemon first when asked to. The reviewed
+    // version must still identify the same key after the change of owner.
+    let approved = env.admin(&["--stop-backend", "pending", "approve", id]);
+    assert_eq!(approved.json()["decided"][0]["key"], "AGENT_KEY");
     daemon.join().unwrap().unwrap();
 
     assert_eq!(check(), 3);
@@ -2244,11 +2243,14 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
             .code,
         0
     );
-    assert_eq!(env.admin(&["pending", "list"]).json()[0]["key"], "PENDING");
+    let pending = env.admin(&["pending", "list"]).json();
+    assert_eq!(pending[0]["key"], "PENDING");
     assert_eq!(
         env.admin(&["pending", "approve", "Next", "PENDING"]).code,
-        0
+        2
     );
+    env.admin(&["pending", "approve", pending[0]["id"].as_str().unwrap()])
+        .json();
     assert_eq!(
         env.admin(&["remove", "Next", "PENDING"]).json()["removed"],
         "PENDING"

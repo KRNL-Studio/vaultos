@@ -864,7 +864,7 @@ impl Sync {
             VoidKind::Cancel => "vault sync: canceled access change",
             VoidKind::Dismiss => "vault sync: dismissed discarded access change",
         };
-        let prepared = match self.prepare_control(store, Some(message)) {
+        let prepared = match self.prepare_delivery(store, Some(message), Some(plan)) {
             Ok(p) => p,
             Err(e) if e.code == "REMOTE_CHANGED" => {
                 self.flush_control_audit(store)?;
@@ -1986,6 +1986,15 @@ impl Sync {
         store: &Store,
         message: Option<&str>,
     ) -> Result<Option<Staged>> {
+        self.prepare_delivery(store, message, None)
+    }
+
+    fn prepare_delivery(
+        &self,
+        store: &Store,
+        message: Option<&str>,
+        abandonment: Option<&VoidPlan>,
+    ) -> Result<Option<Staged>> {
         let keys = self.keys(store)?;
         let mut idx = self.reconcile_control(&keys, Intent::Publish)?;
         let Some(t) = &idx.transition else {
@@ -1994,6 +2003,26 @@ impl Sync {
         let Some(pending) = &t.control else {
             return Ok(None);
         };
+        let checked = self
+            .check(store, false, &BTreeSet::new())?
+            .require_clean()?;
+        if let Some(plan) = abandonment {
+            // Explicit cancel/dismiss must remain possible during a dispute.
+            // Only the matching signed Void can proceed, with no data changes.
+            if !pending
+                .void
+                .as_ref()
+                .is_some_and(|v| v.kind == plan.kind && v.target == plan.target)
+                || !t.old.is_empty()
+                || !matches!(t.control_history()?.last_change(), Change::Void { .. })
+            {
+                return Err(scope_error("Invalid pending abandonment"));
+            }
+        } else {
+            // Check the live audience and records before preparing or retrying
+            // a private checkout. A proposed access change can hide a dispute.
+            self.compare(store, checked)?.require_resolved()?;
+        }
         let dir = self.stage_dir(t)?;
         let checkout = self.check_stage_dir(&dir)?;
         let stage = Sync::new(&dir, &checkout);

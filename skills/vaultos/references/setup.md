@@ -174,8 +174,8 @@ vaultos connect codex --project "Example App" --project Staging
   setup reuses it, keeps existing grants and avoids duplicate requests.
   If a token is missing, revoked or mismatched, have the human review and
   explicitly reissue it or pick another name. Never copy tokens between agents.
-- The desktop shows **Agent access requests** under **Projects** and
-  **Settings → Agents**. The human selects the intended rows and approves
+- From **Projects** or **Settings → Agents**, the human opens **Needs your
+  review**. Under **Agent access requests** they select the intended rows and approve
   enrollment and projects together. A new desktop token stays inactive until
   approval. With an unlocked headless owner or offline CLI, the password
   authorizes enrollment. The human reviews `vaultos requests` and uses

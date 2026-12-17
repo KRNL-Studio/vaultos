@@ -3,12 +3,9 @@
 use super::{actions, mode, Env, Out, PW, VALUE};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vaultos_client::read_token_file;
@@ -90,77 +87,17 @@ fn config(path: &Path) -> Value {
 /// Give the CLI its own controlling terminal, with all three standard streams
 /// redirected. A piped "y" must never answer the terminal question.
 fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)) -> Out {
-    fn until(tty: &mut fs::File, prompt: &str) -> String {
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(prompt.as_bytes()) {
-            let mut fd = libc::pollfd {
-                fd: tty.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: fd points to one initialized poll descriptor.
-            assert_eq!(
-                unsafe { libc::poll(&mut fd, 1, 15_000) },
-                1,
-                "waiting for {prompt}"
-            );
-            let mut buf = [0; 1024];
-            let n = tty.read(&mut buf).unwrap();
-            assert!(n > 0, "terminal closed before {prompt}");
-            bytes.extend_from_slice(&buf[..n]);
-        }
-        String::from_utf8(bytes).unwrap()
-    }
-
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty writes two fresh descriptors. No name or settings requested.
-    let (mut tty, terminal) = unsafe {
-        use std::ptr::null_mut;
-        assert_eq!(
-            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
-            0
-        );
-        for fd in [master, slave] {
-            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        }
-        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
-    };
     let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
     command
         .env_clear()
         .env("HOME", &env.root)
         .env("VAULTOS_DATA_DIR", &env.data)
         .current_dir(&env.work)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: the child only performs system calls on its own descriptors
-    // before exec. The parent keeps its terminal and session unchanged.
-    unsafe {
-        command.pre_exec(move || {
-            // Darwin's TIOCSCTTY is u32, but ioctl takes c_ulong there and c_int on musl.
-            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
-    until(&mut tty, "Master password: ");
-    writeln!(tty, "{PW}").unwrap();
-    let details = until(&mut tty, "[y/N] ");
-    review(&details);
-    writeln!(tty, "{answer}").unwrap();
-    // macOS blocks the session leader's exit until its terminal output is read.
-    let drain = std::thread::spawn(move || {
-        let mut buf = [0; 1024];
-        while matches!(tty.read(&mut buf), Ok(n) if n > 0) {}
+        .args(args);
+    let out = super::terminal::interact(&mut command, PW, |tty| {
+        review(&tty.until("[y/N] "));
+        tty.reply(answer);
     });
-    let out = child.wait_with_output().unwrap();
-    drop(terminal);
-    drain.join().unwrap();
     Out {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8(out.stdout).unwrap(),
@@ -583,7 +520,11 @@ fn live_grants_are_additive_and_only_cover_the_reviewed_agents() {
         assert_eq!(decision["requests"][1]["agent"], "claude");
         assert_eq!(env.admin(&["requests"]).json()[0]["id"], third["requestId"]);
         assert_eq!(env.admin(&["pending", "list"]).json()[0]["key"], "PENDING");
-        let approved = env.admin(&["pending", "approve", "--all"]).json();
+        let pending = env.admin(&["pending"]).json();
+        assert_eq!(pending["accessRequests"][0]["agent"], "third");
+        assert_eq!(env.admin(&["pending", "approve", "--all"]).code, 2);
+        let id = pending["keys"][0]["id"].as_str().unwrap();
+        let approved = &env.admin(&["pending", "approve", id]).json()["decided"];
         assert_eq!(approved[0]["ownerName"], "codex");
         assert_eq!(approved[0]["project"], "Other");
         assert_eq!(approved[0]["key"], "PENDING");
@@ -944,4 +885,85 @@ fn live_dotenv_import_previews_and_commits_one_value_free_batch() {
         .unwrap()
         .contains("disposable-"));
     assert_eq!(env.admin(&["keys", "Created"]).json()[0]["key"], "ONLY");
+}
+
+#[test]
+fn pending_review_with_a_live_owner_rechecks_all_and_reports_stale_ids() {
+    let env = fixture();
+    with_owner(&env, |handle| {
+        env.admin(&["unlock"]).json();
+        env.admin(&["project", "create", "Other"]).json();
+        let add = |p: &str, key: &str| {
+            handle
+                .with_store(|s| {
+                    s.set_item(
+                        p,
+                        &vaultos_core::Fields {
+                            key: key.to_owned(),
+                            value: Some(VALUE.into()),
+                            ..Default::default()
+                        },
+                        "agent:review-test",
+                    )
+                })
+                .unwrap();
+        };
+        add("Example App", "ONE");
+        add("Other", "TWO");
+        add("Other", "THREE");
+        let listed = env.admin(&["pending"]);
+        assert!(!listed.stdout.contains(VALUE));
+        let rows = listed.json();
+        let ids: Vec<_> = rows["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        for action in ["approve", "decline", "deny"] {
+            assert_eq!(env.admin(&["pending", action, "--all"]).code, 2);
+            assert_eq!(env.admin(&["pending", action, ids[0], ids[0]]).code, 2);
+        }
+        let cancel = interactive(&env, &["pending", "approve", "--all"], "", |review| {
+            assert!(review.contains("Approve these 3"));
+            assert!(!review.contains(VALUE));
+        });
+        assert_ne!(cancel.code, 0);
+        assert_eq!(env.admin(&["pending"]).json(), rows);
+
+        let partial = interactive(&env, &["pending", "approve", "--all"], "y", |review| {
+            assert!(review.contains("ONE") && review.contains("TWO") && review.contains("THREE"));
+            add("Example App", "ONE");
+            add("Other", "LATE");
+        });
+        assert_ne!(partial.code, 0);
+        assert!(partial.stderr.contains("changed"));
+        let out: Value = serde_json::from_str(&partial.stdout).unwrap();
+        assert_eq!(out["decided"].as_array().unwrap().len(), 2);
+        assert_eq!(out["stale"], json!([ids[0]]));
+        let pending = env.admin(&["pending", "list"]).json();
+        assert_eq!(pending.as_array().unwrap().len(), 2);
+        let decline = env.admin(&[
+            "pending",
+            "decline",
+            ids[0],
+            pending[1]["id"].as_str().unwrap(),
+        ]);
+        assert_ne!(decline.code, 0);
+        assert!(!decline.stdout.contains(VALUE) && !decline.stderr.contains(VALUE));
+        let out: Value = serde_json::from_str(&decline.stdout).unwrap();
+        assert_eq!(out["decided"][0]["key"], "LATE");
+        assert_eq!(out["stale"], json!([ids[0]]));
+        let last = interactive(
+            &env,
+            &["pending", "deny", "--all", "--project", "Example App"],
+            "y",
+            |review| {
+                assert!(review.contains("Decline these 1") && review.contains("Trash"));
+            },
+        );
+        assert_eq!(last.json()["decided"][0]["key"], "ONE");
+        assert_eq!(env.admin(&["pending", "list"]).json(), json!([]));
+    });
 }

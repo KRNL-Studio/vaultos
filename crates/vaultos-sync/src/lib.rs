@@ -5,14 +5,19 @@
 //! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
 mod authority;
+mod conflicts;
 mod control;
 mod git;
+mod journal;
 pub mod nudge;
 mod pairing;
 mod scope;
 
 pub use authority::Role;
 use authority::{Authority, Change, Device, History, AUTHORITY};
+pub use conflicts::{
+    Choice, Conflict, ConflictChoice, ConflictReview, ConflictSide, Resolution, Side,
+};
 pub use git::GitRepo;
 pub use scope::MigrationReview;
 use scope::{project_tag, scope_error, Scopes, Transition};
@@ -32,7 +37,7 @@ use vaultos_core::crypto::{
 use vaultos_core::fs_safe::{atomic_write, read_regular, regular_file, MAX_VAULT_BYTES};
 use vaultos_core::model::{now_iso, parse_iso, Record};
 use vaultos_core::secret::{Key32, SecretValue};
-use vaultos_core::store::{check_record, SyncChanges, SyncRecord, VAULT_FILE};
+use vaultos_core::store::{check_record, SyncChanges, SyncRecord, SyncRecovery, VAULT_FILE};
 use vaultos_core::{validate, Store};
 use zeroize::Zeroizing;
 
@@ -59,8 +64,7 @@ const HEARTBEAT_REFRESH_MS: i128 = 15 * 60 * 1000;
 const REVOCATION_CONTEXT: &[u8] = b"vaultos/v4/sync-revocation\0";
 /// The local sync index, in the data folder.
 pub const INDEX_FILE: &str = "sync-index.json";
-/// The names a push is writing, in the data folder, so a push that stopped half way can be
-/// told from a tampered repository and finished.
+/// Authenticated paths and intended counter of an unfinished data push.
 const JOURNAL_FILE: &str = "sync-push.journal";
 
 // A pull that changes the vault first copies vault.enc to backups/<ms>-<id>.enc. The newest
@@ -578,6 +582,8 @@ struct Checked {
     frozen: BTreeMap<String, String>,
     /// Verified entry for each actual file, including files we cannot open.
     files: BTreeMap<String, Entry>,
+    /// Signed candidates for journaled paths. Never used as merge input.
+    originals: BTreeMap<String, Vec<Entry>>,
     /// Our verified manifest already witnesses these exact files and policy.
     current_snapshot: Option<u64>,
     /// Retiring one of these writers here would discard the only verifiable
@@ -641,14 +647,6 @@ struct Revocation {
     by: String,
     by_label: String,
     last_counter: u64,
-}
-
-/// The names an unfinished push was writing or removing.
-#[derive(Serialize, Deserialize)]
-struct Journal {
-    format: u64,
-    names: BTreeSet<String>,
-    mac: String,
 }
 
 /// What this device last knew the repository held: per record file, the keyed hash of the
@@ -790,6 +788,64 @@ type Decoded = (
     BTreeMap<String, RemoteTomb>,
     Vec<Value>,
 );
+
+/// Kept only while preparing or applying a merge, never sent to a page.
+struct Merge {
+    keys: Keys,
+    checked: Checked,
+    remote: BTreeMap<String, Payload>,
+    remote_tombs: BTreeMap<String, RemoteTomb>,
+    local: BTreeMap<String, SyncRecord>,
+    local_tombs: BTreeMap<String, String>,
+    disputes: Vec<Dispute>,
+    plan: Plan,
+}
+
+struct Dispute {
+    reference: String,
+    /// Present only when two devices independently created the same name.
+    local_creation: Option<String>,
+    remote_deleted: bool,
+    remote_wins: bool,
+}
+
+impl Dispute {
+    fn local_reference(&self) -> &str {
+        self.local_creation.as_deref().unwrap_or(&self.reference)
+    }
+
+    fn edits(local_reference: &str, lo: &SyncRecord, rp: &Payload) -> Self {
+        let (lrev, rrev) = (lo.record.rev.max(1), rp.record.rev.max(1));
+        let lts = ms_or_epoch(&lo.record.updated_at);
+        let rts = ms_or_epoch(&rp.record.updated_at);
+        // Equal revision and timestamp must break the same way on every
+        // device, or accepting the automatic winners never converges.
+        let remote_wins = rrev > lrev
+            || (rrev == lrev
+                && (later(rts, lts) || (rts.is_some() && rts == lts && rp.hash > lo.hash)));
+        Self {
+            reference: rp.reference.clone(),
+            local_creation: (local_reference != rp.reference).then(|| local_reference.to_owned()),
+            remote_deleted: false,
+            remote_wins,
+        }
+    }
+}
+
+impl Merge {
+    fn require_resolved(&self) -> Result<()> {
+        if !self.disputes.is_empty() {
+            return Err(SyncError {
+                conflicts: self.disputes.len(),
+                ..SyncError::new(
+                    "CONFLICTS_PENDING",
+                    "Concurrent changes need review. Use vaultos sync conflicts or review them in Settings → Sync.",
+                )
+            });
+        }
+        self.check_names()
+    }
+}
 
 /// What a pull would change, or changed.
 #[derive(Debug, Default)]
@@ -1107,56 +1163,6 @@ impl Sync {
         out
     }
 
-    // ── The push journal ────────────────────────────────────────────────────────────────
-
-    fn journal_path(&self) -> PathBuf {
-        self.data_dir.join(JOURNAL_FILE)
-    }
-
-    fn journal_mac(keys: &Keys, names: &BTreeSet<String>) -> String {
-        b64(&hmac_sha256(
-            &keys.index_key("journal"),
-            canonical_json(&json!({ "format": FORMAT, "names": names })).as_bytes(),
-        ))
-    }
-
-    /// The files an unfinished push was writing. A journal that is missing, unreadable or
-    /// not this device's names none, and then nothing unsigned is excused.
-    fn read_journal(&self, keys: &Keys) -> BTreeSet<String> {
-        let path = self.journal_path();
-        let Ok(bytes) = read_regular(&path, MAX_MANIFEST) else {
-            return BTreeSet::new();
-        };
-        let Ok(j) = serde_json::from_slice::<Journal>(&bytes) else {
-            return BTreeSet::new();
-        };
-        let sound = j.format == FORMAT
-            && j.mac == Self::journal_mac(keys, &j.names)
-            && j.names.iter().all(|n| {
-                (n.starts_with("records/") || n.starts_with("tombstones/")) && sync_file(n)
-            });
-        if sound {
-            j.names
-        } else {
-            BTreeSet::new()
-        }
-    }
-
-    fn write_journal(&self, keys: &Keys, names: &BTreeSet<String>) -> Result<()> {
-        write_json(
-            &self.journal_path(),
-            &Journal {
-                format: FORMAT,
-                names: names.clone(),
-                mac: Self::journal_mac(keys, names),
-            },
-        )
-    }
-
-    fn clear_journal(&self) {
-        let _ = std::fs::remove_file(self.journal_path());
-    }
-
     /// Match the public list to the private trust pins before selecting project recipients.
     fn recipients(&self, keys: &Keys, trusted: &Map<String, Value>) -> Result<scope::Recipients> {
         let path = self.dir("recipients.txt");
@@ -1249,8 +1255,8 @@ impl Sync {
         Ok(self.check(store, remember, &BTreeSet::new())?.problems)
     }
 
-    /// `excused` names the files an unfinished push of this device left: the push that
-    /// finishes it rewrites or removes each, so they are neither checked nor read.
+    /// Only journal recovery may exclude files. A partial result is never
+    /// used for a merge. Recheck all restored files before comparing records.
     fn check(&self, store: &Store, remember: bool, excused: &BTreeSet<String>) -> Result<Checked> {
         self.check_version(store, &self.keys(store)?, remember, excused, MARKER_VERSION)
     }
@@ -1642,7 +1648,12 @@ impl Sync {
                     && a.files == files
             })
             .map(|a| a.counter);
+        let originals = excused
+            .iter()
+            .filter_map(|path| valid.remove_entry(path))
+            .collect();
         Ok(Checked {
+            originals,
             authority,
             current_snapshot,
             problems,
@@ -1675,16 +1686,40 @@ impl Sync {
             ));
         }
         self.ensure_dirs()?;
-        // What a push that stopped half way was writing: this device's own output, never
-        // signed. This push writes each of those again, or removes it.
-        let leftover = self.read_journal(&keys);
-        let mut checked = self.check(store, true, &leftover)?;
+        self.recover_push(store)?;
+        // Fetching a review or refusing a pull can leave Git up to date while
+        // the vault still has a different edit. Compare the complete signed
+        // snapshot before writing even a recipient refresh.
+        let checked = self.check(store, true, &BTreeSet::new())?;
         if !checked.problems.is_empty() {
             return Err(SyncError::new(
                 "SIGNATURE_INVALID",
                 checked.problems.join("; "),
             ));
         }
+        #[cfg(test)]
+        journal::fault::after("preflight index")?;
+        let merge = self.compare(store, checked)?;
+        merge.require_resolved()?;
+        self.write_push(
+            store,
+            merge.keys,
+            merge.checked,
+            merge.local,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// A normal push, or just the unsigned files left by an old, non-Git
+    /// checkout which predated saved copies of the previous ciphertext.
+    fn write_push(
+        &self,
+        store: &Store,
+        keys: Keys,
+        mut checked: Checked,
+        local: BTreeMap<String, SyncRecord>,
+        leftover: &BTreeSet<String>,
+    ) -> Result<Wrote> {
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let previous = self.read_index(&keys)?.recipients_hash;
         let changed = previous.is_some() && previous != recipients_hash;
@@ -1694,7 +1729,7 @@ impl Sync {
             0
         };
         if rotated > 0 {
-            checked = self.check(store, true, &leftover)?.require_clean()?;
+            checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         }
         let mut idx = self.read_index(&keys)?;
         // A counter never goes back, even when the index was restored from an older backup
@@ -1703,8 +1738,10 @@ impl Sync {
         let mut fresh = BTreeMap::new();
         let scopes = &checked.scopes;
         let allowed = |tag: &str| scopes.allows(tag, &keys.machine_id);
-        let mut local = store.sync_records()?;
-        local.retain(|r| allowed(&project_tag(&r.project_id)));
+        let local: Vec<_> = local
+            .into_values()
+            .filter(|r| allowed(&project_tag(&r.project_id)))
+            .collect();
         let auth = checked
             .authority
             .as_ref()
@@ -1793,7 +1830,9 @@ impl Sync {
                 }
             }
         }
-        pending.retain(|rel| !opaque_files.contains(rel));
+        pending.retain(|rel| {
+            !opaque_files.contains(rel) && (leftover.is_empty() || leftover.contains(rel))
+        });
         if self.git.is_repo() && pending.is_empty() && leftover.is_empty() {
             if let Some(current) = checked.current_snapshot.filter(|&current| {
                 idx.last_push
@@ -1811,8 +1850,10 @@ impl Sync {
                 return Ok(wrote);
             }
         }
-        if !pending.is_empty() {
-            self.write_journal(&keys, &pending)?;
+        if !pending.is_empty() && leftover.is_empty() {
+            self.begin_push(&keys, &checked, &pending, counter)?;
+            #[cfg(test)]
+            journal::fault::after("journal")?;
         }
         for r in &local {
             let reference = format!("{}:{}", r.project_id, r.record.id);
@@ -1841,19 +1882,25 @@ impl Sync {
             )?;
             fresh.insert(format!("records/{name}.age"), tag);
             idx.records.insert(name, keyed);
+            #[cfg(test)]
+            journal::fault::after("record")?;
             wrote.written += 1;
         }
         for name in gone {
             if !pending.contains(&record_rel(&name)) {
                 continue;
             }
-            let _ = std::fs::remove_file(self.dir("records").join(format!("{name}.age")));
+            self.remove_ciphertext(&record_rel(&name))?;
             idx.records.remove(&name);
+            #[cfg(test)]
+            journal::fault::after("remove")?;
             wrote.removed += 1;
         }
         for name in gone_tombs {
-            let _ = std::fs::remove_file(self.dir("tombstones").join(format!("{name}.age")));
+            self.remove_ciphertext(&tomb_rel(&name))?;
             idx.tombstones.remove(&name);
+            #[cfg(test)]
+            journal::fault::after("remove tombstone")?;
         }
         for t in tombstones {
             let name = opaque(&t.reference);
@@ -1870,6 +1917,8 @@ impl Sync {
             )?;
             fresh.insert(format!("tombstones/{name}.age"), tag);
             idx.tombstones.insert(name, t.deleted_at.clone());
+            #[cfg(test)]
+            journal::fault::after("tombstone")?;
         }
         // Each file names the push that wrote it: this one, or the earlier push whose
         // ciphertext it still is.
@@ -1910,6 +1959,8 @@ impl Sync {
                 .join(format!("{}.json", keys.machine_id)),
             &signed,
         )?;
+        #[cfg(test)]
+        journal::fault::after("manifest")?;
         idx.seen_manifests.insert(
             keys.machine_id.clone(),
             Seen {
@@ -1924,7 +1975,11 @@ impl Sync {
         });
         idx.recipients_hash = recipients_hash;
         self.write_index(&keys, &mut idx)?;
-        self.clear_journal();
+        #[cfg(test)]
+        journal::fault::after("index")?;
+        self.clear_journal()?;
+        #[cfg(test)]
+        journal::fault::after("clear")?;
         wrote.counter = counter;
         Ok(wrote)
     }
@@ -2037,12 +2092,18 @@ impl Sync {
             .filter(|f| *f != heartbeat)
             .collect();
         let commit = self.git.commit_paths(&own, &msg, &untrack);
+        #[cfg(test)]
+        journal::fault::after("commit")?;
         self.publish_heartbeat(store)?;
+        #[cfg(test)]
+        journal::fault::after("heartbeat")?;
         let beat = self.git.commit_paths(
             &[format!("peers/{}.json", keys.machine_id)],
             &format!("heartbeat: {}", keys.machine_id),
             &[],
         );
+        #[cfg(test)]
+        journal::fault::after("heartbeat commit")?;
         // The next round commits whatever a failed commit left (commit_leftovers), so a
         // failed commit is worth retrying rather than a reason to stop.
         staged.failed = if !commit.ok {
@@ -2164,6 +2225,11 @@ impl Sync {
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
     pub fn push_remote(&self, store: &mut Store, message: Option<&str>) -> Result<Value> {
         let _held = self.try_hold()?;
+        self.push_and_audit(store, message)
+    }
+
+    /// Also used after a guided merge, which already holds the sync lock.
+    fn push_and_audit(&self, store: &mut Store, message: Option<&str>) -> Result<Value> {
         let mut result = self.push_remote_locked(store, message);
         self.flush_control_audit(store)?;
         if let Ok(out) = &mut result {
@@ -2220,16 +2286,7 @@ impl Sync {
         if regular_file(&self.index_path(), true, MAX_VAULT_BYTES)?.is_some() {
             self.finish_transition(&self.keys(store)?)?;
         }
-        // A push that stopped between its first file and its manifest left files no manifest
-        // signs. Finishing it here, before anything verifies the repository, keeps a crash
-        // from reading as tampering.
-        if self.journal_path().exists()
-            && self
-                .keys(store)
-                .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
-        {
-            self.push_local(store)?;
-        }
+        self.recover_push(store)?;
         if !self.git.is_repo() {
             return Ok(());
         }
@@ -2349,12 +2406,35 @@ impl Sync {
     /// plan. With it, conflicts stop the merge unless `accept_conflicts`, and the vault is
     /// backed up before anything changes, in one save.
     pub fn pull(&self, store: &mut Store, apply: bool, accept_conflicts: bool) -> Result<Plan> {
+        let mut merge = self.prepare_merge(store, apply)?;
+        if !apply {
+            return Ok(merge.plan);
+        }
+        let reviewed = if accept_conflicts && !merge.disputes.is_empty() {
+            Some(merge.accept_winners()?)
+        } else {
+            merge.require_resolved()?;
+            None
+        };
+        self.apply_merge(store, merge, reviewed)
+    }
+
+    /// The verified three-way comparison shared by automatic pulls, the old
+    /// accept-conflicts command and guided review.
+    fn prepare_merge(&self, store: &mut Store, remember: bool) -> Result<Merge> {
         self.ensure_dirs()?;
-        let checked = self.check(store, apply, &BTreeSet::new());
-        if apply {
+        if remember {
+            self.recover_push(store)?;
+        }
+        let checked = self.check(store, remember, &BTreeSet::new());
+        if remember {
             self.flush_control_audit(store)?;
         }
-        let checked = checked?;
+        self.compare(store, checked?)
+    }
+
+    /// Use the same verified three-way comparison for pulls and push staging.
+    fn compare(&self, store: &Store, checked: Checked) -> Result<Merge> {
         if !checked.problems.is_empty() {
             return Err(SyncError::refusal(&checked.problems));
         }
@@ -2383,6 +2463,7 @@ impl Sync {
                 .count(),
             ..Plan::default()
         };
+        let mut disputes = Vec::new();
         for (reference, rp) in &remote {
             let Some(lo) = local.get(reference) else {
                 // A deletion yields only to a later edit. A device that had not seen the
@@ -2395,6 +2476,21 @@ impl Sync {
                 let deleted_there = remote_tombs
                     .get(reference)
                     .is_some_and(|t| later(ms(&t.deleted_at), edited));
+                // A local permanent deletion and a new edit of the same
+                // shared base require a decision too. An old re-push, or a
+                // re-creation after an already published deletion, does not.
+                if local_tombs.contains_key(reference)
+                    && !deleted_there
+                    && base.contains_key(&opaque(reference))
+                    && !base_is(reference, &rp.hash)
+                {
+                    disputes.push(Dispute {
+                        reference: reference.clone(),
+                        local_creation: None,
+                        remote_deleted: false,
+                        remote_wins: !deleted_here,
+                    });
+                }
                 if !(deleted_here || deleted_there) {
                     plan.added.push(rp.clone());
                 }
@@ -2404,12 +2500,12 @@ impl Sync {
                 plan.unchanged += 1;
                 continue;
             }
-            // Here too a deletion yields to a later edit, on either side.
-            if remote_tombs.get(reference).is_some_and(|t| {
-                later(ms(&t.deleted_at), ms_or_epoch(&lo.record.updated_at))
-                    && later(ms(&t.deleted_at), ms_or_epoch(&rp.record.updated_at))
-            }) {
-                plan.deleted.push(reference.clone());
+            // An effective remote deletion is handled in the tombstone
+            // pass below, even if a stale copy of its record still exists.
+            if remote_tombs
+                .get(reference)
+                .is_some_and(|t| later(ms(&t.deleted_at), ms_or_epoch(&rp.record.updated_at)))
+            {
                 continue;
             }
             let lrev = lo.record.rev.max(1);
@@ -2425,69 +2521,80 @@ impl Sync {
                 plan.unchanged += 1;
                 continue;
             }
-            let lts = ms_or_epoch(&lo.record.updated_at);
-            let rts = ms_or_epoch(&rp.record.updated_at);
-            // Equal revision and timestamp must break the same way on every device, or each
-            // keeps its own version and accepting conflicts never converges. Hash decides.
-            let remote_wins = rrev > lrev
-                || (rrev == lrev
-                    && (later(rts, lts) || (rts.is_some() && rts == lts && rp.hash > lo.hash)));
-            plan.conflicts.push(json!({
-                "ref": reference,
-                "key": lo.record.key,
-                "project": lo.project_name,
-                "localRev": lrev,
-                "remoteRev": rrev,
-                "localUpdatedAt": lo.record.updated_at,
-                "remoteUpdatedAt": rp.record.updated_at,
-                "resolution": if remote_wins { "remote" } else { "local" },
-            }));
-            if remote_wins {
+            let dispute = Dispute::edits(reference, lo, rp);
+            if dispute.remote_wins {
                 plan.updated.push(rp.clone());
             }
+            disputes.push(dispute);
         }
         for (reference, t) in &remote_tombs {
             let Some(lo) = local.get(reference) else {
                 continue;
             };
-            if plan.deleted.contains(reference) {
-                continue;
-            }
             let edited_there = remote
                 .get(reference)
                 .is_some_and(|rp| !later(ms(&t.deleted_at), ms_or_epoch(&rp.record.updated_at)));
-            if !edited_there && later(ms(&t.deleted_at), ms_or_epoch(&lo.record.updated_at)) {
+            if edited_there {
+                continue;
+            }
+            let remote_wins = later(ms(&t.deleted_at), ms_or_epoch(&lo.record.updated_at));
+            if base.contains_key(&opaque(reference)) && !base_is(reference, &lo.hash) {
+                disputes.push(Dispute {
+                    reference: reference.clone(),
+                    local_creation: None,
+                    remote_deleted: true,
+                    remote_wins,
+                });
+            }
+            if remote_wins {
                 plan.deleted.push(reference.clone());
             }
+        }
+        // Two new IDs can occupy the same project/key. Only pair items
+        // absent on the other side and without a shared base or deletion.
+        // A rename or a concurrent edit of an existing ID is handled above.
+        if !plan.added.is_empty() {
+            let mut new_here: BTreeMap<_, _> = local
+                .iter()
+                .filter(|(reference, _)| {
+                    !remote.contains_key(*reference)
+                        && !remote_tombs.contains_key(*reference)
+                        && !local_tombs.contains_key(*reference)
+                        && !base.contains_key(&opaque(reference))
+                })
+                .map(|(reference, lo)| ((&lo.project_id, &lo.record.key), (reference, lo)))
+                .collect();
+            for rp in &plan.added {
+                if local_tombs.contains_key(&rp.reference)
+                    || remote_tombs.contains_key(&rp.reference)
+                    || base.contains_key(&opaque(&rp.reference))
+                {
+                    continue;
+                }
+                if let Some((reference, lo)) = new_here.remove(&(&rp.project_id, &rp.record.key)) {
+                    disputes.push(Dispute::edits(reference, lo, rp));
+                }
+            }
+        }
+        for dispute in &disputes {
+            let reference = &dispute.reference;
+            let lo = local.get(dispute.local_reference());
+            let rp = remote.get(reference).filter(|_| !dispute.remote_deleted);
+            plan.conflicts.push(json!({
+                "ref": reference,
+                "key": lo.map(|l| &l.record.key).or_else(|| rp.map(|r| &r.record.key)),
+                "project": lo.map(|l| &l.project_name).or_else(|| rp.map(|r| &r.project_name)),
+                "localRev": lo.map(|l| l.record.rev),
+                "remoteRev": rp.map(|r| r.record.rev),
+                "localUpdatedAt": lo.map(|l| &l.record.updated_at).or_else(|| local_tombs.get(reference)),
+                "remoteUpdatedAt": rp.map(|r| &r.record.updated_at).or_else(|| remote_tombs.get(reference).map(|t| &t.deleted_at)),
+                "resolution": if dispute.remote_wins { "remote" } else { "local" },
+            }));
         }
         let project_tombs: Vec<String> = remote_tombs
             .keys()
             .filter_map(|r| r.strip_prefix("project:").map(str::to_owned))
             .collect();
-        if apply && !plan.conflicts.is_empty() && !accept_conflicts {
-            return Err(SyncError {
-                conflicts: plan.conflicts.len(),
-                ..SyncError::new(
-                    "CONFLICTS_PENDING",
-                    "Concurrent edits detected. Back up both vaults and review the conflict plan before accepting its revisions",
-                )
-            });
-        }
-        if apply && !plan.unreadable.is_empty() {
-            let files: Vec<String> = plan
-                .unreadable
-                .iter()
-                .map(|u| str_of(u, "file").to_owned())
-                .collect();
-            return Err(SyncError::new(
-                "UNREADABLE_RECORDS",
-                format!(
-                    "{} record file(s) in the sync repo could not be decrypted: {}",
-                    files.len(),
-                    files.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
-                ),
-            ));
-        }
         // Projects deleted elsewhere that would be empty here once the merge is done.
         let mut doomed = Vec::new();
         for p in store.list_projects()? {
@@ -2507,16 +2614,55 @@ impl Sync {
                 doomed.push((p.id.clone(), p.name.clone()));
             }
         }
-        if !apply {
-            plan.deleted_projects = doomed;
-            return Ok(plan);
+        plan.deleted_projects = doomed;
+        Ok(Merge {
+            keys,
+            checked,
+            remote,
+            remote_tombs,
+            local,
+            local_tombs,
+            disputes,
+            plan,
+        })
+    }
+
+    fn apply_merge(
+        &self,
+        store: &mut Store,
+        merge: Merge,
+        reviewed: Option<SyncRecovery>,
+    ) -> Result<Plan> {
+        let Merge {
+            keys,
+            remote,
+            remote_tombs,
+            mut plan,
+            disputes,
+            ..
+        } = merge;
+        if !plan.unreadable.is_empty() {
+            let files: Vec<String> = plan
+                .unreadable
+                .iter()
+                .map(|u| str_of(u, "file").to_owned())
+                .collect();
+            return Err(SyncError::new(
+                "UNREADABLE_RECORDS",
+                format!(
+                    "{} record file(s) in the sync repo could not be decrypted: {}",
+                    files.len(),
+                    files.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
         }
-        if plan.added.is_empty()
-            && plan.updated.is_empty()
-            && plan.deleted.is_empty()
-            && doomed.is_empty()
-        {
-            self.mark_merged(store, &keys, &remote, &plan)?;
+        let resolved = if reviewed.is_some() {
+            &disputes[..]
+        } else {
+            &[]
+        };
+        if !plan.changes() {
+            self.mark_merged(store, &keys, &remote, &plan, resolved)?;
             return Ok(plan);
         }
         self.backup()?;
@@ -2544,22 +2690,29 @@ impl Sync {
                     )
                 })
                 .collect(),
-            delete_projects: project_tombs,
+            delete_projects: remote_tombs
+                .keys()
+                .filter_map(|r| r.strip_prefix("project:").map(str::to_owned))
+                .collect(),
         };
-        plan.deleted_projects = store.apply_sync(&changes)?;
-        self.mark_merged(store, &keys, &remote, &plan)?;
+        plan.deleted_projects = match reviewed {
+            Some(recovery) => store.apply_reviewed_sync(&changes, &recovery)?,
+            None => store.apply_sync(&changes)?,
+        };
+        self.mark_merged(store, &keys, &remote, &plan, resolved)?;
         Ok(plan)
     }
 
-    /// The index tells a push which records the repository already holds. Only records whose
-    /// local copy matches the repository are marked: a local edit kept by a conflict
-    /// resolution, or a record only this device has, stays unmarked so the next push writes it.
+    /// The index describes the last known repository version. A differing
+    /// local edit must stay publishable, and a second pull before that push
+    /// still needs the same shared base to recognize a one-sided edit.
     fn mark_merged(
         &self,
         store: &Store,
         keys: &Keys,
         remote: &BTreeMap<String, Payload>,
         plan: &Plan,
+        resolved: &[Dispute],
     ) -> Result<()> {
         let mut idx = self.read_index(keys)?;
         // A newly paired owner can approve the next device before its
@@ -2576,10 +2729,12 @@ impl Sync {
             let Some(hash) = merged.get(reference) else {
                 continue;
             };
+            let name = opaque(reference);
+            let remote_hash = keys.keyed(&rp.hash);
             if *hash == rp.hash {
-                idx.records.insert(opaque(reference), keys.keyed(hash));
-            } else {
-                idx.records.remove(&opaque(reference));
+                idx.records.insert(name, remote_hash);
+            } else if idx.records.get(&name) != Some(&remote_hash) {
+                idx.records.remove(&name);
             }
         }
         for reference in merged
@@ -2588,6 +2743,19 @@ impl Sync {
             .chain(&plan.deleted)
         {
             idx.records.remove(&opaque(reference));
+        }
+        // An accepted decision makes a new local revision on top of the
+        // reviewed remote version. Retain that base until the next signed
+        // push, including when the decision removes a remote record.
+        for d in resolved {
+            if d.remote_deleted && merged.contains_key(&d.reference) {
+                // The remote base was a tombstone, even if an older record
+                // file is still present alongside it.
+                idx.records.remove(&opaque(&d.reference));
+            } else if let Some(r) = remote.get(&d.reference) {
+                idx.records
+                    .insert(opaque(&d.reference), keys.keyed(&r.hash));
+            }
         }
         self.write_index(keys, &mut idx)
     }
@@ -2942,7 +3110,13 @@ impl Sync {
         let has_unverified_pull = idx_now
             .as_ref()
             .is_some_and(|i| i.unverified_pull.is_some());
-        if out["controlPending"] == true {
+        if n("conflicts") > 0 {
+            let detail = self
+                .read_index(&self.keys(store)?)?
+                .blocked_review()
+                .unwrap_or_else(|| "Review concurrent changes with vaultos sync conflicts".into());
+            state(&mut out, "CONFLICTS_PENDING", Some(detail));
+        } else if out["controlPending"] == true {
             state(
                 &mut out,
                 "CONTROL_PENDING",
@@ -3140,7 +3314,7 @@ mod tests {
         assert_eq!(changed.len(), 2);
         std::fs::write(&manifest, &before_manifest).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(sa.index_path(), &before_index).unwrap_or_else(|e| panic!("{e}"));
-        sa.write_journal(&keys, &changed)
+        sa.write_journal(&keys, &changed, None)
             .unwrap_or_else(|e| panic!("{e}"));
 
         // Nothing but the push that finishes it accepts the unsigned files.
@@ -3181,16 +3355,16 @@ mod tests {
         std::fs::write(sa.dir("records").join(&kept), b"tampered")
             .unwrap_or_else(|e| panic!("{e}"));
         let other: BTreeSet<String> = [format!("records/{}.age", "0".repeat(64))].into();
-        sa.write_journal(&keys, &other)
+        sa.write_journal(&keys, &other, None)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(sa.push_local(&a).is_err());
-        sa.write_journal(&keys, &named)
+        sa.write_journal(&keys, &named, None)
             .unwrap_or_else(|e| panic!("{e}"));
         let forged = std::fs::read_to_string(sa.journal_path())
             .unwrap_or_default()
             .replace(&kept, &"1".repeat(64));
         std::fs::write(sa.journal_path(), forged).unwrap_or_else(|e| panic!("{e}"));
-        assert!(sa.read_journal(&keys).is_empty());
+        assert!(sa.read_journal(&keys).is_none());
         assert!(sa.push_local(&a).is_err());
     }
 

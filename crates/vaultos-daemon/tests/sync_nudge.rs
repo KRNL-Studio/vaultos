@@ -177,6 +177,74 @@ fn paired(root: &Path) -> [(PathBuf, Store, Sync); 2] {
 }
 
 #[test]
+fn autosync_halts_after_viewing_a_conflict_until_the_owner_decides() {
+    let root = tempfile::tempdir().expect("test directory");
+    let [(_, mut a, sa), (server, mut b, sb)] = paired(root.path());
+    let put = |store: &mut Store, value: &str| {
+        store
+            .set_item(
+                "Example",
+                &vaultos_core::Fields {
+                    key: "KEY".into(),
+                    value: Some(SecretString::new(value)),
+                    ..Default::default()
+                },
+                "human",
+            )
+            .expect("write");
+    };
+    a.create_project("Example", "human").expect("project");
+    put(&mut a, "base");
+    sa.push_remote(&mut a, None).expect("publish base");
+    sb.pull_remote(&mut b, false).expect("shared base");
+    put(&mut b, "server edit");
+    put(&mut a, "primary edit");
+    sa.push_remote(&mut a, None).expect("publish edit");
+    let review = sb.conflicts(&mut b).expect("view");
+    assert_eq!(review.conflicts.len(), 1);
+    drop(b);
+
+    let receiver = Running::start(&server, "off");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = receiver.status();
+        if status["halted"] == true {
+            assert_eq!(status["state"], "CONFLICTS_PENDING");
+            assert_eq!(status["conflicts"], 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "autosync did not halt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(receiver);
+    sa.pull_remote(&mut a, false).expect("check peer");
+    let value = |store: &mut Store| store.reveal("Example", "KEY", "human").expect("read").value;
+    assert!(value(&mut a).expose() == "primary edit");
+    let mut b = Store::new(server.join("data")).expect("store");
+    b.unlock(&SecretString::new(PASSWORD), None)
+        .expect("unlock");
+    assert!(value(&mut b).expose() == "server edit");
+    let review = sb.conflicts(&mut b).expect("refresh");
+    let choice = vaultos_sync::ConflictChoice {
+        id: review.conflicts[0].id.clone(),
+        choice: vaultos_sync::Choice::Local,
+    };
+    let result = sb
+        .resolve_conflicts(&mut b, &review.digest, &[choice])
+        .expect("resolve");
+    assert!(matches!(
+        result,
+        vaultos_sync::Resolution::Saved {
+            delivered: true,
+            ..
+        }
+    ));
+    sa.pull_remote(&mut a, false)
+        .expect("peer receives decision");
+    assert!(value(&mut a).expose() == "server edit");
+}
+
+#[test]
 fn a_nudge_cannot_hide_an_undelivered_push() {
     let root = tempfile::tempdir().expect("test directory");
     let [(_, mut a, sa), (server, mut b, sb)] = paired(root.path());

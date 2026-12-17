@@ -71,6 +71,12 @@ impl Error {
         Error::not_found(format!("Key {key:?} was not found"))
     }
 
+    pub fn secret_name_collision(project: &str, key: &str) -> Error {
+        Error::Conflict(format!(
+            "Two items in project {project:?} are named {key:?}. Rename or move the item on this device, then review again."
+        ))
+    }
+
     pub(crate) fn forbidden(msg: impl Into<String>) -> Error {
         Error::Forbidden(msg.into())
     }

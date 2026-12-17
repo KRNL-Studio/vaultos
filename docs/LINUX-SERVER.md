@@ -155,6 +155,11 @@ CLI sync commands need the vault to themselves. For an existing format 2
 or 3 group, [migrate and confirm the code](SYNC.md#upgrade-from-sync-format-2-or-3)
 before resuming sync.
 
+For `CONFLICTS_PENDING`, stop the service as shown below and have the
+human [review both versions](SYNC.md#review-conflicts) with `vaultos sync
+conflicts` and `vaultos sync resolve`. Check delivery and restart the
+service. A server can only settle items it can verify and write.
+
 Start the group on a trusted owner computer. Give the server its own new
 vault and Git access to the same private repository. On the server run
 

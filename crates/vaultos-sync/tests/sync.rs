@@ -347,6 +347,9 @@ fn an_edit_made_after_a_deletion_is_kept_and_its_file_cannot_be_dropped() {
         2,
         "2030-01-01T00:00:00.000Z",
     );
+    let refused = b.sync.push_local(&b.store).expect_err("review deletion");
+    assert_eq!(refused.code, "CONFLICTS_PENDING");
+    assert_eq!(b.accept().conflicts[0]["resolution"], "local");
     assert_eq!(b.push().written, 1);
     assert_eq!(a.pull().added.len(), 1);
     assert_eq!(a.value("Example", "KEY"), "edited-after");
