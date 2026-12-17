@@ -11,6 +11,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# The sync test crate observes completed I/O in a disposable subprocess.
+test-io = []
+
 [dependencies]
 aes-gcm = "0.10"
 argon2 = { version = "0.5", features = ["zeroize"] }

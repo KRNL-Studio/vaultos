@@ -1,0 +1,30 @@
+name: Simulation
+# Randomized multi-device and crash simulation for up to 30 minutes, nightly.
+# Pull requests get a ~1-minute run inside ci.yml. This workflow is not a required check.
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: sim
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run randomized multi-device simulation (up to 30 minutes)
+        run: node scripts/simulate.mjs --seconds 1800 --out sim-artifacts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: simulation-failing-seed
+          path: sim-artifacts
+          retention-days: 30

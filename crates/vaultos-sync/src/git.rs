@@ -194,6 +194,8 @@ fn run_capture(
     env: &[(String, String)],
     binary: Option<&mut Vec<u8>>,
 ) -> Out {
+    #[cfg(all(test, debug_assertions))]
+    vaultos_core::fs_safe::test_io::step("git-before");
     let mut cmd = Command::new("git");
     cmd.args([
         "--literal-pathspecs",
@@ -281,6 +283,8 @@ fn capture(mut cmd: Command, timeout: Duration, binary: Option<&mut Vec<u8>>) ->
         String::from_utf8_lossy(&stdout).trim_end().to_owned()
     };
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
+    #[cfg(all(test, debug_assertions))]
+    vaultos_core::fs_safe::test_io::step("git-after");
     match status {
         Some(s) if s.success() => Out {
             ok: true,

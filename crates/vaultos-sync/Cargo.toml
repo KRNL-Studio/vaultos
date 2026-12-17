@@ -24,4 +24,8 @@ zeroize = "1"
 nix = { version = "0.32", features = ["fs", "net"] }
 
 [dev-dependencies]
+vaultos-core = { path = "../vaultos-core", features = ["test-io"] }
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.32", features = ["signal"] }

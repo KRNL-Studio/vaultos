@@ -2755,7 +2755,7 @@ impl Sync {
         }
         // One review per item, even if multiple value slots are disputed.
         // The plan retains the individual environment and removal details.
-        for (reference, _) in &values.choices {
+        for reference in values.choices.keys() {
             if disputes.iter().any(|d| d.reference == *reference) {
                 continue;
             }

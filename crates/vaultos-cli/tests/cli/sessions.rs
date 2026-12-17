@@ -888,7 +888,11 @@ fn terminal_is_restored_on_termination_signals_and_a_closed_stderr_reader() {
     use nix::sys::termios::LocalFlags;
     let env = Env::with_vault();
     for signal in [Signal::SIGHUP, Signal::SIGTERM, Signal::SIGINT] {
-        let mut tty = session(&env, &[]);
+        let mut cmd = command(&env);
+        cmd.arg("admin");
+        let mut tty = Pty::start_hosted(cmd);
+        tty.until("Master password: ");
+        tty.line(PW);
         tty.until(PROMPT);
         assert!(!tty
             .termios()
@@ -948,6 +952,17 @@ fn local_multiplexer_ancestors_are_recognized_even_without_environment_markers()
             .code,
             0
         );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            piped(
+                std::process::Command::new("codesign")
+                    .args(["-s", "-", "-f"])
+                    .arg(&shell),
+                ""
+            )
+            .code,
+            0
+        );
         let mut cmd = command_for(&env, shell.to_str().unwrap());
         cmd.env("TERM", "dumb").args([
             "-c",
@@ -969,6 +984,91 @@ fn local_multiplexer_ancestors_are_recognized_even_without_environment_markers()
         assert!(!text.contains(PW) && !text.contains("declined"));
         assert!(!env.data.join("agents/helper.token").exists());
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_builtin_screen_is_detected_without_markers() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    struct ScreenGuard {
+        dir: PathBuf,
+        name: String,
+    }
+    impl Drop for ScreenGuard {
+        fn drop(&mut self) {
+            let mut quit = std::process::Command::new("/usr/bin/screen");
+            quit.env_clear()
+                .env("SCREENDIR", &self.dir)
+                .args(["-S", &self.name, "-X", "quit"]);
+            let _ = piped(&mut quit, "");
+        }
+    }
+
+    let env = Env::with_vault();
+    let screendir = env.root.join("s");
+    std::fs::create_dir(&screendir).unwrap();
+    std::fs::set_permissions(&screendir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let screenrc = env.root.join("screenrc");
+    std::fs::write(&screenrc, "startup_message off\ndeflogin on\n").unwrap();
+    let name = format!("vtest-{}", std::process::id());
+    let _guard = ScreenGuard {
+        dir: screendir.clone(),
+        name: name.clone(),
+    };
+
+    let mut cmd = command_for(&env, "/usr/bin/screen");
+    cmd.env("SCREENDIR", &screendir)
+        .env("TERM", "xterm-256color")
+        .env("PATH", "/usr/bin:/bin")
+        .args(["-c", screenrc.to_str().unwrap(), "-S", &name]);
+    for key in ["USER", "LOGNAME"] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    let mut tty = Pty::start(cmd);
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while tty.output().is_empty() && std::time::Instant::now() < ready_deadline {
+        let _ = tty.try_drain();
+    }
+    let mut next_probe = std::time::Instant::now();
+    while !tty.output().contains("SCREEN_READY") {
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "screen login shell did not become ready"
+        );
+        if std::time::Instant::now() >= next_probe {
+            tty.line("printf '%s_%s\\n' SCREEN READY");
+            next_probe = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        }
+        let _ = tty.try_drain();
+    }
+    tty.until("SCREEN_READY");
+    // /usr/bin/login resets HOME from passwd, so explicitly bind every temp dir
+    // on the command line so vaultos never touches the real user's environment.
+    let run = format!(
+        "unset STY TMUX ZELLIJ ZELLIJ_SESSION_NAME; \
+         HOME='{root}' XDG_CONFIG_HOME='{root}/.config' XDG_DATA_HOME='{root}/data-home' \
+         XDG_STATE_HOME='{root}/state' XDG_CACHE_HOME='{root}/cache' XDG_RUNTIME_DIR='{root}/runtime' \
+         TERM=dumb VAULTOS_DATA_DIR='{data}' VAULTOS_SYNC_NUDGE=off '{bin}' admin; exit",
+        root = env.root.display(),
+        data = env.data.display(),
+        bin = env!("CARGO_BIN_EXE_vaultos")
+    );
+    tty.line(&run);
+    tty.until("Master password: ");
+    tty.line(PW);
+    tty.until(PROMPT);
+    tty.line("agents enroll helper");
+    tty.until("Re-enter the master password to confirm: ");
+    tty.line("declined");
+    tty.until(PROMPT);
+    tty.line("exit");
+    let text = tty.finish(0);
+    assert!(!text.contains(PW) && !text.contains("declined"));
+    assert!(!env.data.join("agents/helper.token").exists());
 }
 
 #[test]

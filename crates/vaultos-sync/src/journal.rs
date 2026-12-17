@@ -299,7 +299,11 @@ impl Sync {
 
 fn remove_if_present(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(sync_dir(path.parent().unwrap_or(Path::new(".")))?),
+        Ok(()) => {
+            #[cfg(all(test, debug_assertions))]
+            vaultos_core::fs_safe::test_io::step("remove");
+            Ok(sync_dir(path.parent().unwrap_or(Path::new(".")))?)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(SyncError::plain(format!(
             "Cannot finish an interrupted push: {e}"

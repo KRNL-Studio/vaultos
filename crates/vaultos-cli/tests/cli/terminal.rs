@@ -35,6 +35,9 @@ pub(super) struct Pty {
     // With redirected streams the child only opens /dev/tty at each
     // prompt. Keep the slave open across exec and between prompts.
     slave: File,
+    // When hosted, a /bin/sh session leader outlives the tested process so
+    // macOS does not revoke the controlling terminal before tcgetattr runs.
+    hosted_code: Option<(tempfile::TempDir, std::path::PathBuf)>,
     seen: String,
     cursor: usize,
 }
@@ -43,17 +46,21 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 impl Pty {
     pub(super) fn start(command: Command) -> Self {
-        Self::spawn(command, false, false)
+        Self::spawn(command, false, false, false)
+    }
+
+    pub(super) fn start_hosted(command: Command) -> Self {
+        Self::spawn(command, false, false, true)
     }
 
     pub(super) fn redirected(command: Command, input: &[u8]) -> Self {
-        let mut tty = Self::spawn(command, true, false);
+        let mut tty = Self::spawn(command, true, false, false);
         tty.child.stdin.take().unwrap().write_all(input).unwrap();
         tty
     }
 
     pub(super) fn closed_stderr(command: Command) -> Self {
-        Self::spawn(command, false, true)
+        Self::spawn(command, false, true, true)
     }
 
     pub(super) fn termios(&self) -> nix::sys::termios::Termios {
@@ -61,18 +68,47 @@ impl Pty {
     }
 
     pub(super) fn assert_restored(mut self, code: i32) {
-        let status = self.wait();
-        assert_eq!(
-            status.code().or_else(|| status.signal().map(|s| 128 + s)),
-            Some(code)
-        );
+        let actual = self.wait_code();
+        assert_eq!(actual, Some(code));
         assert!(self.seen.rfind("\x1b[?2004l") > self.seen.rfind("\x1b[?2004h"));
         let flags = self.termios().local_flags;
         use nix::sys::termios::LocalFlags;
         assert!(flags.contains(LocalFlags::ECHO | LocalFlags::ICANON | LocalFlags::ISIG));
     }
 
-    fn spawn(mut command: Command, redirect: bool, closed_stderr: bool) -> Self {
+    fn wrap_hosted(command: &Command, code_path: &std::path::Path) -> Command {
+        let mut wrapped = Command::new("/bin/sh");
+        wrapped.env_clear();
+        if let Some(dir) = command.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        for (k, v) in command.get_envs() {
+            if let Some(v) = v {
+                wrapped.env(k, v);
+            }
+        }
+        wrapped.env("VAULTOS_PTY_CODE", code_path);
+        // Caught signals reset to SIG_DFL across exec of the child while the
+        // session leader stays alive to keep the controlling terminal open.
+        wrapped.args([
+            "-c",
+            "trap ':' HUP TERM INT; \"$@\"; c=$?; printf '%s\\n' \"$c\" > \"$VAULTOS_PTY_CODE.tmp\" && /bin/mv \"$VAULTOS_PTY_CODE.tmp\" \"$VAULTOS_PTY_CODE\"; exec /bin/sleep 60",
+            "sh",
+        ]);
+        wrapped.arg(command.get_program());
+        wrapped.args(command.get_args());
+        wrapped
+    }
+
+    fn spawn(mut command: Command, redirect: bool, closed_stderr: bool, hosted: bool) -> Self {
+        let hosted_code = if hosted {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("code");
+            command = Self::wrap_hosted(&command, &path);
+            Some((dir, path))
+        } else {
+            None
+        };
         let tty = nix::pty::openpty(None, None).unwrap();
         for fd in [&tty.master, &tty.slave] {
             fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
@@ -112,6 +148,7 @@ impl Pty {
             child,
             master: File::from(tty.master),
             slave,
+            hosted_code,
             seen: String::new(),
             cursor: 0,
         }
@@ -146,6 +183,11 @@ impl Pty {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn try_drain(&mut self) -> bool {
+        self.drain()
+    }
+
     pub(super) fn until(&mut self, prompt: &str) {
         self.until_within(prompt, LIMIT);
     }
@@ -171,7 +213,12 @@ impl Pty {
     }
 
     pub(super) fn signal(&self, signal: nix::sys::signal::Signal) {
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.child.id() as i32), signal).unwrap();
+        let pid = nix::unistd::Pid::from_raw(self.child.id() as i32);
+        if self.hosted_code.is_some() {
+            nix::sys::signal::killpg(pid, signal).unwrap();
+        } else {
+            nix::sys::signal::kill(pid, signal).unwrap();
+        }
     }
 
     pub(super) fn output(&self) -> &str {
@@ -217,6 +264,31 @@ impl Pty {
         }
     }
 
+    fn wait_code(&mut self) -> Option<i32> {
+        if let Some((_, path)) = &self.hosted_code {
+            let path = path.clone();
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                assert!(Instant::now() < deadline, "hosted session did not end");
+                self.drain();
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    while self.drain() {
+                        assert!(Instant::now() < deadline);
+                    }
+                    return text.trim().parse().ok();
+                }
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    while self.drain() {
+                        assert!(Instant::now() < deadline);
+                    }
+                    return status.code().or_else(|| status.signal().map(|s| 128 + s));
+                }
+            }
+        }
+        let status = self.wait();
+        status.code().or_else(|| status.signal().map(|s| 128 + s))
+    }
+
     fn wait(&mut self) -> ExitStatus {
         let deadline = Instant::now() + LIMIT;
         loop {
@@ -235,6 +307,10 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
+            let _ = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(self.child.id() as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            );
             let _ = self.child.kill();
             let end = Instant::now() + Duration::from_secs(2);
             while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {

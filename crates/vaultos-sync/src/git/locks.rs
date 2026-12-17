@@ -372,7 +372,10 @@ mod tests {
         fs::write(repo.join("audit/one.json"), b"damaged").expect("damage");
         plant("index.lock");
         assert!(git.restore_generated(&["audit".into()]));
-        assert_eq!(fs::read(repo.join("audit/one.json")).unwrap(), b"v2");
+        assert_eq!(
+            fs::read(repo.join("audit/one.json")).expect("read restored"),
+            b"v2"
+        );
 
         // 2. reset_hard (core recorded checkout rewind) recovers HEAD.lock and branch lock
         plant("HEAD.lock");

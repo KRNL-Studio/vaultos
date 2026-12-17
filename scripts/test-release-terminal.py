@@ -19,6 +19,23 @@ VALUE = secrets.token_hex(16).encode()
 PASTE_ON, PASTE_OFF = b"\x1b[?2004h", b"\x1b[?2004l"
 
 
+# Keep a tiny session leader alive after vaultos exits so macOS does not revoke
+# the controlling terminal before tcgetattr and canonical echo checks run.
+LEADER = """
+import os, select, signal, subprocess, sys
+status_fd = int(os.environ.pop("VAULTOS_PTY_STATUS_FD"))
+hold_fd = int(os.environ.pop("VAULTOS_PTY_HOLD_FD"))
+child = subprocess.Popen(sys.argv[1:])
+for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, signal.SIG_IGN)
+os.write(status_fd, f"{child.pid}\\n".encode())
+rc = child.wait()
+os.write(status_fd, f"{rc}\\n".encode())
+os.close(status_fd)
+select.select([hold_fd], [], [], 60)
+"""
+
+
 def controlling_terminal():
     os.setsid()
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
@@ -31,21 +48,69 @@ class Terminal:
         self.original = termios.tcgetattr(self.slave)
         self.data = bytearray()
         self.cursor = 0
-        self.child = subprocess.Popen(
-            [BINARY, "admin"], env=env, cwd=env["HOME"], stdin=self.slave,
-            stdout=self.slave, stderr=self.slave, preexec_fn=controlling_terminal,
+        status_r, status_w = os.pipe()
+        hold_r, hold_w = os.pipe()
+        os.set_blocking(status_r, False)
+        self.status_r = status_r
+        self.hold_w = hold_w
+        self.status_buf = bytearray()
+        self.child_pid = None
+        self.returncode = None
+        child_env = dict(env, VAULTOS_PTY_STATUS_FD=str(status_w), VAULTOS_PTY_HOLD_FD=str(hold_r))
+        self.leader = subprocess.Popen(
+            [sys.executable, "-c", LEADER, BINARY, "admin"],
+            env=child_env, cwd=env["HOME"], stdin=self.slave,
+            stdout=self.slave, stderr=self.slave,
+            pass_fds=(status_w, hold_r), preexec_fn=controlling_terminal,
         )
+        os.close(status_w)
+        os.close(hold_r)
+        deadline = time.monotonic() + 15
+        while self.child_pid is None:
+            assert time.monotonic() < deadline, "PTY leader did not report child PID"
+            self._poll_status(0.02)
+
+    def _poll_status(self, delay):
+        if self.status_r is None:
+            return
+        if select.select([self.status_r], [], [], delay)[0]:
+            try:
+                chunk = os.read(self.status_r, 128)
+            except BlockingIOError:
+                chunk = b""
+            if chunk:
+                self.status_buf.extend(chunk)
+                lines = self.status_buf.splitlines()
+                if len(lines) >= 1 and self.child_pid is None:
+                    self.child_pid = int(lines[0])
+                if len(lines) >= 2 and self.returncode is None:
+                    self.returncode = int(lines[1])
+
+    def send_signal(self, sig):
+        os.kill(self.child_pid, sig)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        if self.child.poll() is None:
-            self.child.kill()
-            self.wait()
-        for fd in (self.master, self.slave):
+        if self.hold_w is not None:
+            try:
+                os.close(self.hold_w)
+            except OSError:
+                pass
+            self.hold_w = None
+        if self.leader.poll() is None:
+            self.leader.kill()
+            try:
+                self.leader.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for fd in (self.status_r, self.master, self.slave):
             if fd is not None:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def drain(self, delay):
         # A macOS session leader can wait for all output to be read at exit.
@@ -73,7 +138,8 @@ class Terminal:
                 self.cursor = at + len(prompt)
                 return
             assert time.monotonic() < deadline, "terminal prompt timed out"
-            if not self.drain(0.05) and self.child.poll() is not None:
+            self._poll_status(0)
+            if not self.drain(0.05) and (self.returncode is not None or self.leader.poll() is not None):
                 assert self.drain(0), "CLI exited before expected terminal prompt"
 
     def send(self, data):
@@ -91,12 +157,17 @@ class Terminal:
 
     def wait(self):
         deadline = time.monotonic() + 15
-        while self.child.poll() is None:
+        while self.returncode is None:
             assert time.monotonic() < deadline, "CLI failed to leave the terminal"
+            self._poll_status(0.02)
             self.drain(0.02)
+            if self.leader.poll() is not None and self.returncode is None:
+                self._poll_status(0)
+                if self.returncode is None:
+                    self.returncode = self.leader.returncode
         while self.drain(0):
             assert time.monotonic() < deadline, "terminal output did not finish"
-        return self.child.returncode
+        return self.returncode
 
     def restored(self):
         after = termios.tcgetattr(self.slave)
@@ -138,7 +209,7 @@ def run(home):
                     os.close(tty.master)
                     tty.master = None
                 else:
-                    tty.child.send_signal(getattr(signal, event))
+                    tty.send_signal(getattr(signal, event))
                 status = tty.wait()
                 assert status != 0 or event == "disconnect", "interruption reported success"
                 if event != "disconnect":

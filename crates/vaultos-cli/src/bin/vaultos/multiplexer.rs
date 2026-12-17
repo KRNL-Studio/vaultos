@@ -62,30 +62,55 @@ fn process(pid: libc::pid_t) -> Option<(libc::pid_t, String)> {
     let len = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     // SAFETY: PROC_PIDTBSDINFO writes a proc_bsdinfo to the supplied buffer.
     // Require a complete record and bound the name by the fixed-size field.
-    let info = unsafe {
-        if libc::proc_pidinfo(
+    if unsafe {
+        libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
             0,
             info.as_mut_ptr().cast(),
             len,
-        ) != len
+        ) == len
+    } {
+        // SAFETY: proc_pidinfo wrote the full proc_bsdinfo record above.
+        let info = unsafe { info.assume_init() };
+        let name = if info.pbi_name[0] != 0 {
+            &info.pbi_name[..]
+        } else {
+            &info.pbi_comm[..]
+        };
+        let name = name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8 as char)
+            .collect();
+        return Some((info.pbi_ppid as libc::pid_t, name));
+    }
+    // PROC_PIDTBSDINFO returns EPERM for another user's process (such as the
+    // root-owned `login` between a shell and macOS's built-in `/usr/bin/screen`).
+    // PROC_PIDT_SHORTBSDINFO exposes the parent PID and command name across users.
+    let mut short = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+    let short_len = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: PROC_PIDT_SHORTBSDINFO writes a proc_bsdshortinfo to the buffer.
+    let short = unsafe {
+        if libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            short.as_mut_ptr().cast(),
+            short_len,
+        ) != short_len
         {
             return None;
         }
-        info.assume_init()
+        short.assume_init()
     };
-    let name = if info.pbi_name[0] != 0 {
-        &info.pbi_name[..]
-    } else {
-        &info.pbi_comm[..]
-    };
-    let name = name
+    let name = short
+        .pbsi_comm
         .iter()
         .take_while(|&&c| c != 0)
         .map(|&c| c as u8 as char)
         .collect();
-    Some((info.pbi_ppid as libc::pid_t, name))
+    Some((short.pbsi_ppid as libc::pid_t, name))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

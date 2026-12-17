@@ -215,6 +215,8 @@ fn append_locked(
     let line = serde_json::to_string(&e).map_err(|e| Error::Audit(e.to_string()))?;
     f.write_all(format!("{line}\n").as_bytes())
         .map_err(Error::io("cannot write the audit log"))?;
+    #[cfg(all(feature = "test-io", debug_assertions))]
+    crate::fs_safe::test_io::step("audit");
     Ok(AuditHead {
         seq: e.seq,
         hash: sha256_hex(line.as_bytes()),

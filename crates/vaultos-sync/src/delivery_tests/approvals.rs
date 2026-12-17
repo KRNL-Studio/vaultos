@@ -14,7 +14,7 @@ fn advertise(root: &Path, head: &str) {
         .success());
 }
 
-fn inbox(peer: &mut Peer) -> Option<Inbox> {
+pub(super) fn inbox(peer: &mut Peer) -> Option<Inbox> {
     peer.sync.fetch().expect("fetch");
     peer.sync
         .reload_and_pull(&mut peer.store, false)
@@ -22,7 +22,7 @@ fn inbox(peer: &mut Peer) -> Option<Inbox> {
         .approvals
 }
 
-fn send(peer: &Peer, messages: &[Packet]) -> String {
+pub(super) fn send(peer: &Peer, messages: &[Packet]) -> String {
     let staged = peer
         .sync
         .stage_with_approvals(&peer.store, None, Some(messages))
@@ -31,7 +31,7 @@ fn send(peer: &Peer, messages: &[Packet]) -> String {
     peer.sync.git.head().expect("published")
 }
 
-fn add_request(server: &Peer) -> Sent {
+pub(super) fn add_request(server: &Peer) -> Sent {
     server
         .sync
         .approval_channel(&server.store)
@@ -47,7 +47,7 @@ fn add_request(server: &Peer) -> Sent {
         .expect("request")
 }
 
-fn trio(home: &Path) -> (Peer, Peer, Peer) {
+pub(super) fn trio(home: &Path) -> (Peer, Peer, Peer) {
     let (mut owner, mut server) = pair(home);
     let mut backup = Peer::new(home, "Backup");
     backup.request(&owner);
