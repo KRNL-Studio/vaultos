@@ -672,7 +672,7 @@ impl GitRepo {
         }
     }
 
-    fn contains(&self, tip: &str, commit: &str) -> Result<bool, String> {
+    pub(super) fn contains(&self, tip: &str, commit: &str) -> Result<bool, String> {
         let base = self.git(&["merge-base", tip, commit]);
         if base.ok {
             Ok(base.out == commit)
@@ -704,6 +704,17 @@ impl GitRepo {
 
     pub(super) fn fast_forward(&self, commit: &str) -> Result<(), String> {
         let result = self.git(&["merge", "--quiet", "--ff-only", commit]);
+        if result.ok {
+            Ok(())
+        } else {
+            Err(result.error)
+        }
+    }
+
+    /// Reset a clean checkout back to a previously verified ancestor commit
+    /// when the remote withdraws an unverified fast-forwarded commit.
+    pub(super) fn reset_hard(&self, commit: &str) -> Result<(), String> {
+        let result = self.git(&["reset", "--quiet", "--hard", commit]);
         if result.ok {
             Ok(())
         } else {
@@ -977,13 +988,9 @@ impl GitRepo {
         }
     }
 
-    /// Brings the checkout up to the remote: fast-forward, or rebase this device's own
-    /// commits on top.
-    pub fn pull_ff(&self) -> Remote {
-        let f = self.fetch();
-        if !f.ok {
-            return f;
-        }
+    /// Brings the checkout up to the already-fetched remote tracking branch:
+    /// fast-forward, or rebase this device's own commits on top.
+    pub fn merge_fetched(&self) -> Remote {
         let div = match self.divergence() {
             Ok(d) => d,
             Err(e) => return Remote::fail("GIT_HISTORY_DIVERGED", e),
@@ -1014,6 +1021,16 @@ impl GitRepo {
             changed: true,
             ..Remote::default()
         }
+    }
+
+    /// Brings the checkout up to the remote: fast-forward, or rebase this device's own
+    /// commits on top.
+    pub fn pull_ff(&self) -> Remote {
+        let f = self.fetch();
+        if !f.ok {
+            return f;
+        }
+        self.merge_fetched()
     }
 }
 
