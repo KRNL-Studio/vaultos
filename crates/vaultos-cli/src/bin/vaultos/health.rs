@@ -66,6 +66,23 @@ fn summarize(owner: &Value) -> (Status<'_>, Health) {
     (status, health)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn server(owner: &Value) -> Result<()> {
+    let (_, health) = summarize(owner);
+    match health {
+        Health::Healthy => {
+            super::say("Health check passed. VaultOS is running and unlocked with auto-sync on.")
+        }
+        Health::SyncOff => {
+            super::say("Health check passed. VaultOS is running and unlocked. Auto-sync is off.")
+        }
+        _ => Err(Fail {
+            code: health as u8,
+            message: format!("{}. Inspect vaultos status --json.", health.message()),
+        }),
+    }
+}
+
 pub(super) fn run(ctx: &Ctx, json: bool, check: bool, alert: bool) -> Result<()> {
     let client = ctx.owner_client().with_busy_wait(Duration::from_secs(3));
     let owner = client.owner("GET", "/status", None).unwrap_or(Value::Null);

@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod activity;
 pub mod admin;
 pub mod agents;
 pub mod approvals;
@@ -20,6 +21,7 @@ pub mod canon;
 pub mod crypto;
 pub mod emergency_kit;
 pub mod env;
+pub mod environments;
 pub mod error;
 pub mod format;
 pub mod fs_safe;

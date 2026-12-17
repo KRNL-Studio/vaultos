@@ -1,6 +1,7 @@
 //! The vault's records, as the JavaScript app (format v3) stores them. Field names match its
 //! JSON exactly; anything this build does not know is kept in `extra` and written back.
 
+use crate::environments::{Catalog, Link, Share};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -46,6 +47,8 @@ pub struct ProjectV3 {
     pub name: String,
     #[serde(default)]
     pub secrets: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_catalog: Option<Catalog>,
     #[serde(default = "human")]
     pub owner: String,
     #[serde(default)]
@@ -127,6 +130,7 @@ impl std::fmt::Debug for Field {
 )]
 pub struct SecretValue {
     pub id: String,
+    #[serde(default)]
     pub value: String,
 }
 
@@ -209,6 +213,15 @@ pub struct Record {
     /// When the value, password or a secret field last changed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret_changed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<SecretValue>,
+    /// Only set on the separate project record in sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_catalog: Option<Catalog>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -263,6 +276,12 @@ pub struct ItemMeta {
     /// When the value, password or a secret field last changed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub secret_changed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub override_ids: Vec<String>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -278,6 +297,8 @@ pub struct ItemSecret {
     pub password: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fields: Vec<SecretValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<SecretValue>,
 }
 
 impl std::fmt::Debug for ItemSecret {
@@ -369,9 +390,13 @@ impl Record {
                     .collect(),
                 attachments: self.attachments.clone(),
                 secret_changed_at: self.secret_changed_at.clone(),
+                link: self.link.clone(),
+                shares: self.shares.clone(),
+                override_ids: self.overrides.iter().map(|v| v.id.clone()).collect(),
                 extra: self.extra.clone(),
             },
             ItemSecret {
+                overrides: self.overrides.clone(),
                 value: self.value.clone(),
                 password: self.password.clone(),
                 fields: self
@@ -432,6 +457,10 @@ impl Record {
                 .collect(),
             attachments: meta.attachments.clone(),
             secret_changed_at: meta.secret_changed_at.clone(),
+            link: meta.link.clone(),
+            shares: meta.shares.clone(),
+            overrides: secret.overrides.clone(),
+            environment_catalog: None,
             extra: meta.extra.clone(),
         }
     }

@@ -462,6 +462,44 @@ fn incremental_project_removal_stops_jobs_even_if_access_is_restored() -> Result
 }
 
 #[test]
+fn dropping_normal_access_stops_a_job_using_fallback_even_if_quickly_restored() -> Result {
+    use vaultos_core::agents::EnvironmentChange;
+
+    let f = Fixture::new()?;
+    let mut body = f.body(TREE);
+    body["environment"] = json!("dev");
+    f.handle
+        .with_store(|s| s.configure_environment("Example", "dev", None, HUMAN))?;
+    let start = || f.agent.request("POST", "/jobs/start", Some(&body));
+    assert!(start().is_err());
+    let grant = |names: &[&str]| {
+        f.handle.with_store(|s| {
+            s.set_agent_environments(
+                &f.agent_id,
+                &EnvironmentChange {
+                    project: "Example".into(),
+                    names: names.iter().map(|n| (*n).to_owned()).collect(),
+                },
+            )
+        })
+    };
+    grant(&["normal", "dev"])?;
+    let reply = start()?;
+    let id = reply["jobId"].as_str().ok_or("missing job id")?;
+    assert_eq!(reply["origins"][0]["source"], "fallback");
+    let ids = pids(&f);
+    grant(&["dev"])?;
+    grant(&["normal", "dev"])?;
+    assert_gone(&ids);
+    f.check_stop(id, "revoked", "system")?;
+    assert_eq!(
+        query(&f.agent, "output", id).expect_err("old job").status,
+        Some(404)
+    );
+    Ok(())
+}
+
+#[test]
 fn removing_an_injected_keys_approval_is_final_for_that_job() -> Result {
     let f = Fixture::new()?;
     let id = f.start(TREE)?;
@@ -807,5 +845,43 @@ fn an_abrupt_owner_exit_also_kills_the_one_shot_process_group() -> Result {
         assert_gone(&ids);
         assert!(call.join().expect("run request").is_err());
     });
+    Ok(())
+}
+
+#[test]
+fn remote_hour_deadline_stops_work_and_withholds_output() -> Result {
+    use vaultos_core::agents::DurationGrant;
+    let f = Fixture::new()?;
+    f.handle.with_store(|store| {
+        store.set_agent_scopes(&f.agent_id, &["read".into()])?;
+        let (project, _) = store.find_project("Example")?.expect("test project");
+        store.grant_scoped(
+            &f.agent_id,
+            &project,
+            &["run".into()],
+            DurationGrant::Hour {
+                issued: vaultos_sync::approvals::now() - 3593,
+            },
+        )
+    })?;
+    let id = f.start(TREE)?;
+    let group = pids(&f);
+    let reply = f
+        .agent
+        .request_within(
+            "POST",
+            "/run",
+            Some(&f.body("printf hidden; sleep 30")),
+            Duration::from_secs(20),
+        )
+        .expect_err("a foreground run cannot return output after its grant expired");
+    assert_eq!(reply.status, Some(403));
+    assert!(!reply.message.contains("hidden"));
+    assert_gone(&group);
+    f.check_stop(&id, "revoked", "system")?;
+    assert_eq!(
+        query(&f.agent, "output", &id).expect_err("expired").status,
+        Some(404)
+    );
     Ok(())
 }

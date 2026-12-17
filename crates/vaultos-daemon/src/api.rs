@@ -9,7 +9,9 @@ use std::time::Duration;
 use vaultos_client::run::{Program, RunMode};
 use vaultos_core::agents::Agent;
 use vaultos_core::env::{self, Format};
+use vaultos_core::environments::{Lookup, Origin};
 use vaultos_core::model::agent_ref;
+use vaultos_core::store::InjectOptions;
 use vaultos_core::{Error, Fields, SecretKey, SecretString, Store};
 
 pub const MAX_BODY: usize = 1024 * 1024;
@@ -152,7 +154,33 @@ fn optional(body: &Map<String, Value>, field: &str) -> Result<Option<String>> {
     }
 }
 
+pub(crate) fn lookup(body: &Map<String, Value>) -> Result<Lookup> {
+    let lookup = Lookup {
+        environment: optional(body, "environment")?,
+        strict: match body.get("strict") {
+            Some(Value::Bool(v)) => *v,
+            Some(_) => return Err(invalid("strict must be boolean")),
+            None => false,
+        },
+    };
+    lookup.validate()?;
+    Ok(lookup)
+}
+
 fn fields_from(body: &Map<String, Value>) -> Result<Fields> {
+    if [
+        "link",
+        "shares",
+        "overrides",
+        "environmentCatalog",
+        "sourceProject",
+        "sourceKey",
+    ]
+    .iter()
+    .any(|k| body.contains_key(*k))
+    {
+        return Err(deny("Only the human can manage links and environments"));
+    }
     Ok(Fields {
         key: text(body, "key", "key name")?.to_owned(),
         value: optional(body, "value")?.map(SecretString::new),
@@ -184,7 +212,7 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| Error::Format(e.to_string()))
 }
 
-fn decode(segment: &str) -> Result<String> {
+pub(crate) fn decode(segment: &str) -> Result<String> {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8()
         .map(|s| s.into_owned())
@@ -260,6 +288,12 @@ pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<
     let token = req.agent_token.as_deref().unwrap_or("");
     match store.authenticate_agent(token) {
         Ok(Some(a)) => {
+            if a.one_use() && req.target == "/jobs/start" {
+                return Err(Reply::error(403, "Use run for a one-use enrollment. A background job needs an active credential for supervision."));
+            }
+            if req.method != "GET" || req.target.split('?').next() != Some("/whoami") {
+                store.claim_enrollment(&a)?;
+            }
             store.note_agent_seen(&a.id);
             Ok(a)
         }
@@ -272,11 +306,28 @@ pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<
 }
 
 pub fn handle(store: &mut Store, req: &Request) -> Reply {
+    handle_with(store, req, None, |_, _, _| {})
+}
+
+/// Let the owning daemon queue a value-free key review for the actual
+/// authenticated caller, even if its single-use token has now been spent.
+pub(crate) fn handle_with(
+    store: &mut Store,
+    req: &Request,
+    autosync: Option<&crate::autosync::AutoSync>,
+    applied: impl FnOnce(&mut Store, &Agent, &mut Reply),
+) -> Reply {
     if let Err(r) = ready(store) {
         return r;
     }
-    let relay = req.method == "POST" && req.target == "/pending/decide";
+    let relay = matches!(
+        (req.method.as_str(), req.target.as_str()),
+        ("POST", "/pending/decide") | ("GET", "/pending/reviews")
+    );
     let agent = if relay {
+        if req.agent_token.is_some() {
+            return Reply::error(403, "Agents cannot use the approval relay");
+        }
         None
     } else {
         match agent_of(store, req) {
@@ -289,48 +340,107 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
         Err(r) => return r,
     };
     let result = match &agent {
-        None => relay_decision(store, req.approver.as_deref().unwrap_or(""), &body),
+        None => {
+            let owner = match autosync {
+                Some(auto) => auto.sync(store).require_review_owner(store),
+                None => vaultos_sync::approvals::require_review_owner(store),
+            };
+            owner.and_then(|()| relay_request(store, req, &body))
+        }
         Some(a) => route(store, a, req, &body, &req.grants),
     };
     match result {
-        Ok(v) => Reply::ok(v),
+        Ok(v) => {
+            let mut reply = Reply::ok(v);
+            if let Some(agent) = &agent {
+                applied(store, agent, &mut reply);
+            }
+            reply
+        }
         Err(e) => Reply::from_error(&e),
     }
 }
 
-fn relay_decision(store: &mut Store, presented: &str, body: &Map<String, Value>) -> Result<Value> {
-    if !store.approver_configured()? {
-        return Err(deny("The approval relay is not configured"));
-    }
-    if !store.verify_approver(presented)? {
-        return Err(deny(
-            "Only the configured approval relay can decide pending keys",
-        ));
+fn relay_request(store: &mut Store, req: &Request, body: &Map<String, Value>) -> Result<Value> {
+    let presented = req.approver.as_deref().unwrap_or("");
+    if req.method == "GET" {
+        return to_json(&store.relay_reviews(presented)?);
     }
     let Some(approve) = body.get("approve").and_then(Value::as_bool) else {
-        return Err(invalid(
-            "project, key and approve (true/false) are required",
-        ));
+        return Err(invalid("A review ID and approve (true/false) are required"));
     };
-    let project = text(body, "project", "project")?;
-    let key = text(body, "key", "key name")?;
-    to_json(&store.relay_decision(presented, project, key, approve)?)
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    // If an upgraded relay still sends display labels, refuse a mismatch.
+    // A name is never a fallback selector for an old or missing review ID.
+    if !id.is_empty() && (body.contains_key("project") || body.contains_key("key")) {
+        let matches = store.relay_reviews(presented)?.into_iter().any(|r| {
+            r.id == id
+                && body.get("project").is_none_or(|p| p == &r.project)
+                && body.get("key").is_none_or(|k| k == &r.key)
+        });
+        if !matches {
+            return Err(Error::Conflict("This key changed. Review it again.".into()));
+        }
+    }
+    to_json(&store.relay_decision(presented, id, approve)?)
 }
 
 /// One request, as `api.js` `route` handles it. A just-in-time grant adds its scopes on
 /// its project only: everywhere else the agent has exactly what the human enrolled it with.
 struct Ctx<'a> {
     agent: &'a Agent,
+    lookup: Lookup,
+    named_projects: Vec<&'a str>,
     actor: String,
     grants: Vec<&'a Grant>,
     /// Projects this request created, which the store has already granted this agent.
     created: std::cell::RefCell<Vec<String>>,
 }
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
+    fn new(
+        store: &Store,
+        agent: &'a Agent,
+        grants: &'a [Grant],
+        body: &Map<String, Value>,
+    ) -> Result<Self> {
+        let lookup = lookup(body)?;
+        let named_projects = if lookup.environment.is_some() {
+            agent
+                .environment_grants
+                .keys()
+                .filter(|pid| agent.allows_lookup(store, pid, &lookup))
+                .map(String::as_str)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            agent,
+            lookup,
+            named_projects,
+            actor: agent_ref(&agent.id),
+            grants: grants.iter().filter(|g| g.belongs_to(agent)).collect(),
+            created: std::cell::RefCell::default(),
+        })
+    }
+
+    fn selection(&self, id: &str) -> Lookup {
+        self.agent.restrict_lookup(id, &self.lookup)
+    }
+
+    fn environment_allowed(&self, id: &str) -> bool {
+        if self.lookup.is_normal() {
+            self.agent.allows_normal(id)
+        } else {
+            self.named_projects.contains(&id)
+        }
+    }
+
     /// The agent has `name` somewhere: enrolled with it, or granted it on some project.
     fn scope(&self, name: &str) -> Result<()> {
         if self.agent.has_scope(name)
+            || self.agent.scoped(None, Some(name))
             || self
                 .grants
                 .iter()
@@ -344,8 +454,11 @@ impl Ctx<'_> {
 
     fn can(&self, id: &str, scope: &str) -> bool {
         (self.agent.has_scope(scope)
+            && self.environment_allowed(id)
             && (self.agent.allowed_project(id) || self.created.borrow().iter().any(|c| c == id)))
-            || self.grants.iter().any(|g| g.allows(id, scope))
+            || (self.lookup.is_normal()
+                && (self.agent.scoped(Some(id), Some(scope))
+                    || self.grants.iter().any(|g| g.use_for(id, scope))))
     }
 
     /// The agent has `name` on this project.
@@ -371,11 +484,13 @@ impl Ctx<'_> {
         };
         match found {
             Some((id, name))
-                if self.agent.allowed_project(&id)
-                    || self.grants.iter().any(|g| g.project_id == id) =>
+                if (self.agent.allowed_project(&id) && self.environment_allowed(&id))
+                    || (self.lookup.is_normal() && (self.agent.scoped(Some(&id), None)
+                    || self.grants.iter().any(|g| g.project_id == id))) =>
             {
                 Ok((id, name))
             }
+            _ if !self.lookup.is_normal() => Err(deny("Project or environment is not approved for this agent. Ask the owner for an explicit environment grant.")),
             _ => Err(deny(format!(
                 "Project is not approved for this agent. {ASK}"
             ))),
@@ -405,6 +520,9 @@ impl Ctx<'_> {
     /// Creates a project and grants it to this agent in one save. Only an agent enrolled with
     /// the add scope may: a just-in-time grant covers its own project, never new ones.
     fn create_project(&self, store: &mut Store, name: Option<&Value>) -> Result<(String, String)> {
+        if !self.lookup.is_normal() {
+            return Err(deny("Only the human can configure project environments"));
+        }
         if !self.agent.has_scope("add") {
             return Err(missing_scope("add"));
         }
@@ -428,7 +546,16 @@ impl Ctx<'_> {
             Some(item) if item.owner == self.actor => self.scope_in("edit:own", project)?,
             Some(_) => self.scope_in("edit:delegated", project)?,
         }
-        to_json(&store.set_item(project, fields, &self.actor)?)
+        let mut out = to_json(&store.set_item_in(
+            project,
+            fields,
+            self.lookup.environment.as_deref(),
+            &self.actor,
+        )?)?;
+        if let Some(name) = &self.lookup.environment {
+            out["environment"] = json!(name);
+        }
+        Ok(out)
     }
 }
 
@@ -439,17 +566,12 @@ fn route(
     body: &Map<String, Value>,
     grants: &[Grant],
 ) -> Result<Value> {
-    let cx = Ctx {
-        agent,
-        actor: agent_ref(&agent.id),
-        grants: grants.iter().filter(|g| g.agent_id == agent.id).collect(),
-        created: std::cell::RefCell::default(),
-    };
+    let cx = Ctx::new(store, agent, grants, body)?;
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
     let m = req.method.as_str();
     match (m, path) {
         ("GET", "/whoami") => {
-            return Ok(json!({
+            let mut identity = json!({
                 "identity": cx.actor,
                 "name": agent.name,
                 "scopes": agent.scopes,
@@ -459,7 +581,14 @@ fn route(
                 "anyRoot": agent.any_root,
                 "runCommands": agent.run_commands,
                 "grants": cx.grants,
-            }))
+                "projectAccess": agent.project_access(store),
+                "credentialExpiresAt": agent.credential_expiry(),
+                "oneUse": agent.one_use(),
+            });
+            if !agent.environment_grants.is_empty() {
+                identity["environmentGrants"] = json!(agent.environment_grants);
+            }
+            return Ok(identity);
         }
         ("GET", "/projects") => {
             cx.scope("read")?;
@@ -494,6 +623,9 @@ fn route(
             cx.scope("read")?;
             let mut out = Vec::new();
             for p in store.pending_approvals_as(&cx.actor)? {
+                if p.owner != cx.actor {
+                    continue;
+                }
                 let id = store.find_project(&p.project)?.map(|(id, _)| id);
                 if cx.allowed(id.as_deref(), "read") {
                     out.push(p);
@@ -505,8 +637,8 @@ fn route(
             let project = body.get("project").and_then(Value::as_str);
             let (id, _) = cx.project_for(store, project, "reveal")?;
             let key = text(body, "key", "key name")?;
-            let r = store.reveal(&id, key, &cx.actor)?;
-            return Ok(json!({
+            let r = store.reveal_in(&id, key, &cx.selection(&id), &cx.actor)?;
+            let mut out = json!({
                 "key": r.key,
                 "value": r.value.expose(),
                 "provider": r.provider,
@@ -514,15 +646,25 @@ fn route(
                 "email": r.email,
                 "password": r.password.expose(),
                 "url": r.url,
-            }));
+            });
+            if r.origin.explicit() {
+                out["origin"] = json!(r.origin);
+                out["linked"] = json!(r.origin.linked);
+            }
+            return Ok(out);
         }
         ("GET", "/compare") => {
             cx.scope("reveal")?;
-            let all = store.fingerprints(&cx.actor)?;
-            let mine: Vec<_> = all
-                .iter()
-                .filter(|f| cx.allowed(Some(&f.project_id), "reveal"))
-                .collect();
+            let mut mine = Vec::new();
+            for p in store.list_projects_as(&cx.actor)? {
+                if cx.can(&p.id, "reveal") {
+                    mine.extend(store.fingerprints_in(
+                        &cx.actor,
+                        Some(&p.id),
+                        &cx.selection(&p.id),
+                    )?);
+                }
+            }
             return to_json(&mine);
         }
         ("POST", "/inject") => return inject(store, &cx, body),
@@ -541,7 +683,7 @@ fn route(
             ("GET", None) => {
                 cx.scope_in("read", &id)?;
                 // Archived items are kept out of agents' way, as out of inject.
-                let mut items = store.list_items(&id)?;
+                let mut items = store.list_items_in(&id, &cx.selection(&id))?;
                 if vaultos_core::model::is_agent(&cx.actor) {
                     items.retain(|i| !i.archived);
                 }
@@ -550,7 +692,10 @@ fn route(
             ("POST", None) => return cx.write_secret(store, &id, &fields_from(body)?),
             ("DELETE", Some(k)) if !k.is_empty() => {
                 cx.scope_in("delete:own", &id)?;
-                let key = store.delete_item(&id, &decode(k)?, &cx.actor)?;
+                let key = match &cx.lookup.environment {
+                    Some(env) => store.clear_override(&id, &decode(k)?, env, &cx.actor)?,
+                    None => store.delete_item(&id, &decode(k)?, &cx.actor)?,
+                };
                 return Ok(json!({ "ok": true, "key": key }));
             }
             _ => {}
@@ -581,6 +726,7 @@ pub struct RunPlan {
     pub project: String,
     pub(crate) purpose: String,
     pub held_for_approval: Vec<String>,
+    pub origins: Vec<Origin>,
     /// Keys left out because their values are too short to mask in the output.
     pub too_short: Vec<String>,
     pub(crate) grant: RunGrant,
@@ -591,24 +737,43 @@ pub(crate) struct RunGrant {
     pub agent_id: String,
     pub agent_name: String,
     token_hash: SecretString,
+    pub(crate) deadline: Option<std::time::Instant>,
+    credit: Option<Grant>,
     project_id: String,
+    lookup: Lookup,
+    binding: [u8; 32],
     cwd: PathBuf,
     entry: String,
     keys: std::collections::HashSet<String>,
 }
 
 impl RunGrant {
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|until| until <= std::time::Instant::now())
+            || self.credit.as_ref().is_some_and(Grant::revoked)
+    }
+
     pub(crate) fn valid(&self, store: &Store, agent: &Agent, grants: &[Grant]) -> bool {
-        agent.id == self.agent_id
+        !self.expired()
+            && agent.id == self.agent_id
             && agent.revoked_at.is_none()
-            && agent.token_hash == self.token_hash.expose()
+            && agent.credential_hash() == Some(self.token_hash.expose())
             && agent.run_commands.contains(&self.entry)
             && (agent.any_root || agent.roots.iter().any(|r| self.cwd.starts_with(r)))
-            && ((agent.has_scope("run") && agent.allowed_project(&self.project_id))
-                || grants
-                    .iter()
-                    .any(|g| g.agent_id == agent.id && g.allows(&self.project_id, "run")))
-            && store.run_keys_approved(&self.project_id, &self.keys)
+            && ((agent.has_scope("run")
+                && agent.allows_lookup(store, &self.project_id, &self.lookup))
+                || (self.lookup.is_normal()
+                    && (agent.scoped(Some(&self.project_id), Some("run"))
+                        || self.credit.is_some()
+                        || grants.iter().any(|g| {
+                            !g.once && g.belongs_to(agent) && g.allows(&self.project_id, "run")
+                        }))))
+            && store.run_binding(
+                &self.project_id,
+                &self.keys,
+                &agent.restrict_lookup(&self.project_id, &self.lookup),
+            ) == Some(self.binding)
     }
 }
 
@@ -646,7 +811,13 @@ pub(crate) fn exec_plan(
         let (id, _) =
             cx.project_for(store, body.get("project").and_then(Value::as_str), "inject")?;
         let keys = key_list(body)?;
-        let env = store.env_values(&id, keys.as_deref(), "vaultos-agent exec", &cx.actor)?;
+        let env = store.env_values_in(
+            &id,
+            keys.as_deref(),
+            &cx.selection(&id),
+            "vaultos-agent exec",
+            &cx.actor,
+        )?;
         Ok((env, body.get("files") == Some(&Value::Bool(true))))
     })
 }
@@ -659,16 +830,7 @@ fn authorized_plan<T>(
     ready(store)?;
     let agent = agent_of(store, req)?;
     let body = parse_body(req)?;
-    let cx = Ctx {
-        agent: &agent,
-        actor: agent_ref(&agent.id),
-        grants: req
-            .grants
-            .iter()
-            .filter(|g| g.agent_id == agent.id)
-            .collect(),
-        created: std::cell::RefCell::default(),
-    };
+    let cx = Ctx::new(store, &agent, &req.grants, &body)?;
     build(store, &cx, &body)
 }
 
@@ -717,7 +879,8 @@ fn plan(
     // busy start before opening values or writing a misleading run audit entry.
     admit(&cx.agent.id)?;
     let purpose = format!("{entry} in {} (as {})", cwd.display(), program.display());
-    let env = store.env_values(&id, keys.as_deref(), &purpose, &cx.actor)?;
+    let lookup = cx.selection(&id);
+    let env = store.env_values_in(&id, keys.as_deref(), &lookup, &purpose, &cx.actor)?;
     // The restricted run scope must mask even embedded values. Keep withholding
     // values for which local exec can only mask whole tokens.
     let (pairs, short): (Vec<_>, Vec<_>) = env
@@ -734,15 +897,47 @@ fn plan(
             .collect::<Vec<_>>()
             .join(":")
     };
+    let credit = cx
+        .grants
+        .iter()
+        .copied()
+        .find(|g| g.allows(&id, "run") && g.claimed())
+        .cloned();
+    let temporary = cx
+        .grants
+        .iter()
+        .filter(|g| g.allows(&id, "run") && (!g.once || g.claimed()))
+        .map(|g| g.expires_in())
+        .max();
+    let start = std::time::Instant::now();
+    let deadline = cx
+        .agent
+        .access_window(&id, "run", temporary)
+        .map(|ttl| start + ttl);
+    if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+        return Err(deny("Run permission expired").into());
+    }
+    let keys = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let binding = store
+        .run_binding(&id, &keys, &lookup)
+        .ok_or_else(|| Reply::error(403, "Run authorization changed"))?;
     Ok(RunPlan {
         grant: RunGrant {
             agent_id: cx.agent.id.clone(),
             agent_name: cx.agent.name.clone(),
-            token_hash: SecretString::new(cx.agent.token_hash.clone()),
+            token_hash: SecretString::new(
+                cx.agent
+                    .credential_hash()
+                    .ok_or_else(|| deny("Enrollment expired"))?,
+            ),
+            deadline,
+            credit,
             project_id: id,
+            lookup,
             cwd: cwd.clone(),
             entry: entry.to_owned(),
-            keys: pairs.iter().map(|(k, _)| k.clone()).collect(),
+            keys,
+            binding,
         },
         program: Program {
             argv,
@@ -754,6 +949,7 @@ fn plan(
         project: env.project,
         purpose,
         held_for_approval: env.held_for_approval,
+        origins: env.origins,
         too_short: short.into_iter().map(|(k, _)| k).collect(),
     })
 }
@@ -842,7 +1038,17 @@ fn inject(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<
         return inject_temporary(store, cx, body, &id, format, keys.as_deref());
     }
     let target = cx.file(store, body.get("target_path"))?;
-    to_json(&store.inject(&id, &target, format, merge, keys.as_deref(), &cx.actor)?)
+    to_json(&store.inject_in(
+        &id,
+        &target,
+        InjectOptions {
+            format,
+            merge,
+            keys: keys.as_deref(),
+            lookup: &cx.selection(&id),
+        },
+        &cx.actor,
+    )?)
 }
 
 pub const TEMPORARY_DEFAULT_SECONDS: u64 = 600;
@@ -879,7 +1085,17 @@ fn inject_temporary(
         Format::Shell => "values.sh",
         Format::Json => "values.json",
     };
-    let injected = store.inject(id, &dir.join(name), format, false, keys, &cx.actor);
+    let injected = store.inject_in(
+        id,
+        &dir.join(name),
+        InjectOptions {
+            format,
+            merge: false,
+            keys,
+            lookup: &cx.selection(id),
+        },
+        &cx.actor,
+    );
     if injected.is_err() {
         vaultos_core::scratch::remove(&dir);
     }
@@ -954,12 +1170,22 @@ fn import(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<
         }
         Ok((keys, refused))
     })?;
-    store.audit(
+    store.audit_keys(
         "import",
-        &format!("{pname}: {} keys", keys.len()),
         &cx.actor,
+        &pname,
+        keys.iter().map(String::as_str),
+        if refused.is_empty() {
+            vaultos_core::activity::Outcome::Success
+        } else {
+            vaultos_core::activity::Outcome::Recorded
+        },
     )?;
-    Ok(json!({ "project": pname, "keys": keys, "refused": refused }))
+    let mut out = json!({ "project": pname, "keys": keys, "refused": refused });
+    if let Some(name) = &cx.lookup.environment {
+        out["environment"] = json!(name);
+    }
+    Ok(out)
 }
 
 /// `/status`: answered without the session token, so it says nothing about the vault's
@@ -969,6 +1195,7 @@ pub fn status(unlocked: bool, sync: Value) -> Value {
         "app": "VaultOS-Preview",
         "ok": true,
         "server": "vaultosd",
+        "projectValues": true,
         "locked": !unlocked,
         "unlocked": unlocked,
         "formatVersion": vaultos_core::format::VERSION,

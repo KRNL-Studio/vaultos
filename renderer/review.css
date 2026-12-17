@@ -1,0 +1,29 @@
+/* Shared with the Projects and Agents entry points. */
+.review-badge {
+  display: inline-block;
+  min-width: 18px;
+  padding: 1px 5px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: white;
+  text-align: center;
+  font: 600 11px/16px var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.review-badge:empty, .review-center .err:empty, .conflicts .err:empty { display: none; }
+.review-center .label .review-badge { margin-left: 7px; }
+.review-center > p:not(:empty), .review-status:not(:empty) { margin-bottom: 12px; overflow-wrap: anywhere; }
+.review-center .review-changed { color: var(--amber-text); }
+.review-project, .conflict-version h3 { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.review-project { margin: 14px 0 5px; }
+.review-key { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 8px; align-items: center; border-top: 1px solid var(--divider); }
+.review-key .access-review { border-top: 0; }
+.review-key .review-value, .review-key .err { grid-column: 1 / -1; margin: 0 0 10px; }
+.review-value { user-select: none; -webkit-user-select: none; overflow-wrap: anywhere; }
+.conflicts .card-title, .conflict-version, .conflicts .note { overflow-wrap: anywhere; }
+.conflict-sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 10px; margin: 5px 0 12px; }
+.conflict-version { min-width: 0; padding: 10px; border: 1px solid var(--divider); border-radius: var(--r); }
+.conflict-version .mono { display: block; margin: 4px 0; }
+.conflict-version .iconbtn { margin-top: 6px; }
+.conflict-choices { min-width: 0; padding: 10px 0 4px; margin: 12px 0 4px; border: 0; display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.conflict-save { align-items: center; justify-content: space-between; padding-bottom: 8px; }

@@ -133,3 +133,4 @@ if ((linger)); then loginctl enable-linger "$(id -un)"; fi
 if ((enable || health)); then systemctl --user daemon-reload; fi
 if ((enable)); then systemctl --user enable --now vaultosd.service; fi
 if ((health)); then systemctl --user enable --now vaultos-health.timer; fi
+echo "Next, run \"$prefix/vaultos\" server setup to check this server and finish enrollment."

@@ -2,7 +2,85 @@
 
 For an agent-readable installation and management playbook, start at
 [the portable VaultOS skill](../skills/vaultos/SKILL.md). Copy its whole folder
-when installing it in a skill-aware client; this page is the shorter manual setup guide.
+when installing it in a skill-aware client.
+
+## Connect Claude Code or Codex
+
+Open and unlock VaultOS and create a project. As the human, run the command
+for your tool from your usual account. Use the full path to `vaultos` if needed.
+On macOS the default is `/Applications/VaultOS.app/Contents/Helpers/vaultos`.
+
+```sh
+vaultos connect claude --project "Example App"
+vaultos connect codex --project "Example App" --project Staging
+```
+
+1. On a paired agent server, review the [remote connection](REMOTE-APPROVALS.md) on the owner device. For local authorization supply the master password at the hidden prompt and `--secret-key-file PATH` if required. Each `--project` names an existing project or its ID. Omit it to set up the client without requesting project access. `--name NAME` chooses a plain agent name in place of `claude` or `codex`.
+2. From **Projects** or **Settings → Agents**, open **Needs your review** and look under **Agent access requests**. Check each agent's projects, scopes, folders and permitted commands. Select one or several rows and choose **Approve** or **Deny**. When the desktop owns the vault, a new token stays inactive until you approve enrollment and the projects together in the desktop. Denying that enrollment revokes the unused credential.
+3. Restart the tool. Ask it to call `whoami` and `list_projects` via MCP. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. New agents have `read` and `inject`. No folder is included. For a persistent `.env`, grant a specific folder in **Settings → Agents** or use `vaultos agents grant NAME --roots /absolute/project`.
+
+Remote review can authorize enrollment and the displayed project selection
+together. With local password authorization through `vaultosd`, the background
+service or an offline CLI, the password authorizes enrollment. Projects still
+await a human decision. Start and unlock
+an owner before using the client. Review requests with the human CLI.
+
+```sh
+vaultos requests
+vaultos approve ID1 ID2     # choose IDs from the listing
+vaultos approve --all       # alternatively, review the entire pending list
+vaultos deny ID1 ID2        # decline selected requests
+```
+
+The CLI shows the selected requests before applying a decision. Review the
+grants and enter the fresh confirmation code on the controlling terminal
+(`/dev/tty`). In tmux, screen or Zellij, approvals ask for the master password
+again. Press Enter to cancel. With `--password-stdin`, pass the exact request IDs. The CLI prints
+those requests to stderr and applies the decision without another prompt.
+Local `approve --all` requires interactive confirmation and rejects `--password-stdin`. A remote bulk approval displays each grant on the owner device.
+Approval adds projects to existing grants and leaves other permissions alone.
+Requests that arrive after review stay pending. A changed selection needs a
+fresh review. Granting a requested project with `--add-project` removes it
+from the request. Removing that grant later does not reopen the request.
+Use `vaultos requests` to see the remaining projects and their new request ID.
+The [key review](#review-agent-changes) shares the screen and count with access requests. A key decision never grants project access.
+
+### Preview, reuse and backups
+
+Add `--dry-run` to `connect` to see exact configuration assignments and backup
+paths, the token path, any projects already granted and the proposed request.
+The preview authenticates to the vault and leaves it and the tool files unchanged.
+Reconnecting with the same name reuses its private `<data directory>/agents/NAME.token`
+(0600). Missing, mismatched and revoked credentials require explicit recovery
+or a different name. A repeated project adds no second request. New projects
+join that credential's pending request under a new ID.
+
+The tool gets a user-level server called `vaultos` and shell settings for the same
+identity. Changing `--name` points that tool's entry at the chosen agent.
+
+| Tool | MCP configuration | Shell configuration |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | `~/.claude.json` → `mcpServers.vaultos` | [`~/.claude/settings.json`](https://code.claude.com/docs/en/settings) → `env` |
+| [Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` → `[mcp_servers.vaultos]` | [Same file](https://developers.openai.com/codex/config-reference/) → `[shell_environment_policy.set]` |
+
+`CLAUDE_CONFIG_DIR` places both Claude files in that directory. `CODEX_HOME`
+overrides `~/.codex`. Both clients get absolute `VAULTOS_DATA_DIR` and
+`VAULTOS_AGENT_TOKEN_FILE` paths. The shell also gets `VAULTOS_AGENT_CLI`,
+the path to `vaultos-agent`. Keep `vaultos-mcp` and `vaultos-agent` next to
+`vaultos`. The tool settings contain paths only.
+
+If a dotfile manager links a config file or folder, VaultOS leaves the link in
+place and atomically updates the resolved file. You must own the target file
+and its folder, and neither may be writable by the group or other users.
+Dangling links and hard-linked files are refused. The limit is 64 MiB for
+`.claude.json` and 8 MiB each for `settings.json` and `config.toml`.
+Before replacing an existing config, VaultOS makes a private copy beside the
+resolved file. It appends `.vaultos.bak` to the filename, then `.vaultos.bak.1`
+and so on. Treat backups as sensitive because
+the original settings may contain other credentials. Unchanged files are left
+alone. Resolve conflicting server entries or inline token overrides before retrying.
+
+## Manual setup for other clients
 
 The process that owns the unlocked vault serves agents on a private Unix socket: the VaultOS app while it is unlocked, the optional [background service](#background-access) after the window closes, or `vaultosd` run from a terminal. Agents reach it through two programs that ship with the app:
 
@@ -58,6 +136,51 @@ A human must approve enrollment and permanent grant changes. Agent credentials d
 `import_env` accepts `createProject: true`. It creates the project only when no project with that name exists, requires the same `add` scope as `create_project`, and validates the source path first. An existing project that is not approved for the agent is still refused.
 
 `set_secret` takes optional `kind` (`login`, `api_key`, `note`, `ssh_key`, `database`, `server` or `certificate`) and `tags`. `delete_secret` moves the record to the Trash, where the human can restore it for 30 days. Items the human archives or moves to the Trash are absent for agents: listing, search, injection and reveal leave them out. Custom fields of kind concealed or one-time code are never sent to agents, even with `reveal`; favorites, attachments, versions, Watchtower and imports from other password managers are desktop and `vaultos` features.
+
+### Environment access
+
+Existing enrollments, new connection approvals, **All projects** and temporary
+access cover normal values only. In **Settings → Agents → Environments…**, the
+owner can replace the selection for an approved project. The CLI equivalent
+is `vaultos agents grant Builder --environments App=normal,dev`. Repeat
+`--environments` for another project. `App=prod` grants only prod and
+`App=normal` returns to the original behavior. Grants bind both name and ID.
+Removing a project drops its environment choices. A later environment needs
+a new decision, including on a project already approved for the agent.
+Removing an environment also removes its grant. A named-only grant can
+become empty. This grants no normal access. Restoring an environment or
+creating another with the same name requires fresh approval.
+
+Use `whoami` to inspect `environmentGrants` by project ID. A missing entry
+means Normal only for that granted project. A named selection still requires
+the usual scopes, project access, command allowlist, approved keys and folder
+rules. Without Normal, a missing override fails. A protected environment always
+requires an override even with Normal. The following examples select dev.
+
+```sh
+vaultos-agent keys App --env dev
+vaultos-agent import App "$PWD/dev.env" --env dev
+vaultos-agent inject App "$PWD/.env" --env dev --strict --keys API_KEY
+vaultos-agent run App --env dev --keys API_KEY -- npm test
+```
+
+| MCP tools | Optional selection arguments |
+| --- | --- |
+| `list_projects`, `list_pending`, `search` | `environment` filters granted projects |
+| `list_secrets`, `reveal_secret`, `compare`, `inject_secrets`, `run_with_secrets`, `start_job` | `environment` and `strict` |
+| `set_secret`, `import_env`, `delete_secret` | `environment` writes or removes only that override |
+
+For example, `list_secrets` accepts `{"project":"App","environment":"dev","strict":true}`.
+Look for `source`, `origin` or `origins` in results. `fallback` means the normal
+value was used. A linked key exposes just the selected value under its local
+name. The source project's other names, fields and link settings remain private.
+On a whole-project `inject` or `inject_secrets`, inspect `skipped` for unavailable
+keys. A merging export may keep earlier file entries for skipped keys. Supply
+explicit keys or request strict mode when the application needs every value.
+Only a human can create environments, change links or delete an entire shared
+or multi-environment key. Supervised jobs stop if they lose the permission
+needed for their selected values. Watched rendering is a human operation.
+See the [project guide](PROJECT-VALUES.md) for references and link behavior.
 
 ### Running commands with secrets
 
@@ -132,9 +255,10 @@ Choose **Allow** to approve, then confirm with Touch ID when available. If Vault
 requires Touch ID for human actions and it is unavailable, enroll in Settings →
 Agents with the master password. The request expires after two minutes. Dismiss
 an expired dialog before asking again. Denying it, letting it expire, or locking the vault during
-review prevents issuance. The headless service and standalone `vaultosd` cannot
-approve `vaultos-agent request-enroll`. The human can use `vaultos agents enroll`
-with the master password while either owner is unlocked.
+review prevents issuance. On a paired agent server, use
+`vaultos-agent --remote request-enroll NAME --projects PROJECT` to request
+[review by an owner device](REMOTE-APPROVALS.md). The human can still use
+`vaultos agents enroll` with the master password while the service is unlocked.
 
 Both commands save the token to `<data directory>/agents/NAME.token` with mode
 0600 and never print it. Use a plain agent name for the default path or pass an
@@ -146,11 +270,32 @@ New enrollments default to `read,inject` with no approved projects or folders.
 
 ### Just-in-time access
 
-An agent that needs more than it was enrolled with can ask instead of failing: `request_access` takes `{project, scopes, minutes?, reason}` (minutes 1 to 60, default 15), or `vaultos-agent request-access --project P --scope reveal --minutes 10 --reason "check the staging key"`. The app asks the human with Touch ID or a dialog that shows the agent, scopes, project, minutes and reason. A grant covers that project only, lives in the owner's memory and ends when it expires, when the vault locks, or when the human chooses End temporary access in Settings → Agents; `whoami` lists it under `grants`. A refused request returns 403, and the same agent must wait a minute before asking again (429). The background service and `vaultosd` cannot ask anyone and return 503. The project may be one that does not exist yet: the dialog says it will be created, and confirming creates it for this grant. A grant never lets an agent create other projects, and allowed run commands still come only from enrollment. Scope and project refusals say how to ask.
+An agent that needs more than it was enrolled with can ask instead of failing: `request_access` takes `{project, scopes, minutes?, reason}` (minutes 1 to 60, default 15), or `vaultos-agent request-access --project P --scope reveal --minutes 10 --reason "check the staging key"`. The app asks the human with Touch ID or a dialog that shows the agent, scopes, project, minutes and reason. A grant covers that project only, lives in the owner's memory and ends when it expires, when the vault locks, or when the human chooses End temporary access in Settings → Agents; `whoami` lists it under `grants`. A refused request returns 403, and the same agent must wait a minute before asking again (429). With no local review window, a paired agent server can send a remote request. If no review channel is available, the request returns 503. The project may be one that does not exist yet: the dialog says it will be created, and confirming creates it for this grant. A grant never lets an agent create other projects, and allowed run commands still come only from enrollment. Scope and project refusals say how to ask.
+
+### Remote agent requests
+
+The local desktop flow above uses the requested minutes. With
+[remote approval](REMOTE-APPROVALS.md), the owner chooses **Once**,
+**1 hour** or **Until revoked**. `whoami` shows temporary credits under
+`grants`, scoped grants under `projectAccess` and a limited credential's
+deadline under `credentialExpiresAt`. Keep the reason value-free.
+
+`request_access` may return `pending` with an `id`. Agent key writes can
+include an `approval` with its own ID. Use MCP `request_status` with
+`{"id":"REQUEST_ID"}` or `vaultos-agent request-status REQUEST_ID`.
+The finished result is available once, to the same credential. Agents can
+only list their own pending keys. For a bounded CLI wait use, for example,
+`vaultos-agent --remote --wait 60 request-access --project Demo --scope read --reason "Check key names"`.
+Respect a denial. It pauses requests from that agent for one minute.
+A pending result means the request is still live. Poll its ID instead of
+resubmitting. New attempts by the same caller for the same target replace
+the old review. Multiple writes to one project can share a review while
+keeping separate status IDs. The reviewer must be an owner on the device
+list for every affected project.
 
 ### All-access grants
 
-Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
+Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. Named environments still require [explicit grants](#environment-access). `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
 
 `inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list requests no keys. Omit `keys` to request all approved records, with pending keys listed in `heldForApproval`.
 
@@ -186,9 +331,9 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 ## Human CLI: `vaultos`
 
-`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
+`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. On a paired agent server with automatic sync, eligible changes default to [remote approval](REMOTE-APPROVALS.md). Press Enter to use the usual hidden password prompt. Run `vaultos admin` for one password prompt across several commands. Standalone local authorization asks for the master password on each command or reads it with `--password-stdin`. If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
 
-The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, bulk imports, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
+The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection and one-time codes. Lock or close the desktop first for those commands.
 
 ```sh
 vaultos projects
@@ -201,6 +346,9 @@ vaultos show Staging API_KEY                        # metadata only
 vaultos edit Staging API_KEY                        # requires an existing key
 vaultos remove Staging API_KEY                      # move to Trash
 vaultos project delete Staging --yes                # delete the project and its items
+vaultos connect claude --project "Example App" --dry-run
+vaultos requests
+vaultos approve ID1 ID2                              # or --all
 vaultos agents list
 vaultos agents enroll NAME --token-file /absolute/private/NAME.token --scopes read,inject --projects "Example App" --roots /absolute/project
 vaultos agents grant NAME --add-project Web --add-project API
@@ -208,15 +356,18 @@ vaultos agents grant NAME --remove-project Web
 vaultos agents grant NAME --projects A,B             # replace the entire project list
 vaultos agents grant NAME --all-projects             # includes future projects
 vaultos agents revoke NAME
-vaultos pending list
-vaultos pending approve PROJECT KEY                  # or --all [--project P]
-vaultos pending deny PROJECT KEY                     # removes the agent-created record (undo via history)
+vaultos pending                                     # keys and project access requests
+vaultos pending list                                # keys only
+vaultos pending approve ID1 ID2
+vaultos pending decline ID3 ID4                     # deny also works
+vaultos pending approve --all --project Staging     # review the selection on your terminal
 vaultos approver set --token-file /absolute/private/approver.token   # also: approver status, approver clear
 vaultos rotate-password
 vaultos secret-key set --new-secret-key-file /absolute/private/vault.secret-key    # or: secret-key remove
 vaultos secret-key kit /absolute/private/emergency-kit.pdf   # the Emergency Kit: a printable PDF with the Secret Key
 vaultos backup /absolute/new/dated-backup-directory
 vaultos inject PROJECT /absolute/project/.env --keys A,B   # replaces the file
+vaultos import PROJECT /absolute/project/.env --dry-run
 vaultos import-items PROJECT /absolute/export.1pux   # or a Bitwarden .json or a .csv export
 vaultos otp PROJECT KEY                              # prints the item's current one-time code
 vaultos generate                                     # or --words 5, --pin --length 6, --no-symbols
@@ -236,18 +387,236 @@ Each `grant` prints the resulting `projectNames`, project IDs in `projects` and 
 
 `vaultos inject` replaces its target using human authority. The agent's `inject` merges by default. For human `inject` and `run --project`, use `--keys A,B` or repeat `--keys` to require individual approved keys. Missing keys and unresolved `vault://` references fail before output, file replacement or command startup.
 
-`rotate-password` takes the new password on the second line with `--password-stdin`. It refreshes [managed Linux auto-unlock](LINUX-SERVER.md#lock-rotate-or-remove) when configured for this vault. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+`rotate-password` takes the new password on the second line with `--password-stdin`. It refreshes [managed Linux auto-unlock](LINUX-SERVER.md#lock-rotate-or-remove) when configured for this vault. `vaultos backup` copies `vault.enc`, the audit log, the sync index and the encrypted activity archive. It excludes tokens and machine credentials. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
 
-[Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which devices
-can read and update a project's synced records. New projects default to all
-paired devices, including future ones. Before pairing a server, restrict private
-projects on the trusted computer. Grant agents access separately on the server.
-The human CLI needs exclusive access for `sync scope` and `sync migrate`.
-Agent enrollment and grant changes can use the unlocked owner.
+[Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which
+machines can decrypt and update each project. Every new project defaults to
+all paired devices. Any owner device can change a list, pair devices and
+assign roles. Agent servers cannot. The human can use [`vaultos sync pair`](SYNC.md#pair-devices)
+to compare codes and restrict private projects before approving a server.
+This grants no local agent permissions. Grant those separately on the server.
+
+The human CLI needs exclusive access for `sync pair`, `sync role`, `sync scope`
+and [`sync migrate`](SYNC.md#upgrade-from-sync-format-2-or-3). Agent enrollment
+and grant changes can use the unlocked owner. With autosync enabled, a
+Tailscale hint prompts a verified pull and the service polls every 30 seconds
+by default. Idle devices refresh their signed heartbeat every 15 minutes.
+A pull prompted by a hint cannot clear an undelivered push warning.
+If a peer pushes first during an access change, `REMOTE_CHANGED` means the
+human needs to pull, review and repeat the change. Preserve the sync index.
+After an [interrupted push](SYNC.md#an-interrupted-push), keep the private
+sync files and checkout together. The human can reopen conflict review
+to resume recovery and decide any concurrent edits. If Git is still
+working, let it finish before retrying. Leave its lock files in place.
+An agent token cannot initiate a round or change sync settings.
+
+See [environments and linked keys](PROJECT-VALUES.md) for `--env`, `--strict`,
+`vaultos link` and `vaultos render --watch`. Normal values remain the default.
+
+### Review agent changes
+
+An agent's new key or edit needs approval before injection, even if you
+approved an earlier version or delegated the key. Open **Projects → Needs your
+review**. Keys are grouped by project and show the submitting agent, time,
+whether a value is being replaced and the device label when available.
+Older records can lack a device or agent name. Choose **Reveal** to inspect a
+value using the usual reveal check. Select individual keys or **Select all**
+in **Keys for .env**, then **Approve** or **Decline**. Confirm the batch once
+with Touch ID when enabled for human actions, or with the master password.
+
+Approving releases only the reviewed versions. Declining an edit restores
+the last approved value when the local item history has an unbroken chain of
+agent edits. Other declined keys move to Trash. A key that changed during
+review is skipped. The other selected keys are saved together and each gets
+an audit entry. A new arrival stays pending.
+
+The human CLI returns `keys` and `accessRequests` from `vaultos pending`.
+Use the `id` from each **key** row with `vaultos pending approve` or
+`vaultos pending decline`. These IDs replace the old project and key
+arguments. The CLI displays the selection for terminal confirmation.
+Both commands support `--all` and optional `--project PROJECT` with it.
+With `--password-stdin`, supply explicit IDs. The result lists `decided`
+rows, `restored` IDs and `stale` IDs. Stale IDs give a nonzero exit even
+when other decisions succeeded. List again before handling skipped keys.
+Use `vaultos approve` or `vaultos deny` separately for **access** requests.
+Update the owner and CLI together.
+
+### One password for an admin session
+
+Run `vaultos admin` on a trusted terminal. Enter the master password and
+any required Secret Key. Type ordinary admin commands without the
+`vaultos` prefix. For example, in a session with Codex already connected,
+
+```text
+vaultos> help
+vaultos> projects
+vaultos> add "Example App" EXAMPLE_API_KEY
+vaultos> agents grant codex --add-project "Example App"
+vaultos> requests
+vaultos> help agents grant
+vaultos> exit
+```
+
+Enter values only at the hidden `Value: ` prompt. For PEM keys and other
+multiline values, paste the whole block in a terminal with bracketed paste,
+then press Enter. Hidden pastes drop exactly one final LF, CRLF or CR,
+including when pasting a password. Interior line breaks become LF.
+
+With no paste markers, the CLI keeps echo off while input settles. It
+discards a stray key after Enter and rejects detected multiline pastes.
+A gap of 300 ms or more can look like the end of input. Later lines could
+appear at the command prompt and the first line could be saved on its own.
+If unsure, use a private file outside the session, for example
+`vaultos add "Example App" SIGNING_KEY < /absolute/private-file`.
+File input also removes one trailing line ending.
+
+Use quotes around names with spaces, left and right arrows to edit,
+Ctrl-A or Ctrl-E to move to the ends, and Ctrl-U to erase back to the
+start. Ordinary commands can be typed ahead. There is no command history
+or shell expansion. Ctrl-C while waiting for the owner returns to the
+prompt. The owner may still finish that command, so check the result
+before retrying. The session ends on `exit`, Ctrl-D, a vault lock, owner
+shutdown or ten minutes without input, including sleep on Linux and
+macOS. `--idle-timeout SECONDS` also applies during value entry and review.
+A timeout exits 124.
+
+For a standalone `vaultos agents grant`, review the requested edit and
+enter your password once to confirm it. Inside a session, check the
+current and proposed grants. Removing access needs no code. Any new
+access, even alongside a removal, requires the fresh six-character code
+shown on the terminal. Enrolling or reissuing an agent, connecting a
+tool, approving requests or pending keys, and issuing an approval relay
+token with `approver set` also require confirmation.
+
+The CLI discards queued answers before displaying a challenge. This
+helps against a process that can type blindly into your terminal. It can
+still issue ordinary commands. A process that can read the screen could
+copy the code. For detected tmux, screen and Zellij sessions, the CLI
+asks for the master password again instead. It checks local parent
+processes and environment markers. A multiplexer on another machine
+across SSH is invisible to this check. Neither method protects against
+a compromised terminal or a keystroke recorder. Use a trusted terminal,
+keep agents out of the session and exit when you finish.
+
+The session holds its authorization in this process only. A running owner
+checks every operation and rejects the session after a lock, even if unlocked
+again immediately. Offline, the CLI holds the owner lock until exit.
+Other commands still need their own authorization. Commands that expose
+values, run programs, rotate credentials or stop the owner stay separate.
+
+### One-shot admin batches
+
+Use a UTF-8 file with one command per line. Blank lines and shell-style
+comments are fine. Quote arguments as at the admin prompt. Never put
+passwords, Secret Keys or item values in the file. For example, a plan
+called `review.txt` could contain these commands.
+
+```text
+projects
+agents grant codex --add-project "Example App"
+pending list
+```
+
+On a trusted terminal run `vaultos admin --batch review.txt`. Enter
+the password once, then review the resolved plan. It shows project
+names and IDs, current and proposed access, new versus existing agents,
+and the names of imported and overwritten keys. A new project or agent
+is identified by the line that creates it. For a batch that widens
+access, confirm the entire plan with one fresh code, or with the
+password in a detected multiplexer. There is no digest to copy for this
+interactive flow. Enter any values at the hidden prompts.
+
+For automation, use a trusted local password box that pipes directly to
+VaultOS. The agent should never receive the password. This example uses
+Linux's `systemd-ask-password` for two separate invocations.
+
+```sh
+systemd-ask-password "Vault master password for review" |
+  vaultos admin --batch review.txt --dry-run --password-stdin --json
+# After reviewing the resolved plan, enter the planDigest you saw.
+read -r PLAN_DIGEST
+systemd-ask-password "Vault master password for execution" |
+  vaultos admin --batch review.txt --password-stdin --json --expect-plan "$PLAN_DIGEST"
+```
+
+For a keyed vault supply `--secret-key-file PATH`. A dry run takes only the
+password. Without a terminal or `--password-stdin`, `--dry-run` checks
+syntax only and returns `resolved: false` with no digest. To supply values
+on the real run, include `--value-stdin` on each `add` or `edit` and have
+the trusted input source write **one additional nonempty line per value**
+after the password, in order. Use [a reviewed env import](#import-a-env-file)
+for files. Never put secret values in command arguments.
+
+The owner resolves the plan against the unlocked vault before execution.
+Terminal controls and invisible formatting appear as escapes. The
+vault-keyed `planDigest` binds command order, targets, relevant current
+grants and credentials, proposed changes and the exact imported file
+contents. It excludes separately supplied value lines. With
+`--password-stdin`, pass the reviewed digest using `--expect-plan DIGEST`
+when `requiresExpectPlan` is true. Reductions alone need no digest.
+Keep the digest in the trusted launcher. Recomputing it from an
+agent-editable file at execution time defeats the check. A mismatch
+after unlocking stops the run before the first change.
+
+Use explicit IDs from `requests` for `approve` or `deny` and use
+`pending approve PROJECT KEY` for a pending item. Each request can be
+decided once. A preceding grant can satisfy some or all of a request.
+A project rename keeps the original project ID. The CLI rejects
+conflicting decisions and requests expanded by earlier commands.
+
+With `--password-stdin`, a saving import needs `--expect DIGEST` from a
+reviewed import preview or an exact `--overwrite KEY,...` list. An import
+can create its own project. Creating, renaming or deleting its target
+first, or changing an imported key earlier in the batch, can invalidate
+the review. The owner checks for those conflicts before execution and
+rechecks the reviewed state when applying changes.
+
+Stdout is one JSON report with `ok`, `dryRun`, `plan` and `results`. Each
+attempted command has a source `line`, `ok` and a `result` or `error`.
+With `--password-stdin`, `--json` also prints the plan as JSON on stderr. An error identifies
+the phase and line when known. Commands execute in order and stop at the
+first failure. Earlier successful changes remain. Check the report before
+retrying. Batches are limited to 100 commands, a 256 KiB plan, 8 MiB of
+imports and 64 KiB per value line.
+
+### Import a .env file
+
+In a desktop project, choose **Import .env…**, select the file and review
+**New keys** and **Will overwrite**. Cancel to discard the preview. Confirmation
+uses the reviewed file contents and checks for changes to those keys.
+
+For a terminal import, run one command with the absolute path to a regular
+UTF-8 file of at most 1 MiB.
+
+```sh
+vaultos import "Example App" /absolute/project/.env
+```
+
+Check the project, `newKeys` and `overwrittenKeys` on the terminal. Press Enter
+to cancel or type `y` to import. The CLI reads the file once and shows only
+names. Confirmation saves that same snapshot in one batch, creating the project
+if needed. If the project or a reviewed item changes during confirmation,
+review the import again. This works offline and with an unlocked owner.
+
+For automation, first run a preview and review the names. Pass the returned
+`digest` as `DIGEST` below. Supply the password on stdin for the second command.
+
+```sh
+vaultos import "Example App" /absolute/project/.env --dry-run
+vaultos --password-stdin import "Example App" /absolute/project/.env --expect DIGEST
+```
+
+With `--password-stdin`, saving requires either `--expect DIGEST` or an exact
+list of replacements such as `--overwrite API_KEY,DATABASE_URL`. Use
+`--expect` to bind the import to the reviewed file bytes and vault target,
+including for a file with only new keys. The list form checks only which
+existing keys will be replaced. It also imports any new keys in that file.
+Use it only with trusted input. Both forms print the key names to stderr
+before saving. Values stay out of the review and result.
 
 ### Without the desktop
 
-On Linux, the [server package](LINUX-SERVER.md) installs
+On a Linux server, use the [headless installer and `vaultos server setup`](LINUX-SERVER.md#install-and-enroll) for a managed systemd user service. The package installs
 `vaultos-agent` and `vaultos-mcp` in `~/.local/bin` by default. Use the absolute
 bridge path and the same token selectors as above. With systemd, use
 `systemctl --user start vaultosd.service` in place of `vaultos start`. The human
@@ -265,7 +634,8 @@ vaultos init                                  # add --new-secret-key-file /absol
 vaultos start
 vaultos unlock
 vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
+vaultos connect codex --project "Example App"
+vaultos approve --all                         # check the displayed projects and agents
 ```
 
 `vaultos add` and `vaultos edit` read the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password. Both refuse a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. `add` and `import` create the project if it does not exist, and keys a human adds need no approval before injection.
@@ -274,9 +644,94 @@ vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects 
 
 `vaultosd` (like the app) listens on `vaultosd.sock` in the data directory and writes `daemon.json` (mode 0600) with the socket's path, its process id and a random session token. When the data directory's path is too long for a socket, the socket goes in `$XDG_RUNTIME_DIR/vaultos`, else in `vaultos-UID` in the temporary folder; that folder must be a real directory owned by you with no group or other access, or the owner refuses to start. The socket accepts only peers running as your user. Browsers cannot reach a Unix socket, and requests with browser headers are refused anyway.
 
+### Read activity
+
+Open **Projects → Activity** in the unlocked desktop app. Select a device
+or outcome, open **More filters** for names and dates, then choose **Apply
+filters**. Expand the verification summary for the status of each device.
+**Refresh** includes new entries already received. **Load older entries**
+continues from the last displayed sequence on each device.
+
+The human CLI requires the master password and any Secret Key, even with an
+unlocked owner. Agent tokens, MCP and Quick Access cannot read activity.
+
+```sh
+vaultos audit
+vaultos audit --agent codex --project "Example App" --key STRIPE_KEY
+vaultos audit --device local --action reveal --outcome success --json
+vaultos audit --since 2026-01-01 --until 2026-01-31 --limit 100
+vaultos audit --since 2026-01-01T12:00:00Z --device Laptop
+vaultos audit --follow --limit 0 --json
+vaultos audit --verify
+vaultos audit --sharing off
+vaultos audit --sharing on
+```
+
+The default is the newest 50 matches. Names are exact, ignoring ASCII
+case. Use an agent name or id, a device label or id, or `local` for this
+device. Bounds include both ends. The CLI accepts UTC dates and RFC 3339
+timestamps with an offset. The desktop takes local times. Outcomes are
+`success`, `denied`, `failed`, `pending` and `recorded`. The last means
+the entry has no final result. Audit records can precede a save or a program
+exit. An entry alone does not prove the operation completed.
+
+`--json` includes verification, per-device status and matching entries.
+`--follow` prints the initial matches oldest first and then new arrivals
+until interrupted, one JSON object per entry with `--json`. Use `--limit 0`
+to start with new arrivals. The follower keeps the password and any Secret
+Key in memory for the command and authenticates each read. Stop it with
+Ctrl+C when finished. Reading does not pull from Git. `--verify`
+checks the entire log and all received device histories even when filtering.
+It lists failures for each device, with the first affected entry and a trusted
+time when available. It never repairs a log.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Verified, with no known gaps in the history available to this owner |
+| 2 | Integrity problem, unacknowledged log restart or reported sharing failure |
+| 3 | No integrity failure, but some activity was paused, expired or has yet to arrive |
+
+After checking a reported restart, the human owner can acknowledge that
+boundary with `vaultos audit --device DEVICE_ID --acknowledge-restart ENTRY`.
+Use the id and first affected entry from the warning. This records the
+decision on this owner only. Future restarts require separate review.
+
+In JSON, inspect each device’s `problems` and `gaps`. A current pause,
+a pending batch or an older peer without a checkpoint gives exit 3. The available entries
+can be `verified` even when coverage is incomplete (`complete` is false).
+Entries outside this device’s time as an owner count as `excluded`.
+See [activity across devices](SYNC.md#activity-across-devices) for coverage
+and timing limits.
+
+Activity shows names, action codes and outcomes. It leaves out values, paths,
+commands, diagnostics and free-form explanations. Older entries may lack a
+key or project. Store sensitive data only in secret fields. Keep raw logs
+private. They retain local command lines, reference fields, injection paths
+and diagnostics, which can contain sensitive text.
+
 ## Approval relay
 
-An external approver (for example a phone-notification daemon you run) can relay your approve/deny decisions with `POST /pending/decide` and body `{"project","key","approve":true|false}`. It needs the session token from `daemon.json` and an `X-Vault-Approver` secret whose SHA-256 is stored in the vault by `vaultos approver set --token-file PATH`; agent tokens are not accepted. The relay is off until configured, decides only keys that are awaiting approval, and denial removes the agent-created record. `approver clear` turns it off. The desktop's pending banner also has **Approve all**. The relay must connect as the vault's user: the socket refuses every other account, root included, so a relay that runs as root has to drop to that user for each request.
+An external approver, such as a notification service you run, can relay
+your decisions on pending keys. It is off by default. Use
+`vaultos approver set --token-file PATH` to create its private token file.
+The vault stores the token's SHA-256 hash. `vaultos approver clear` revokes
+it. Connect to the local socket as the vault's user, even if the service
+starts as root. Both calls require the bearer session token from
+`daemon.json` and the relay secret in `X-Vault-Approver`. Requests with an
+agent token are refused.
+
+1. Call `GET /pending/reviews` when preparing the prompt. Each row has an
+   `id`, project and key names, agent and device when known, `updatedAt`
+   and `replacesExisting`. There are no values or access requests.
+2. Send the ID from **that prompt** to `POST /pending/decide`, for example
+   `{"id":"<review ID>","approve":true}`. Use `false` to decline. A relay
+   that sends only the project and key must be updated. Missing IDs return
+   HTTP 400. A changed or already decided item returns HTTP 409. Show a
+   fresh prompt before sending a new decision.
+
+Declining an edit restores the previous approved value when the local
+history links it to this edit (`restored: true`). A new item or one with
+no recoverable approved predecessor goes to the Trash (`removed: true`).
 
 ## Background access
 

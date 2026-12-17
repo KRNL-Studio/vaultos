@@ -8,7 +8,7 @@ use std::process::Command;
 use vaultos_core::canon::record_hash;
 use vaultos_core::store::{SyncChanges, VAULT_FILE};
 use vaultos_core::{Fields, KdfParams, SecretString, Store};
-use vaultos_sync::Sync;
+use vaultos_sync::{Role, Sync};
 
 struct Dev {
     store: Store,
@@ -79,7 +79,14 @@ impl Dev {
     }
 
     fn trust(&mut self, other: &serde_json::Value) {
-        self.sync.trust(&mut self.store, other).unwrap();
+        self.sync
+            .trust(
+                &mut self.store,
+                other,
+                other["code"].as_str().unwrap(),
+                Role::Owner,
+            )
+            .unwrap();
     }
 
     fn fingerprint(&self) -> String {
@@ -196,7 +203,7 @@ fn merges_records_and_deletions_without_disclosing_values_or_their_hashes() {
 
 #[test]
 fn refuses_recipient_injection_bad_signatures_tampered_files_and_rollback() {
-    let (root, repo, mut a, b) = pair();
+    let (root, repo, mut a, _b) = pair();
     a.set("Example", "API_KEY", "synthetic-only");
     a.push();
 
@@ -256,14 +263,21 @@ fn refuses_recipient_injection_bad_signatures_tampered_files_and_rollback() {
     let mut c = Dev::new(root.path(), "c", &repo);
     c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
-    c.push();
+    assert!(c.sync.push_local(&c.store).is_err());
+    // An unapproved machine trying to sign a manifest is still rejected.
+    let cid = c.identity()["id"].as_str().unwrap().to_owned();
+    let mut bogus = m.clone();
+    bogus["manifest"]["machineId"] = cid.clone().into();
+    std::fs::write(
+        repo.join("manifests").join(format!("{cid}.json")),
+        serde_json::to_vec(&bogus).unwrap(),
+    )
+    .unwrap();
     let problems = a.sync.verify_manifests(&a.store, false).unwrap();
     assert!(
         problems.contains(&"Untrusted sync machine".to_owned()),
         "{problems:?}"
     );
-    let cid = c.identity()["id"].as_str().unwrap().to_owned();
     std::fs::remove_file(repo.join("manifests").join(format!("{cid}.json"))).unwrap();
     std::fs::write(&recipients, &original).unwrap();
 
@@ -301,9 +315,7 @@ fn a_deletion_stays_deleted_when_a_device_that_missed_it_pushes_the_record_again
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.push();
     assert!(b.push().reencrypted_for_new_recipients);
     assert!(c.pull().added.is_empty());
@@ -318,9 +330,7 @@ fn an_edit_made_after_a_deletion_is_kept_and_its_file_cannot_be_dropped() {
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.set("Example", "KEY", "synthetic");
     a.force("Example", "KEY", "synthetic", 1, "2026-01-02T03:04:05.678Z");
     a.push();
@@ -337,6 +347,9 @@ fn an_edit_made_after_a_deletion_is_kept_and_its_file_cannot_be_dropped() {
         2,
         "2030-01-01T00:00:00.000Z",
     );
+    let refused = b.sync.push_local(&b.store).expect_err("review deletion");
+    assert_eq!(refused.code, "CONFLICTS_PENDING");
+    assert_eq!(b.accept().conflicts[0]["resolution"], "local");
     assert_eq!(b.push().written, 1);
     assert_eq!(a.pull().added.len(), 1);
     assert_eq!(a.value("Example", "KEY"), "edited-after");
@@ -365,9 +378,7 @@ fn refuses_ciphertext_a_later_push_replaced_even_when_a_stale_manifest_signs_it(
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     a.set("Example", "KEY", "synthetic-old");
     a.push();
     b.pull();
@@ -419,12 +430,12 @@ fn refuses_ciphertext_a_later_push_replaced_even_when_a_stale_manifest_signs_it(
 fn the_push_counter_continues_after_the_index_is_lost() {
     let (root, _repo, mut a, mut b) = pair();
     a.set("Example", "KEY", "synthetic");
-    a.push();
-    a.push();
-    assert_eq!(a.push().counter, 3);
+    let first = a.push().counter;
+    assert_eq!(a.push().counter, first + 1);
+    assert_eq!(a.push().counter, first + 2);
     b.pull();
     std::fs::remove_file(root.path().join("a/sync-index.json")).unwrap();
-    assert_eq!(a.push().counter, 4);
+    assert_eq!(a.push().counter, first + 3);
     assert!(b.pull().conflicts.is_empty());
 }
 
@@ -542,7 +553,6 @@ fn a_new_device_receives_existing_records_re_encrypted() {
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
     let wrote = a.push();
     assert!(wrote.reencrypted_for_new_recipients);
@@ -607,6 +617,7 @@ fn refuses_old_and_foreign_repositories_and_a_tampered_index() {
 fn git(args: &[&str]) -> String {
     let out = Command::new("git")
         .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .output()
         .unwrap();
@@ -693,7 +704,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
     assert!(a.sync.setup(&mut a.store, url, "Machine A").is_err());
     a.set("Example", "K", "pairing-synthetic");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
     assert_eq!(
@@ -715,7 +726,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
         .approve(&mut b.store, &id_a, &code_a.to_lowercase().replace(' ', ""))
         .unwrap();
     assert_eq!(
-        b.sync.push_remote(&b.store, None).unwrap()["delivered"],
+        b.sync.push_remote(&mut b.store, None).unwrap()["delivered"],
         true
     );
     // Nothing is readable here until the first device adds this one; that must not break it.
@@ -727,7 +738,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
     assert_eq!(waiting["pending"][0]["code"], code_b.as_str());
     let id_b = waiting["pending"][0]["id"].as_str().unwrap().to_owned();
     a.sync.approve(&mut a.store, &id_b, &code_b).unwrap();
-    let pushed = a.sync.push_remote(&a.store, None).unwrap();
+    let pushed = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(pushed["reencryptedForNewRecipients"], true, "{pushed}");
     a.sync.pull_remote(&mut a.store, false).unwrap();
     b.sync.pull_remote(&mut b.store, false).unwrap();
@@ -767,14 +778,14 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     let mut a = Dev::new(root.path(), "a", &repo_a);
     let ia = a.sync.init(&mut a.store, "Machine A").unwrap();
     a.set("Example", "K", "transport-synthetic");
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["delivered"], true, "{r}");
     assert_eq!(r["remoteCommit"], r["sourceCommit"]);
 
     // A file only this checkout has is left alone: not published, not a reason to stop.
     std::fs::write(repo_a.join("unrelated.txt"), b"must not publish").unwrap();
     std::fs::write(repo_a.join("records/.DS_Store"), b"finder").unwrap();
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["delivered"], true, "{r}");
     let published = git(&[
         "--git-dir",
@@ -790,7 +801,7 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     );
     // Given to Git, it is a change sync did not make.
     git(&["-C", repo_a.to_str().unwrap(), "add", "unrelated.txt"]);
-    let e = a.sync.push_remote(&a.store, None).unwrap_err();
+    let e = a.sync.push_remote(&mut a.store, None).unwrap_err();
     assert!(
         e.message
             .contains(r#"unrelated changes; refusing to commit: "unrelated.txt""#),
@@ -811,14 +822,14 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     a.set("Example", "GONE", "synthetic");
     a.store.delete_item("Example", "GONE", "human").unwrap();
     a.store.purge_item("Example", "GONE", "human").unwrap();
-    let e = a.sync.push_remote(&a.store, None).unwrap_err();
+    let e = a.sync.push_remote(&mut a.store, None).unwrap_err();
     assert!(e.message.contains("Git ignores files sync wrote"), "{e}");
     std::fs::write(&exclude, b"").unwrap();
     // What that push wrote but could not commit goes out with the next round.
     let r = a.sync.pull_remote(&mut a.store, false).unwrap();
     assert_eq!(r["transport"], "ok", "{r}");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
 
@@ -829,19 +840,19 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     let mut b = Dev::new(root.path(), "b", &repo_b);
     let ib = b.sync.init(&mut b.store, "Machine B").unwrap();
     b.trust(&ia);
-    a.trust(&ib);
     assert_eq!(
-        b.sync.push_remote(&b.store, None).unwrap()["delivered"],
+        b.sync.push_remote(&mut b.store, None).unwrap()["delivered"],
         true
     );
     a.sync.pull_remote(&mut a.store, false).unwrap();
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    a.trust(&ib);
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["reencryptedForNewRecipients"], true, "{r}");
     b.sync.pull_remote(&mut b.store, false).unwrap();
     assert_eq!(b.value("Example", "K"), "transport-synthetic");
-    b.sync.push_remote(&b.store, None).unwrap();
+    b.sync.push_remote(&mut b.store, None).unwrap();
     a.sync.pull_remote(&mut a.store, false).unwrap();
-    a.sync.push_remote(&a.store, None).unwrap();
+    a.sync.push_remote(&mut a.store, None).unwrap();
     b.sync.pull_remote(&mut b.store, false).unwrap();
     let s = b.sync.status_remote(&mut b.store).unwrap();
     assert_eq!(s["state"], "IN_SYNC", "{s}");
@@ -882,7 +893,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
     a.sync.init(&mut a.store, "Machine A").unwrap();
     a.set("Example", "K", "synthetic");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
 
@@ -891,7 +902,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
     let attributes = repo.join(".git/info/attributes");
     std::fs::write(&attributes, b"*.json filter=upper\n").unwrap();
     a.set("Example", "K", "synthetic-changed");
-    let out = a.sync.push_remote(&a.store, None).unwrap();
+    let out = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(out["transport"], "commit-failed", "{out}");
     assert!(
         out["error"]
@@ -901,7 +912,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
         "{out}"
     );
     std::fs::write(&attributes, b"").unwrap();
-    let out = a.sync.push_remote(&a.store, None).unwrap();
+    let out = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(out["delivered"], true, "{out}");
 
     // A control file that arrives in a commit is refused.
@@ -918,13 +929,11 @@ fn refuses_git_rules_that_change_what_it_commits() {
 }
 
 fn trio() -> (tempfile::TempDir, PathBuf, Dev, Dev, Dev) {
-    let (root, repo, mut a, mut b) = pair();
+    let (root, repo, mut a, b) = pair();
     let mut c = Dev::new(root.path(), "c", &repo);
     let ic = c.sync.init(&mut c.store, "Machine C").unwrap();
     c.trust(&a.identity());
-    c.trust(&b.identity());
     a.trust(&ic);
-    b.trust(&ic);
     (root, repo, a, b, c)
 }
 
@@ -975,7 +984,11 @@ fn a_removed_device_stops_being_a_recipient_and_each_other_device_confirms_it() 
     assert!(!recipients.contains(&c_age) && !recipients.contains("Machine C"));
     assert!(!c_manifest.exists());
     assert!(!repo.join("machines").join(format!("{cid}.json")).exists());
-    assert!(repo.join("revoked").join(format!("{cid}.json")).exists());
+    assert!(a.sync.devices(&a.store).unwrap()["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == cid));
 
     // The next push encrypts every record again, for the devices that remain.
     let wrote = a.push();
@@ -1051,14 +1064,28 @@ fn a_device_being_removed_cannot_remove_the_others() {
     b.pull();
     c.pull();
     let (aid, cid) = (id_of(&a), id_of(&c));
+    let before = std::fs::read(repo.join("devices.json")).unwrap();
+    let recipients = std::fs::read(repo.join("recipients.txt")).unwrap();
+    let machine = std::fs::read(repo.join("machines").join(format!("{aid}.json"))).unwrap();
+    let manifest = std::fs::read(repo.join("manifests").join(format!("{aid}.json"))).unwrap();
+    let marker = std::fs::read(repo.join("vaultos-sync.json")).unwrap();
+    let c_manifest = repo.join("manifests").join(format!("{cid}.json"));
+    assert!(!c_manifest.exists());
     // C, lost or stolen, removes A.
     c.sync.untrust(&mut c.store, &aid).unwrap();
     let e = b.sync.pull(&mut b.store, true, false).unwrap_err();
     assert!(e.message.contains("Machine A") && e.message.contains("on Machine C"));
-    // B's human removes C instead: C's removal of A stops counting and A stays trusted.
+    // A change signed by a compromised owner requires restoring the
+    // trusted prior history before B can remove it. B never silently
+    // accepts C's removal as a side effect of issuing a different one.
+    assert!(b.sync.untrust(&mut b.store, &cid).is_err());
+    std::fs::remove_file(c_manifest).unwrap();
+    std::fs::write(repo.join("vaultos-sync.json"), marker).unwrap();
+    std::fs::write(repo.join("devices.json"), before).unwrap();
+    std::fs::write(repo.join("recipients.txt"), recipients).unwrap();
+    std::fs::write(repo.join("machines").join(format!("{aid}.json")), machine).unwrap();
+    std::fs::write(repo.join("manifests").join(format!("{aid}.json")), manifest).unwrap();
     b.sync.untrust(&mut b.store, &cid).unwrap();
-    assert!(!repo.join("revoked").join(format!("{aid}.json")).exists());
-    assert!(repo.join("revoked").join(format!("{cid}.json")).exists());
     let devices = b.sync.devices(&b.store).unwrap();
     let ids: Vec<&str> = devices["devices"]
         .as_array()
@@ -1071,7 +1098,7 @@ fn a_device_being_removed_cannot_remove_the_others() {
 
 #[test]
 fn removing_the_device_that_signed_an_earlier_removal_keeps_that_removal() {
-    let (_root, repo, mut a, mut b, mut c) = trio();
+    let (_root, _repo, mut a, mut b, mut c) = trio();
     a.set("Example", "K", "synthetic");
     a.push();
     b.pull();
@@ -1085,13 +1112,14 @@ fn removing_the_device_that_signed_an_earlier_removal_keeps_that_removal() {
     b.sync.untrust(&mut b.store, &cid).unwrap();
     b.pull();
     b.push();
-    // Later B removes A. A's signed removal of C is signed again by B, so C stays removed.
+    // Later B removes A. A's earlier signed removal stays verifiable in the chain.
     b.sync.untrust(&mut b.store, &aid).unwrap();
-    let signed: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(repo.join("revoked").join(format!("{cid}.json"))).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(signed["revocation"]["revokedBy"], id_of(&b).as_str());
+    let devices = b.sync.devices(&b.store).unwrap();
+    assert!(devices["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["id"] == cid && r["confirmedHere"] == true));
     let wrote = b.push();
     assert!(wrote.reencrypted_for_new_recipients);
     assert!(b.sync.verify_manifests(&b.store, false).unwrap().is_empty());
@@ -1130,4 +1158,188 @@ fn scoped_removal_requires_narrowing_and_accepts_confirmation_from_a_lagging_pee
     b.push();
     assert!(c.sync.pull(&mut c.store, true, false).is_err());
     assert_eq!(a.fingerprint(), b.fingerprint());
+}
+
+#[test]
+fn conflicting_overrides_need_review_and_leave_link_approvals_intact() {
+    use vaultos_core::environments::Lookup;
+
+    let (_root, repo, mut a, mut b) = pair();
+    a.set("Provider", "IMPORTED", "synthetic-base");
+    a.set("Consumer", "OTHER", "synthetic-other");
+    for p in ["Provider", "Consumer"] {
+        a.store
+            .configure_environment(p, "protected-test", Some(true), "human")
+            .unwrap();
+    }
+    a.store
+        .link_item("Consumer", "SHARED", "Provider", "IMPORTED", false, "human")
+        .unwrap();
+    let select = Lookup::named("protected-test");
+    let edit = |d: &mut Dev, value: &str| {
+        d.store
+            .set_item_in(
+                "Provider",
+                &Fields {
+                    key: "IMPORTED".into(),
+                    value: Some(SecretString::new(value)),
+                    ..Default::default()
+                },
+                Some("protected-test"),
+                "human",
+            )
+            .unwrap();
+    };
+    let value = |d: &mut Dev| {
+        d.store
+            .reveal_in("Consumer", "SHARED", &select, "human")
+            .unwrap()
+            .value
+    };
+    edit(&mut a, "synthetic-before");
+    a.push();
+    b.pull();
+    assert!(value(&mut b).expose() == "synthetic-before");
+    edit(&mut a, "synthetic-local");
+    edit(&mut b, "synthetic-remote");
+    edit(&mut b, "synthetic-newest");
+    b.push();
+    let err = a.sync.pull(&mut a.store, true, false).unwrap_err();
+    assert_eq!((err.code, err.conflicts), ("CONFLICTS_PENDING", 1));
+    assert!(value(&mut a).expose() == "synthetic-local");
+    let plan = a.accept();
+    assert_eq!(plan.conflicts[0]["resolution"], "remote");
+    assert!(value(&mut a).expose() == "synthetic-newest");
+    assert!(a.value("Consumer", "SHARED") == "synthetic-base");
+    for private in ["protected-test", "IMPORTED", "SHARED", "synthetic-newest"] {
+        assert!(contains(&repo, private).is_empty());
+    }
+}
+
+#[path = "sync/project_values.rs"]
+mod project_values;
+
+#[test]
+fn folder_sync_ignores_only_generated_temporary_names_and_prunes_stale_files() {
+    let (_root, repo, mut a, mut b) = pair();
+    a.set("Example", "BEFORE", "synthetic");
+    a.push();
+    let temp = |dir: &str, name: &str| repo.join(dir).join(format!(".{name}.{}", "ab".repeat(12)));
+    let old = temp("records", &format!("{}.age", "a".repeat(64)));
+    let fresh = temp("manifests", &format!("{}.json", "1".repeat(16)));
+    vaultos_core::fs_safe::atomic_write(&old, b"interrupted").unwrap();
+    let stale = std::fs::File::options().write(true).open(&old).unwrap();
+    stale
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    drop(stale);
+    std::fs::write(&fresh, b"partial").unwrap();
+    let target = format!("{}.age", "b".repeat(64));
+    let records = repo.join("records");
+    let live = vaultos_core::fs_safe::StagedWrite::new(&records.join(&target), b"pending").unwrap();
+    let active = records
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .find(|f| vaultos_core::fs_safe::StagedWrite::is_temporary_for(&f.file_name(), &target))
+        .unwrap()
+        .path();
+    std::fs::File::options()
+        .write(true)
+        .open(&active)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    b.pull();
+    assert!(
+        active.exists(),
+        "leave a live writer alone despite an old timestamp"
+    );
+    drop(live);
+    #[cfg(unix)]
+    assert!(!old.exists());
+    assert!(fresh.exists());
+    b.set("Example", "AFTER", "synthetic");
+    b.push();
+    a.pull();
+    assert!(a.keys("Example").contains(&"AFTER".into()));
+    let unrelated = temp("records", "notes");
+    std::fs::write(&unrelated, b"leave").unwrap();
+    assert!(b.sync.pull(&mut b.store, true, false).is_err());
+    assert!(unrelated.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_audit_log_is_preserved_without_following_links_or_blocking_pull() {
+    let (root, _repo, mut a, mut b) = pair();
+    let external = root.path().join("external");
+    std::fs::write(&external, b"untouched").unwrap();
+    let file = b.store.data_dir().join(vaultos_core::audit::FILE);
+    for key in ["LARGE", "LINK", "DIRECTORY"] {
+        a.set("Example", key, "synthetic");
+        a.push();
+        b.store.lock();
+        if file.exists() {
+            std::fs::remove_file(&file).unwrap();
+        }
+        match key {
+            "LARGE" => std::fs::File::create(&file)
+                .unwrap()
+                .set_len(256 * 1024 * 1024 + 1)
+                .unwrap(),
+            "LINK" => std::os::unix::fs::symlink(&external, &file).unwrap(),
+            _ => std::fs::create_dir(&file).unwrap(),
+        }
+        b.store
+            .unlock(&SecretString::new("synthetic-sync-password"), None)
+            .unwrap();
+        assert!(b.store.audit_problem().is_some());
+        assert!(b
+            .pull()
+            .activity_warnings
+            .iter()
+            .any(|p| p.message.contains("local audit log")));
+        assert!(b.keys("Example").contains(&key.into()));
+        assert_eq!(std::fs::read(&external).unwrap(), b"untouched");
+        assert_eq!(
+            b.store.verify_audit().unwrap().1[0].action,
+            vaultos_core::audit::RESET
+        );
+        assert!(b.push().activity_warning.is_none());
+        assert!(a.pull().activity_warnings.iter().any(|p| p.restart));
+    }
+}
+
+#[test]
+fn failed_audit_reset_during_pull_keeps_the_original_vault_anchor() {
+    let (_root, _repo, mut a, mut b) = pair();
+    b.store
+        .audit("reveal", "Example/ANCHORED", "human")
+        .unwrap();
+    b.store.create_project("Local", "human").unwrap();
+    let log = b.store.data_dir().join(vaultos_core::audit::FILE);
+    let lock = b
+        .store
+        .data_dir()
+        .join(format!(".{}.flock", vaultos_core::audit::FILE));
+    b.store.lock();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let password = SecretString::new("synthetic-sync-password");
+    b.store.unlock(&password, None).unwrap();
+    assert!(b.store.audit_problem().is_some());
+    a.set("Example", "NEW", "synthetic");
+    a.push();
+    assert!(!b.pull().activity_warnings.is_empty());
+    assert!(b.keys("Example").contains(&"NEW".into()));
+    assert!(b.store.audit_problem().is_some());
+    b.store.lock();
+    std::fs::remove_dir(lock).unwrap();
+    std::fs::remove_file(log).unwrap();
+    b.store.unlock(&password, None).unwrap();
+    assert!(
+        b.store.audit_problem().is_some(),
+        "the original anchor still detects deletion"
+    );
 }

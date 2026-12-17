@@ -5,7 +5,6 @@
 #![allow(clippy::unwrap_used, reason = "test")]
 
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -88,26 +87,14 @@ impl Env {
             .env("HOME", &self.root)
             .env("XDG_CONFIG_HOME", self.root.join(".config"))
             .env("VAULTOS_DATA_DIR", &self.data)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("VAULTOS_SYNC_REPO")
             .env_remove("VAULTOS_AGENT_TOKEN")
             .env_remove("VAULTOS_AGENT_TOKEN_FILE")
-            .env_remove("VAULTOS_AGENT")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env_remove("VAULTOS_AGENT");
         cmd.envs(vars.iter().copied());
-        let mut child = cmd.spawn().unwrap();
-        // A command that does not read stdin may have exited already; its result tells.
-        let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        if let Err(e) = written {
-            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-        }
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(out.stdout).unwrap(),
-            stderr: String::from_utf8(out.stderr).unwrap(),
-        }
+        terminal::piped(&mut cmd, stdin)
     }
 
     fn human(&self, args: &[&str], stdin: &str) -> Out {
@@ -528,10 +515,9 @@ fn the_daemon_serves_the_agent_cli() {
         injected["file"],
         json!(env.work.join("rel/.env").to_string_lossy())
     );
-    assert_eq!(
-        env.agent(&["pending"], "", &token).json()[0]["key"],
-        "AGENT_KEY"
-    );
+    let waiting = env.agent(&["pending"], "", &token).json();
+    assert_eq!(waiting[0]["key"], "AGENT_KEY");
+    assert!(waiting[0].get("id").is_none());
     let ran = env.agent(
         &[
             "run",
@@ -641,16 +627,13 @@ fn the_daemon_serves_the_agent_cli() {
     assert_eq!(sync.code, 1);
     assert!(sync.stderr.contains("Sync is an owner action"));
 
+    let review = env.admin(&["pending"]).json();
+    let id = review["keys"][0]["id"].as_str().unwrap();
     assert_eq!(env.human(&["lock"], "").json()["locked"], true);
-    // Admin commands can stop the daemon first when asked to.
-    let approved = env.admin(&[
-        "--stop-backend",
-        "pending",
-        "approve",
-        "Example App",
-        "AGENT_KEY",
-    ]);
-    assert_eq!(approved.json()["key"], "AGENT_KEY");
+    // Admin commands can stop the daemon first when asked to. The reviewed
+    // version must still identify the same key after the change of owner.
+    let approved = env.admin(&["--stop-backend", "pending", "approve", id]);
+    assert_eq!(approved.json()["decided"][0]["key"], "AGENT_KEY");
     daemon.join().unwrap().unwrap();
 
     assert_eq!(check(), 3);
@@ -694,8 +677,20 @@ fn the_human_adds_and_imports_keys_without_values_in_arguments_or_output() {
     let file = env.work.join("import.env");
     std::fs::write(&file, "A_KEY=synthetic-a\nB_KEY=synthetic-b\n").unwrap();
     let file = file.to_string_lossy().into_owned();
-    let imported = env.admin(&["import", "Imported", &file]);
-    assert!(!imported.stdout.contains("synthetic-a"));
+    let preview = env.admin(&["import", "Imported", &file, "--dry-run"]);
+    let review = preview.json();
+    assert_eq!(review["newKeys"], json!(["A_KEY", "B_KEY"]));
+    assert_eq!(review["imported"], false);
+    let digest = review["digest"].as_str().unwrap();
+    let imported = env.admin(&["import", "Imported", &file, "--expect", digest]);
+    for output in [
+        &preview.stdout,
+        &preview.stderr,
+        &imported.stdout,
+        &imported.stderr,
+    ] {
+        assert!(!output.contains("synthetic-a") && !output.contains("synthetic-b"));
+    }
     let imported = imported.json();
     assert_eq!(imported["keys"], json!(["A_KEY", "B_KEY"]));
     assert_eq!(imported["createdProject"], true);
@@ -717,13 +712,21 @@ fn generates_imports_other_managers_and_prints_one_time_codes() {
     assert_eq!(pin.code, 0, "{}", pin.stderr);
     let pin = pin.stdout.trim();
     assert!(pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit()));
+    // Some EFF words contain the separator. Check that the phrase can be
+    // parsed as exactly four dictionary entries without printing the result.
+    fn has_words(text: &str, count: usize) -> bool {
+        let list = vaultos_core::generator::words();
+        if count == 1 {
+            return list.contains(&text);
+        }
+        text.match_indices('-')
+            .any(|(i, _)| list.contains(&&text[..i]) && has_words(&text[i + 1..], count - 1))
+    }
+    assert!(has_words("drop-down-felt-tip-t-shirt-yo-yo", 4));
+    assert!(!has_words("abacus-abacus-abacus-abacus-abacus", 4));
     let words = env.human(&["generate", "--words", "4"], "");
-    assert_eq!(
-        words.stdout.trim().split('-').count(),
-        4,
-        "{}",
-        words.stderr
-    );
+    assert_eq!(words.code, 0, "{}", words.stderr);
+    assert!(has_words(words.stdout.trim(), 4));
     assert_eq!(env.human(&["generate", "--length", "4"], "").code, 1);
 
     let file = env.work.join("export.csv");
@@ -893,7 +896,7 @@ fn sync_commands_enrol_report_and_refuse_without_printing_values() {
         br#"{"id":"0123456789abcdef","label":"Peer","agePublicKey":"age1nope","signingPublicKey":"AA=="}"#,
     )
     .unwrap();
-    let trust = env.admin(&["sync", "trust", bad.to_str().unwrap()]);
+    let trust = env.admin(&["sync", "trust", bad.to_str().unwrap(), "--code", "wrong"]);
     assert_eq!(trust.code, 1);
     assert!(
         trust.stderr.contains("Invalid peer identity"),
@@ -1869,6 +1872,7 @@ fn interrupt_during_rotation_waits_for_both_replacements_and_cleanup() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
     use vaultos_core::fs_safe;
     let env = Env::with_vault();
@@ -2232,11 +2236,14 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
             .code,
         0
     );
-    assert_eq!(env.admin(&["pending", "list"]).json()[0]["key"], "PENDING");
+    let pending = env.admin(&["pending", "list"]).json();
+    assert_eq!(pending[0]["key"], "PENDING");
     assert_eq!(
         env.admin(&["pending", "approve", "Next", "PENDING"]).code,
-        0
+        2
     );
+    env.admin(&["pending", "approve", pending[0]["id"].as_str().unwrap()])
+        .json();
     assert_eq!(
         env.admin(&["remove", "Next", "PENDING"]).json()["removed"],
         "PENDING"
@@ -2302,3 +2309,23 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
     assert_eq!(env.admin(&["remove", "Next", "NEW"]).code, 0);
     assert_eq!(env.admin(&["keys", "Next"]).json(), json!([]));
 }
+
+#[path = "cli/onboarding.rs"]
+mod onboarding;
+#[path = "cli/review_matrix.rs"]
+mod review_matrix;
+#[path = "cli/reviewed_batches.rs"]
+mod reviewed_batches;
+
+#[path = "cli/activity.rs"]
+mod activity;
+#[path = "cli/remote.rs"]
+mod remote;
+#[path = "cli/sessions.rs"]
+mod sessions;
+#[path = "cli/terminal.rs"]
+mod terminal;
+
+#[cfg(target_os = "linux")]
+#[path = "cli/setup.rs"]
+mod setup;

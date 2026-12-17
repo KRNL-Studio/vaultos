@@ -176,7 +176,8 @@ async function runCommand() {
     if (!queuedCommand || !isUnlockedView()) return;
     cmd = queuedCommand;
     queuedCommand = null;
-    if (cmd.name === "settings") view = {
+    if (cmd.name === "reviews") view = { name: "reviews" };
+    else if (cmd.name === "settings") view = {
         name: "settings"
     }; else if (cmd.name === "project" && typeof cmd.project === "string") view = {
         name: "project",
@@ -244,6 +245,7 @@ function topbar({crumb: crumb} = {}) {
 let focusHeading = false;
 
 function render() {
+    hideReviewValues();
     renderVersion++;
     focusHeading = true;
     $app.innerHTML = "";
@@ -254,11 +256,14 @@ function render() {
         projects: renderProjects,
         project: renderProject,
         secret: renderSecret,
+        activity: renderActivity,
         history: renderHistory,
         settings: renderSettings,
         agents: renderAgents,
         delegate: renderDelegate,
         sync: renderSync,
+        reviews: renderReviewCenter,
+        conflicts: renderConflicts,
         trash: renderTrash,
         watchtower: renderWatchtower,
         versions: renderVersions
@@ -457,12 +462,13 @@ async function human(name, ...args) {
     } catch (e) {
         const msg = cleanError(e);
         if (!msg.startsWith("NEED_PASSWORD")) throw e;
-        if (!await askPassword(msg.replace(/^NEED_PASSWORD: /, ""))) throw new Error("Not confirmed, so nothing was done.");
+        const why = msg.replace(/^NEED_PASSWORD: /, "");
+        if (!await askPassword(why)) throw new Error("Not confirmed, so nothing was done.");
         return window.vault[name](...args);
     }
 }
 
-function askPassword(why) {
+function askPassword(why, submit = null) {
     return new Promise(resolve => {
         const modal = el(`<div class="modal" role="dialog" aria-modal="true"><div class="box card"><div class="card-head"><h2 class="card-title">Confirm it's you</h2></div><div class="card-body"><div class="note"></div><label class="label" for="confirm-password">Master password</label><input id="confirm-password" type="password" placeholder="Master password" /><div class="err" role="alert"></div><div class="row2"><button class="btn ghost">Cancel</button><button class="btn primary">Confirm</button></div></div></div></div>`);
         const why_ = modal.querySelector(".note");
@@ -479,22 +485,26 @@ function askPassword(why) {
         };
         cancel.onclick = () => done(false);
         ok.onclick = async () => {
-            ok.disabled = true;
+            ok.disabled = cancel.disabled = input.disabled = true;
+            const password = input.value;
+            input.value = "";
             try {
-                const r = await window.vault.confirmHuman(input.value);
+                if (submit) return done({ result: await submit(password) });
+                const r = await window.vault.confirmHuman(password);
                 if (r.ok) return done(true);
                 err.textContent = r.error;
             } catch (e) {
-                err.textContent = cleanError(e);
+                const message = cleanError(e);
+                if (submit && !message.startsWith("NEED_PASSWORD: ")) return done({ error: e });
+                err.textContent = message.replace(/^NEED_PASSWORD: /, "");
             }
-            ok.disabled = false;
-            input.value = "";
+            ok.disabled = cancel.disabled = input.disabled = false;
             input.focus();
         };
         input.addEventListener("keydown", e => {
             if (e.key === "Enter") ok.click();
         });
-        close = openModal(modal, () => done(false));
+        close = openModal(modal, () => { if (!ok.disabled) done(false); });
         input.focus();
     });
 }
@@ -509,7 +519,8 @@ async function renderProjects() {
     if (revision !== renderVersion) return;
     searchPanel(scroll, revision);
     const tools = el(`<div class="actionrow"></div>`);
-    for (const [label, name] of [ [ "Watchtower", "watchtower" ], [ "Trash", "trash" ] ]) {
+    tools.appendChild(reviewLink());
+    for (const [label, name] of [ [ "Activity", "activity" ], [ "Watchtower", "watchtower" ], [ "Trash", "trash" ] ]) {
         const b = el(`<button class="btn ghost sm"></button>`);
         b.textContent = label;
         b.onclick = () => {
@@ -522,47 +533,10 @@ async function renderProjects() {
     }
     scroll.appendChild(tools);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Projects</h1><span class="label">${projects.length}</span></div>`));
-    const pending = await window.vault.pending();
+    const remote = el('<div class="remote-approvals"></div>');
+    scroll.appendChild(remote);
+    await refreshRemoteApprovals(false, remote);
     if (revision !== renderVersion) return;
-    if (pending.length) {
-        const banner = el(`<div class="secret card attn">\n      <div class="head"><span class="key">${pending.length} key${pending.length === 1 ? "" : "s"} awaiting your approval</span></div>\n      <div class="note">Added by an agent. Held back from .env until you approve.</div>\n      <div class="actions"></div></div>`);
-        const acts = banner.querySelector(".actions");
-        for (const pd of pending.slice(0, 6)) {
-            const b = el(`<button class="iconbtn">${esc(pd.project)}/${esc(pd.key)}</button>`);
-            b.onclick = () => {
-                view = {
-                    name: "project",
-                    project: pd.project
-                };
-                render();
-            };
-            acts.appendChild(b);
-        }
-        const approveAll = el(`<button class="iconbtn" title="Allow every pending key to be written by inject">Approve all ${pending.length}</button>`);
-        let approveArmed = false;
-        approveAll.onclick = async () => {
-            if (!approveArmed) {
-                approveArmed = true;
-                approveAll.textContent = `Confirm approving ${pending.length}?`;
-                setTimeout(() => {
-                    approveArmed = false;
-                    approveAll.textContent = `Approve all ${pending.length}`;
-                }, 2500);
-                return;
-            }
-            approveAll.disabled = true;
-            try {
-                await human("approveInjectAll", pending.map(pd => ({
-                    project: pd.project,
-                    key: pd.key
-                })));
-            } finally {
-                render();
-            }
-        };
-        acts.appendChild(approveAll);
-        scroll.appendChild(banner);
-    }
     const addToggle = el(`<button class="addtoggle"><span class="plus">+</span> New project</button>`);
     const addForm = el(`<div class="addrow" style="display:none"></div>`);
     const nameInput = el(`<input type="text" placeholder="Project name" />`);
@@ -681,7 +655,7 @@ function searchPanel(scroll, revision) {
             row.id = `search-result-${i}`;
             row.querySelector(".tile").textContent = initialOf(item.key);
             row.querySelector(".name").textContent = item.key;
-            row.querySelector(".sub").textContent = [ item.project, item.username || item.email, item.host ].filter(Boolean).join(" · ");
+            row.querySelector(".sub").textContent = [ item.project, item.linked && "Linked", item.username || item.email, item.host ].filter(Boolean).join(" · ");
             if (item.hasValue) {
                 // Inside an option a button would not be reachable, so the keyboard copies with
                 // ⌘⏎ (described on the search field) and this one is for the pointer.
@@ -780,14 +754,17 @@ async function renderProject() {
         }
     }));
     const scroll = el(`<div class="scroll"></div>`);
-    const all = await window.vault.secrets(project);
+    const lookup = view.lookup || {};
+    const [ all, catalog ] = await Promise.all([ window.vault.secrets(project, lookup), window.vault.environments(project) ]);
     if (revision !== renderVersion) return;
     const archivedCount = all.filter(s => s.archived).length;
     const secrets = all.filter(s => !!view.showArchived === !!s.archived).sort((a, b) => (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0));
     scroll.appendChild(el(`<div class="section"><h1 class="label">${esc(project)}${view.showArchived ? " · Archived" : ""}</h1><span class="label">${secrets.length} ${secrets.length === 1 ? "item" : "items"}</span></div>`));
     const actionRow = el(`<div class="actionrow"></div>`);
     const add = el(`<button class="btn primary"><span aria-hidden="true">+</span> Add key</button>`);
+    if (lookup.environment) add.textContent = "Add override";
     add.onclick = () => {
+        if (lookup.environment) return projectValues.override(project, lookup);
         view = {
             name: "secret",
             project: project,
@@ -798,11 +775,13 @@ async function renderProject() {
     const exp = el(`<button class="btn ghost" title="Export as password-protected PDF">Export</button>`);
     exp.onclick = async () => {
         exp.textContent = "Exporting…";
-        const r = await human("exportProject", project);
+        expErr.textContent = "";
+        const r = await human("exportProject", project, lookup).catch(e => ({ error: cleanError(e) }));
         if (revision !== renderVersion) return;
         if (r.ok) {
             exp.textContent = "Exported ✓";
             exp.classList.add("copied");
+            projectValues.reportSkipped(expErr, r.skipped);
         } else if (r.canceled) {
             exp.textContent = "Export";
         } else {
@@ -813,6 +792,18 @@ async function renderProject() {
             exp.textContent = "Export";
             exp.classList.remove("copied");
         }, 2e3);
+    };
+    const dotenv = el('<button class="btn ghost" title="Review new and existing keys from a .env file">Import .env…</button>');
+    dotenv.onclick = async () => {
+        dotenv.disabled = true;
+        try {
+            if (await importEnvInto(project, importStatus, lookup) && revision === renderVersion) {
+                view.importResult = importStatus.textContent;
+                render();
+            }
+        } finally {
+            dotenv.disabled = false;
+        }
     };
     const imp = el(`<button class="btn ghost" title="Import from 1Password, Bitwarden or a CSV file">Import…</button>`);
     imp.onclick = async () => {
@@ -827,7 +818,8 @@ async function renderProject() {
     };
     actionRow.appendChild(add);
     actionRow.appendChild(exp);
-    actionRow.appendChild(imp);
+    actionRow.appendChild(dotenv);
+    if (!lookup.environment) actionRow.appendChild(imp);
     if (archivedCount || view.showArchived) {
         const arch = el(`<button class="btn ghost"></button>`);
         arch.textContent = view.showArchived ? "Back to items" : `Archived (${archivedCount})`;
@@ -835,6 +827,7 @@ async function renderProject() {
             view = {
                 name: "project",
                 project: project,
+                lookup,
                 showArchived: !view.showArchived
             };
             render();
@@ -842,15 +835,20 @@ async function renderProject() {
         actionRow.appendChild(arch);
     }
     scroll.appendChild(actionRow);
+    projectValues.toolbar(actionRow, project, catalog, lookup);
     const importStatus = el(`<div class="note import-status" role="status" style="margin:-4px 2px 8px"></div>`);
+    if (view.importResult) {
+        importStatus.textContent = view.importResult;
+        delete view.importResult;
+    }
     scroll.appendChild(importStatus);
-    const expErr = el(`<div class="err" style="margin-top:-8px"></div>`);
+    const expErr = el(`<div class="err" role="status" style="margin-top:-8px"></div>`);
     scroll.appendChild(expErr);
     if (!secrets.length) scroll.appendChild(view.showArchived ? el(`<div class="empty"><div class="big">Nothing archived</div></div>`) : el(`<div class="empty"><div class="big">No keys yet</div><p>No keys stored here yet.</p></div>`));
     for (const s of secrets) {
         const prov = providerById(s.provider);
         const sub = [ s.username && `@${esc(s.username)}`, s.email && esc(s.email), s.url && esc(s.url) ].filter(Boolean).join(" · ");
-        const badges = [];
+        const badges = projectValues.badges(s);
         if (s.favorite) badges.push(`<span class="badge fav" title="Favorite">★ Favorite</span>`);
         if (s.kind && s.kind !== "api_key") badges.push(`<span class="badge">${esc(kindLabel(s.kind))}</span>`);
         for (const t of s.tags || []) badges.push(`<span class="badge tag">#${esc(t)}</span>`);
@@ -883,8 +881,9 @@ async function renderProject() {
                 shown = false;
                 return;
             }
-            const r = await human("reveal", project, s.key);
+            const r = await human("reveal", project, s.key, lookup);
             if (revision !== renderVersion) return;
+            projectValues.report(card, r.origin, "Revealed");
             const lines = [ (s.provider === "password" ? "Password: " : "Value: ") + (r.value || "(empty)") ];
             if (r.password) lines.push("Account pw: " + r.password);
             valEl.textContent = lines.join("\n");
@@ -895,9 +894,9 @@ async function renderProject() {
         };
         const copyBtn = el(`<button class="iconbtn">Copy</button>`);
         copyBtn.onclick = async () => {
-            await human("copy", project, s.key);
+            const r = await human("copy", project, s.key, lookup);
             if (revision !== renderVersion) return;
-            announce(`Copied ${s.key}`);
+            projectValues.report(card, r.origin, "Copied");
             copyBtn.textContent = "Copied";
             copyBtn.classList.add("copied");
             setTimeout(() => {
@@ -915,10 +914,7 @@ async function renderProject() {
             render();
         };
         const delBtn = el(`<button class="iconbtn danger" title="Move to the Trash; restore it there within 30 days">Move to Trash</button>`);
-        delBtn.onclick = async () => {
-            await window.vault.deleteSecret(project, s.key);
-            render();
-        };
+        delBtn.onclick = () => projectValues.remove(project, s, lookup);
         const favBtn = el(`<button class="iconbtn" aria-pressed="${!!s.favorite}">${s.favorite ? "Unfavorite" : "Favorite"}</button>`);
         favBtn.onclick = async () => {
             await window.vault.setSecret(project, {
@@ -937,12 +933,8 @@ async function renderProject() {
         };
         if (s.hasOtp) ownActions.push(otpButton(project, s.key, revision));
         if (s.injectApproved === false) {
-            const okBtn = el(`<button class="iconbtn">Approve for .env</button>`);
-            okBtn.onclick = async () => {
-                await human("approveInject", project, s.key, true);
-                render();
-            };
-            if (revision !== renderVersion) return;
+            const okBtn = el(`<button class="iconbtn">Review for .env</button>`);
+            okBtn.onclick = openReviews;
             ownActions.push(okBtn);
         }
         if (s.owner && s.owner !== "human") {
@@ -953,7 +945,7 @@ async function renderProject() {
             };
             if (revision !== renderVersion) return;
             ownActions.push(adoptBtn);
-        } else if (AGENTS.length) {
+        } else if (AGENTS.some(a => !a.revoked && !a.awaitingEnrollment)) {
             const dlg = el(`<button class="iconbtn" title="Let an agent manage this key">${(s.editableBy || []).length ? "Delegation…" : "Delegate…"}</button>`);
             dlg.onclick = () => {
                 view = {
@@ -965,7 +957,8 @@ async function renderProject() {
             };
             ownActions.push(dlg);
         }
-        [ showBtn, copyBtn, editBtn, ...ownActions, favBtn, archBtn, delBtn ].forEach(b => actions.appendChild(b));
+        const normal = [ showBtn, copyBtn, editBtn, ...ownActions, favBtn, archBtn, delBtn ];
+        actions.append(...projectValues.actions(project, s, lookup, catalog, normal));
         scroll.appendChild(card);
     }
     const del = el(`<button class="btn danger" style="margin-top:24px">Delete project</button>`);
@@ -980,15 +973,18 @@ async function renderProject() {
             }, 2800);
             return;
         }
-        await window.vault.deleteProject(project);
+        const reviewed = await projectValues.reviewDelete(project, null, "Delete project");
+        if (!reviewed) return;
+        await window.vault.deleteProject(project, reviewed);
         view = {
             name: "projects"
         };
         render();
         if (revision !== renderVersion) return;
     };
-    scroll.appendChild(del);
+    if (!lookup.environment) scroll.appendChild(del);
     $app.appendChild(scroll);
+    projectValues.focus(scroll);
     if (view.focusKey) {
         const card = [ ...scroll.querySelectorAll(".secret.card") ].find(c => c.dataset.key === view.focusKey);
         view.focusKey = null;
@@ -1463,7 +1459,8 @@ async function renderSettings() {
     scroll.appendChild(shortcutField);
     scroll.appendChild(shortcutNote);
     const atLogin = desktopBox(mac ? "Open at login, locked in the menu bar" : "Open at login, locked in the tray", dp.launchAtLogin, !dp.loginItemSupported);
-    const notifyApprovals = desktopBox("Notify me when an agent's key is waiting for approval", dp.notifyApprovals);
+    const notifyApprovals = desktopBox("Notify me when an agent requests access or adds a key", dp.notifyApprovals);
+    const notifyRemote = desktopBox("Show remote approval requests from paired servers", dp.notifyRemoteApprovals);
     const notifyExpiry = desktopBox("Notify me about keys that expire within 7 days", dp.notifyExpiry);
     scroll.appendChild(el(`<p class="note">Notifications never include key names, because they can appear on the lock screen.</p>`));
     scroll = panel(page, "Updates", {
@@ -1537,7 +1534,7 @@ git config --global commit.gpgsign true`;
     interval.value = String(s.autoSync.intervalSeconds);
     intervalField.appendChild(interval);
     scroll.appendChild(intervalField);
-    scroll.appendChild(el(`<p class="note">Off by default. Uses Git sync configured on this device: pulls and pushes on this interval and a few seconds after each change. It stops and waits for you on conflicts or verification errors, and never accepts conflicts itself.</p>`));
+    scroll.appendChild(el(`<p class="note">Off by default. Pulls on Tailscale notifications and syncs on this interval and a few seconds after each change. It stops and waits for you on conflicts or verification errors, and never accepts conflicts itself.</p>`));
     TOUCH_ID = (await window.vault.state()).touchId || TOUCH_ID;
     if (revision !== renderVersion) return;
     const t = s.touchId || {};
@@ -1572,6 +1569,7 @@ git config --global commit.gpgsign true`;
                 shortcut: shortcut,
                 launchAtLogin: atLogin.checked,
                 notifyApprovals: notifyApprovals.checked,
+                notifyRemoteApprovals: notifyRemote.checked,
                 notifyExpiry: notifyExpiry.checked,
                 sshAgent: sshAgent.checked,
                 checkUpdates: checkUpdates.checked
@@ -1768,6 +1766,13 @@ async function renderAgents() {
     const scroll = el(`<div class="scroll"></div>`);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Agents</h1></div>`));
     scroll.appendChild(el(`<div class="note" style="margin:0 2px 14px">Any AI tool can be enrolled: Claude Code, Codex, Cursor, a script. Each gets its own token and its own scopes. Approve specific projects and folders. Agents can add keys only with the add scope; editing your keys also requires delegation and its matching scope.</div>`));
+    const actions = el('<div class="actionrow"></div>');
+    actions.appendChild(reviewLink());
+    scroll.appendChild(actions);
+    const remote = el('<div class="remote-approvals"></div>');
+    scroll.appendChild(remote);
+    await refreshRemoteApprovals(false, remote);
+    if (revision !== renderVersion) return;
     const list = await window.vault.agents();
     if (revision !== renderVersion) return;
     const allScopes = await window.vault.allScopes();
@@ -1775,14 +1780,16 @@ async function renderAgents() {
     const grants = await window.vault.accessGrants();
     if (revision !== renderVersion) return;
     for (const a of list) {
+        if (a.awaitingEnrollment) continue;
         const card = el(`<div class="secret card">\n      <div class="head"><span class="key">${esc(a.name)}</span><span class="pname">${a.revoked ? "revoked" : "active"}</span></div>\n      <div class="badges">${a.scopes.map(x => `<span class="badge ${x === "reveal" ? "exp-amber" : "perm"}">${esc(x)}</span>`).join("")}${a.allProjects ? `<span class="badge allaccess">all projects</span>` : ""}${a.anyRoot ? `<span class="badge allaccess">any folder</span>` : ""}</div>\n      ${(a.runCommands || []).length ? `<div class="note">Runs with secrets: ${a.runCommands.map(c => `<span class="mono">${esc(c)}</span>`).join(", ")}</div>` : ""}<div class="note"><span class="mono">${esc(a.ref)}</span> · enrolled ${esc((a.enrolledAt || "").slice(0, 10))}${a.lastSeenAt ? ` · last seen ${esc(a.lastSeenAt.slice(0, 16).replace("T", " "))}` : " · never used"}</div>\n      <div class="val" data-tok style="display:none"></div>\n      <div class="actions"></div></div>`);
         const actions = card.querySelector(".actions");
         const tok = card.querySelector("[data-tok]");
+        scopedAccess(card, a, actions);
         // Temporary access the human confirmed when the agent asked: in memory only.
         const mine = grants.filter(g => g.agentId === a.id);
         if (mine.length) {
             const temp = el(`<div class="note"></div>`);
-            temp.textContent = "Temporary access: " + mine.map(g => `${g.scopes.join(", ")} on ${g.project} until ${new Date(g.expiresAt).toLocaleTimeString([], {
+            temp.textContent = "Temporary access: " + mine.map(g => `${g.once ? "Once · " : ""}${g.scopes.join(", ")} on ${g.project} until ${new Date(g.expiresAt).toLocaleTimeString([], {
                 hour: "2-digit",
                 minute: "2-digit"
             })}`).join("; ");
@@ -1854,6 +1861,7 @@ async function renderAgents() {
             };
         };
         [ accessBtn, runBtn, revealScope, reissue, revoke ].forEach(b => actions.appendChild(b));
+        projectValues.agentAccess(actions, a);
         scroll.appendChild(card);
     }
     if (!list.length) scroll.appendChild(el(`<div class="empty"><div class="big">No agents</div><p>Nothing can write to this vault yet.</p></div>`));
@@ -1923,9 +1931,9 @@ async function renderDelegate() {
     const s = all.find(x => x.key === secret) || {
         editableBy: []
     };
-    const agents = await window.vault.agents();
+    const agents = (await window.vault.agents()).filter(a => !a.revoked && !a.awaitingEnrollment);
     if (revision !== renderVersion) return;
-    for (const a of agents.filter(x => !x.revoked)) {
+    for (const a of agents) {
         const on = (s.editableBy || []).includes(a.ref);
         const row = el(`<div class="secret card"><div class="head"><span class="key">${esc(a.name)}</span><span class="pname">${on ? "may edit this key" : "read only"}</span></div><div class="actions"></div></div>`);
         const btn = el(`<button class="iconbtn ${on ? "danger" : ""}">${on ? "Remove" : "Delegate"}</button>`);
@@ -1945,7 +1953,32 @@ const SYNC_STATES = {
     IN_SYNC: {
         label: "In sync",
         tone: "ok",
-        say: "Both machines hold the same records, and everything here has reached the remote."
+        say: "This device is up to date for its projects."
+    },
+    ROTATION_PENDING: {
+        label: "Project transfer pending",
+        tone: "warn",
+        say: "Sync a previous recipient to finish re-encrypting the project."
+    },
+    CONTROL_PENDING: {
+        label: "Access change pending",
+        tone: "warn",
+        say: "A signed access change is waiting for delivery. Press Push."
+    },
+    CONTROL_DISCARDED: {
+        label: "Access change discarded",
+        tone: "bad",
+        say: "Review current access and retry the change, or dismiss the notice."
+    },
+    CONTROL_DELIVERED: {
+        label: "Access change delivered",
+        tone: "bad",
+        say: "An abandoned or discarded access change appeared on the remote. Acknowledge it, review access, and undo it if unwanted."
+    },
+    PAIRING_REQUIRED: {
+        label: "Pairing required",
+        tone: "warn",
+        say: "Compare codes on the two devices and approve the request on an owner device."
     },
     RECORDS_OUT_OF_SYNC: {
         label: "Records differ",
@@ -2023,15 +2056,18 @@ async function renderSync() {
             }
         }
     }));
-    const scroll = el('<div class="scroll"><h1 class="pageh">Encrypted sync</h1><p class="note">Optional. Keeps this vault the same on your own devices through a private Git repository you own. Everything in it is encrypted to your devices and signed by them.</p></div>');
+    const scroll = el('<div class="scroll"><h1 class="pageh">Encrypted sync</h1><p class="note">Sync through a private Git repository. Projects go to every paired device by default. Owners can pair devices and change roles and project access. Agent servers can only sync their assigned projects.</p></div>');
     $app.appendChild(scroll);
     const devices_ = panel(scroll, "Devices");
     devices_.classList.add("stack");
+    let refreshStatus = async () => {};
     const guide = async () => {
-        let me = null;
+        let me = null, identityError = "";
         try {
             me = await window.vault.syncIdentity();
-        } catch {}
+        } catch (e) {
+            identityError = cleanError(e);
+        }
         if (revision !== renderVersion) return;
         devices_.replaceChildren();
         const err = el('<div class="err" role="alert"></div>');
@@ -2047,78 +2083,178 @@ async function renderSync() {
                 announce(err.textContent);
                 button.disabled = false;
                 button.textContent = text;
+                await refreshStatus();
                 return;
             }
             if (revision === renderVersion) await guide();
         };
         if (!me) {
+            if (identityError && !identityError.includes("Initialize sync on this device")) {
+                err.textContent = identityError;
+                devices_.appendChild(err);
+                return;
+            }
             const url = el('<input placeholder="git@github.com:you/vaultos-sync.git" autocomplete="off" spellcheck="false" />');
             const name = el('<input placeholder="MacBook" maxlength="100" />');
             const go = el('<button class="btn primary">Set up sync</button>');
             go.onclick = () => busy(go, "Setting up…", async () => {
                 const made = await window.vault.syncSetup(url.value, name.value);
-                if (!made.joined) await window.vault.syncPush();
-                announce(made.joined ? "This device joined the repository. Add the devices listed." : "Sync is set up on this device.");
+                if (!made.joined && !(await window.vault.syncPush()).delivered) throw new Error("Could not publish setup. Retry Push under Manual tools.");
+                announce(made.joined ? "Verify an existing owner to request pairing." : "This is the first owner device.");
             });
             for (const n of [ el('<p class="note">Create an empty private Git repository that holds nothing else, then enter its address here and on each of your other devices. Git signs in the way it already does on this computer; leave passwords and tokens out of the address.</p>'), labeled("Repository address", url), labeled("Name for this device (others can see it)", name), go, err ]) devices_.appendChild(n);
             return;
         }
-        const mine = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">This device. The others show this code when they ask to add it.</div></div><code class="devcode"></code></div>');
+        const mine = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">This device. Compare this code on the other device.</div></div><code class="devcode"></code></div>');
         mine.querySelector(".name").textContent = me.label;
         mine.querySelector(".devcode").textContent = me.code;
         devices_.appendChild(mine);
-        let waiting = [], known = [];
+        const roleName = role => role === "owner" ? "Owner device" : "Agent server";
+        const rolePicker = () => el('<select><option value="agent-server">Agent server</option><option value="owner">Owner device</option></select>');
+        let waiting = [], known = [], joining = false, open = [];
         try {
-            waiting = (await window.vault.syncPending()).pending;
-            known = (await window.vault.syncDevices()).devices.filter(d => !d.thisDevice);
+            const pending = await window.vault.syncPending();
+            me = await window.vault.syncIdentity();
+            waiting = pending.pending;
+            joining = pending.joining;
+            if (me.role) {
+                mine.querySelector(".name").textContent = me.label + " · " + roleName(me.role);
+                known = (await window.vault.syncDevices()).devices.filter(d => !d.thisDevice);
+                if (waiting.length) open = (await window.vault.syncScopes()).projects.filter(p => p.devices === "all");
+            } else if (pending.awaitingApproval) {
+                devices_.appendChild(el('<p class="note">Waiting for approval. Compare this code on an owner device, then choose Sync now here.</p>'));
+            }
         } catch (e) {
+            waiting = [];
             err.textContent = cleanError(e);
         }
         if (revision !== renderVersion) return;
         for (const d of waiting) {
-            const row = el('<div class="device attn"><div class="grow"><div class="name"></div><div class="note"></div></div><code class="devcode"></code><button class="btn primary sm">Codes match, add it</button></div>');
-            row.querySelector(".name").textContent = `${d.label} is waiting to be added`;
-            row.querySelector(".note").textContent = `Open Settings → Sync on ${d.label} and check that it shows this code for itself. Add it only if they are the same.`;
-            row.querySelector(".devcode").textContent = d.code;
-            const add = row.querySelector("button");
-            add.onclick = () => busy(add, "Adding…", async () => {
-                await human("syncApprove", d.id, d.code);
-                await window.vault.syncPush();
-                // Until the other device has added this one, there may be nothing here to read yet.
-                await window.vault.syncPull(false).catch(() => {});
-                announce(`${d.label} was added. Add this device there too, then choose Sync now on both.`);
+            const row = el('<div class="device attn"><div class="grow"><div class="name"></div><div class="note"></div></div></div>');
+            row.querySelector(".name").textContent = d.label;
+            row.querySelector(".note").textContent = joining
+                ? "Verify one existing owner. Ask its human to compare the code shown here before approving this device."
+                : "An owner can change access on every project and add more owners. Use Agent server for a machine you only want to sync.";
+            const form = el('<div class="pair-form"></div>');
+            const code = el('<input autocomplete="off" spellcheck="false" placeholder="Code from the other device" />');
+            const role = rolePicker();
+            const review = el('<div class="pair-projects"><p class="note">The server will receive the projects below and all new projects by default. Select any to limit to current owners first. Consider keeping Logins private.</p></div>');
+            const checks = open.map(p => {
+                const choice = el('<label class="toggle"><input type="checkbox" /></label>');
+                choice.appendChild(document.createTextNode("Keep private · " + (p.project || p.tag)));
+                review.appendChild(choice);
+                return [choice.querySelector("input"), p.tag];
             });
+            if (joining) role.value = "owner";
+            else {
+                form.appendChild(labeled("Role", role));
+                role.onchange = () => { review.hidden = role.value !== "agent-server"; };
+                if (checks.length) form.appendChild(review);
+            }
+            form.appendChild(labeled("Pairing code shown on " + d.label, code));
+            const add = el('<button class="btn primary sm"></button>');
+            add.textContent = joining ? "Verify owner and request pairing" : "Verify and pair device";
+            add.onclick = () => busy(add, "Verifying…", async () => {
+                const restricted = role.value === "agent-server" ? checks.filter(([box]) => box.checked).map(([,tag]) => tag) : [];
+                if (!joining) await window.vault.syncPull(false);
+                await human("syncApprove", d.id, code.value, role.value, restricted, open.map(p => p.tag));
+                const result = await window.vault.syncPush();
+                if (!result.delivered) throw new Error(result.error || "Could not publish pairing. Retry Push under Manual tools.");
+                announce(joining ? "Request sent. Compare this device’s code on the owner." : "Paired. Sync on the other device.");
+            });
+            form.appendChild(add);
+            row.appendChild(form);
             devices_.appendChild(row);
         }
         for (const d of known) {
-            const row = el('<div class="device"><div class="grow"><div class="name"></div><div class="note">Added to sync</div></div><code class="devcode"></code></div>');
+            const row = el('<div class="device"><div class="grow"><div class="name"></div><div class="note"></div></div><code class="devcode"></code></div>');
             row.querySelector(".name").textContent = d.label;
+            row.querySelector(".note").textContent = roleName(d.role);
             row.querySelector(".devcode").textContent = d.code;
+            if (me.role === "owner") {
+                const select = rolePicker();
+                select.value = d.role;
+                select.setAttribute("aria-label", "Role for " + d.label);
+                const change = el('<button class="btn ghost sm" disabled>Save role</button>');
+                select.onchange = () => { change.disabled = select.value === d.role; };
+                change.onclick = () => busy(change, "Saving…", async () => {
+                    const result = await human("syncRole", d.id, select.value);
+                    if (!result.delivered) throw new Error(result.pending ? `Role change pending delivery: ${result.error || "retry Push under Manual tools."}` : (result.error || "Role change was not delivered."));
+                    announce("Role updated.");
+                });
+                row.append(select, change);
+            }
             devices_.appendChild(row);
         }
-        if (!waiting.length && !known.length) devices_.appendChild(el('<p class="note">No other device yet. On the next one, open Settings → Sync and enter the same repository address. It will appear here to be added.</p>'));
+        if (!waiting.length && !known.length && me.role === "owner") devices_.appendChild(el('<p class="note">No other device yet. On the next one, open Settings → Sync and enter the same repository address. It will appear here to be added.</p>'));
         const state = el('<span class="note" role="status"></span>');
         const now = el('<button class="btn">Sync now</button>');
         now.onclick = () => busy(now, "Syncing…", async () => {
             await window.vault.syncPull(false);
-            await window.vault.syncPush();
-            announce("Synced.");
+            const result = await window.vault.syncPush();
+            if (!result.delivered) throw new Error(result.error || "Could not deliver the push. Check remote status under Manual tools.");
+            announce(result.discardedChanges?.length ? "Records synced. Review discarded access changes." : "Synced.");
         });
         const check = el('<button class="btn ghost">Look for new devices</button>');
         check.onclick = () => busy(check, "Looking…", async () => {});
         const row = el('<div class="btnrow"></div>');
         row.appendChild(now);
         row.appendChild(check);
-        for (const n of [ row, state, err ]) devices_.appendChild(n);
-        window.vault.syncStatus().then(st => {
+        row.appendChild(conflictLink());
+        const notices = el('<div class="stack" role="alert"></div>');
+        for (const n of [ row, state, notices, err ]) devices_.appendChild(n);
+        refreshStatus = async supplied => {
+            let st;
+            try {
+                st = supplied || await window.vault.syncStatus();
+            } catch (e) {
+                state.textContent = cleanError(e);
+                return;
+            }
             const words = {
-                IN_SYNC: "Every device has the same records.",
-                CONFLICTS_PENDING: "Two devices changed the same record. Review it under Manual tools."
+                IN_SYNC: "This device is up to date for its projects.",
+                CONTROL_PENDING: "An access change is waiting for delivery. Choose Sync now.",
+                CONTROL_DISCARDED: "Review discarded access changes below.",
+                CONTROL_DELIVERED: "An abandoned or discarded access change appeared on the remote. Acknowledge it below, review access, and undo it if unwanted.",
+                ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
+                PAIRING_REQUIRED: "Pairing still needs approval.",
+                CONFLICTS_PENDING: st.controlPending && st.detail ? st.detail : "Two devices changed the same item. Choose Review conflicts to continue."
             };
             state.textContent = words[st.state] || `State: ${String(st.state || "unknown").toLowerCase().replaceAll("_", " ")}`;
-        }).catch(e => {
-            state.textContent = cleanError(e);
-        });
+            notices.replaceChildren();
+            for (const change of st.discardedChanges || []) {
+                const target = change.id || change.tag;
+                const device = known.find(d => d.id === target) || waiting.find(d => d.id === target);
+                const name = device ? device.label + " (" + target + ")" : target;
+                const action = { remove: "Device removal", trust: "Device approval", role: "Role change", scope: "Project access change" }[change.kind] || "Access change";
+                const warning = el('<div class="warn-note risk"><p></p></div>');
+                warning.querySelector("p").textContent = change.deliveredOnRemote
+                    ? action + " for " + name + " took effect on the remote and is pinned." + (change.undoCommand ? " Undo it with: " + change.undoCommand + "." : " Review access and undo it if unwanted.")
+                    : change.cancelPending
+                        ? action + " for " + name + " is awaiting delivery of its signed cancellation. Sync and retry cancellation or dismissal."
+                        : action + " for " + name + " was discarded. Review access and retry the change, or dismiss to publish a signed abandonment.";
+                const dismiss = el('<button class="btn ghost sm">' + (change.deliveredOnRemote ? "Acknowledge" : "Dismiss notice") + "</button>");
+                dismiss.onclick = () => busy(dismiss, change.deliveredOnRemote ? "Acknowledging…" : "Dismissing…", async () => {
+                    const result = await human("syncDismiss", target);
+                    if (result?.acknowledged) {
+                        announce(result.undoCommand
+                            ? "Notice acknowledged. Undo the pinned change with: " + result.undoCommand
+                            : "Notice acknowledged.");
+                        return;
+                    }
+                    if (result?.deliveredOnRemote) {
+                        throw new Error(result.error || "The discarded access change took effect on the remote and is pinned. Review access and undo it if unwanted.");
+                    }
+                    if (result?.seenOnRemote || result?.dismissPending || result?.dismissed === false) {
+                        throw new Error(result.error || "Dismissal is pending remote delivery. Sync and retry.");
+                    }
+                    announce("Notice dismissed.");
+                });
+                warning.appendChild(dismiss);
+                notices.appendChild(warning);
+            }
+        };
+        await refreshStatus();
     };
     await guide();
     if (revision !== renderVersion) return;
@@ -2127,10 +2263,18 @@ async function renderSync() {
         try {
             const result = await fn();
             if (revision === renderVersion) output.textContent = JSON.stringify(result, null, 2);
-            announce("Done; the result is below.");
+            if (result?.discarded || result?.discardedChanges?.length) {
+                announce("An access change was discarded. Review access and retry the change.");
+            } else if (result?.pending || result?.delivered === false) {
+                announce("Delivery pending. Check remote status and retry Push.");
+            } else {
+                announce("Done. The result is below.");
+            }
+            if (revision === renderVersion) await refreshStatus(result?.state ? result : null);
         } catch (e) {
             if (revision === renderVersion) output.textContent = e.message;
             announce(e.message);
+            if (revision === renderVersion) await refreshStatus();
         }
     };
     const label = el('<input placeholder="Machine label (public in sync repository)" />');
@@ -2139,8 +2283,9 @@ async function renderSync() {
     const identity = el('<button class="btn ghost">Show public identity</button>');
     identity.onclick = () => run(() => window.vault.syncIdentity());
     const peer = el('<textarea placeholder="Paste verified peer identity JSON" rows="6"></textarea>');
-    const trust = el('<button class="btn ghost">Trust verified peer</button>');
-    trust.onclick = () => run(() => human("syncTrust", JSON.parse(peer.value)));
+    const peerCode = el('<input autocomplete="off" spellcheck="false" />');
+    const trust = el('<button class="btn ghost">Verify code and trust peer</button>');
+    trust.onclick = () => run(() => human("syncTrust", JSON.parse(peer.value), peerCode.value, "agent-server", []));
     const devices = el('<button class="btn ghost">List trusted devices</button>');
     devices.onclick = () => run(() => window.vault.syncDevices());
     const removeId = el('<input placeholder="Device id (16 characters, from the list)" autocomplete="off" spellcheck="false" />');
@@ -2152,8 +2297,6 @@ async function renderSync() {
     push.onclick = () => run(() => window.vault.syncPush());
     const pull = el('<button class="btn">Pull from Git remote</button>');
     pull.onclick = () => run(() => window.vault.syncPull(false));
-    const accept = el('<button class="btn danger outlined">Pull and accept listed conflict winners</button>');
-    accept.onclick = () => run(() => window.vault.syncPull(true));
     const group = title => {
         const body = panel(scroll, title);
         body.classList.add("stack");
@@ -2168,15 +2311,14 @@ async function renderSync() {
     thisMachine.appendChild(labeled("Machine label", label));
     thisMachine.appendChild(machineRow);
     const peers = group("Peers");
-    for (const n of [ labeled("Peer identity", peer), trust ]) peers.appendChild(n);
+    for (const n of [ el('<p class="note">An owner using this manual option adds an agent server with access to all open projects. Use Devices above to choose a role or restrict private projects first.</p>'), labeled("Peer identity", peer), labeled("Code from the other device", peerCode), trust ]) peers.appendChild(n);
     const removal = group("Remove a device");
-    for (const n of [ el('<p class="note">For a lost or retired device, or to confirm a removal made on another device. It stops being a recipient and the next push encrypts every record again. It keeps what it already had, so change any secret that matters.</p>'), devices, labeled("Device to remove", removeId), remove ]) removal.appendChild(n);
+    for (const n of [ el('<p class="note">An owner can remove a lost or retired device after taking it off explicit project lists. Other devices can confirm the signed removal here. The removed device keeps earlier copies, so rotate any secrets it received.</p>'), devices, labeled("Device to remove", removeId), remove ]) removal.appendChild(n);
     const records = group("Move records");
     const moveRow = el('<div class="btnrow halves"></div>');
     moveRow.appendChild(push);
     moveRow.appendChild(pull);
-    const acceptWarn = el('<div class="warn-note risk">Accepting keeps the listed winning versions and overwrites the other copies. An encrypted local backup is made first.</div>');
-    for (const n of [ status, moveRow, el('<p class="note">A remote receipt confirms Git accepted a commit. Other devices must still pull it. Review conflicts before accepting; an encrypted local backup is created before a merge.</p>'), acceptWarn, accept ]) records.appendChild(n);
+    for (const n of [ status, moveRow, el('<p class="note">Other devices must pull a change to receive it. If two devices edited the same item, choose Review conflicts above.</p>') ]) records.appendChild(n);
     scroll.appendChild(output);
 }
 
@@ -2199,7 +2341,8 @@ async function renderHistory() {
     if (!entries.length) scroll.appendChild(el(`<div class="empty"><div class="big">No changes yet</div><p>Edits to projects and keys will show up here.</p></div>`));
     for (const entry of entries) {
         const row = el(`<div class="secret card"><div class="key">${esc(entry.action)} ${esc(entry.key || "")}</div><p class="note">${esc(entry.ts)} · ${esc(agentLabel(entry.actor))}</p></div>`);
-        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project" ].includes(entry.action)) {
+        if (entry.action === "remove_environment") row.querySelector(".key").textContent = "Removed environment · " + entry.project + " / " + entry.ref;
+        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project", "remove_environment" ].includes(entry.action)) {
             const undo = el('<button class="btn ghost sm">Undo</button>');
             undo.onclick = async () => {
                 await window.vault.revert(entry.id);
@@ -2281,16 +2424,20 @@ async function accessPicker(parent, current = {}) {
 }
 
 window.addEventListener("focus", async () => {
+    refreshReviewBadge();
     if (view.name !== "unlock") return;
     const t = (await window.vault.state()).touchId;
     if (t && view.name === "unlock" && (t.ready !== TOUCH_ID.ready || t.enabled !== TOUCH_ID.enabled)) render();
 });
 
+window.vault.onReviewsChanged(() => refreshReviewBadge());
+
 window.vault.onLocked(() => {
     for (const modal of document.querySelectorAll(".modal")) {
         const cancel = modal.querySelector(".btn.ghost");
-        if (cancel) cancel.click(); else modal.remove();
+        if (cancel && !cancel.disabled) cancel.click(); else modal.remove();
     }
+    $app.inert = false;
     AGENTS = [];
     view = {
         name: "unlock"
@@ -2303,6 +2450,8 @@ window.vault.onUnlocked(() => {
 });
 
 window.vault.onCommand(() => runCommand());
+window.vault.onRemoteReview(id => refreshRemoteApprovals(id));
+window.vault.onRemoteUpdate(() => refreshRemoteApprovals(false));
 
 document.addEventListener("keydown", e => {
     const mod = document.documentElement.dataset.platform === "mac" ? e.metaKey : e.ctrlKey;

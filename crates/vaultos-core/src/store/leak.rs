@@ -33,6 +33,9 @@ impl Store {
                     };
                     index.add(&s.value, source("value"));
                     index.add(&s.password, source("password"));
+                    for v in &s.overrides {
+                        index.add(&v.value, source(&format!("environment:{}", v.id)));
+                    }
                     for f in &s.fields {
                         index.add(&f.value, source(&f.id));
                     }
@@ -59,6 +62,11 @@ impl Store {
             };
             let field = match s.field.as_str() {
                 "value" | "password" => s.field.clone(),
+                id if id.starts_with("environment:") => p
+                    .environments()
+                    .iter()
+                    .find(|e| Some(e.id.as_str()) == id.strip_prefix("environment:"))
+                    .map_or_else(|| "override".to_owned(), |e| format!("value ({})", e.name)),
                 id => i
                     .meta
                     .fields

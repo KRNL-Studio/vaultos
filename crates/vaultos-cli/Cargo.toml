@@ -13,16 +13,19 @@ workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-rpassword = "7"
+libc = "0.2"
+# Terminal readiness, suspend-aware clocks and signal handling.
+nix = { version = "0.32", features = ["fs", "signal", "term", "poll", "time"] }
+# Quote-aware splitting only. Never execute a session line in a shell.
+shlex = "2"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
+# Preserve unrelated Codex settings and comments when registering VaultOS.
+toml_edit = "0.25"
 vaultos-client = { path = "../vaultos-client" }
 vaultos-core = { path = "../vaultos-core" }
 vaultos-sync = { path = "../vaultos-sync" }
 zeroize = "1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.32", features = ["signal"] }
 
 [dev-dependencies]
 age = { version = "0.11", default-features = false }

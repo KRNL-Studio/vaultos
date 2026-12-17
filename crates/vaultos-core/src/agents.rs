@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
+mod connection;
+mod environments;
+mod remote;
+pub use connection::{AccessReview, Connection};
+pub use environments::{EnvironmentChange, EnvironmentGrant};
+pub use remote::{DurationGrant, ProjectAccess};
+use std::collections::BTreeMap;
+
 pub const ALL_SCOPES: [&str; 8] = [
     "read",
     "add",
@@ -53,6 +61,15 @@ pub struct Agent {
     /// and optionally its first arguments ("npm test").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_grants: BTreeMap<String, EnvironmentGrant>,
+    /// Local, encrypted requests. These are deliberately separate from projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_access: Option<connection::PendingAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limited: Option<remote::Limited>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_grants: Vec<remote::ProjectGrant>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -102,6 +119,16 @@ pub struct Summary {
     pub all_projects: bool,
     pub any_root: bool,
     pub run_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_grants: BTreeMap<String, EnvironmentGrant>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_enrollment: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_access: Vec<ProjectAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_use: bool,
 }
 
 /// A new or reissued token. It is shown once, to be written to a private file.
@@ -120,7 +147,7 @@ pub struct Wildcards {
 }
 
 /// A requested enrollment. On reissue an omitted field preserves the existing grant.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Enrollment {
     pub name: String,
@@ -129,7 +156,7 @@ pub struct Enrollment {
     pub roots: Option<Selection>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Selection {
     All,
@@ -151,8 +178,33 @@ pub struct EnrollmentPlan {
 }
 
 impl EnrollmentPlan {
+    /// Revalidation of a canonical path may refuse a changed folder, but
+    /// must never substitute a different folder, project or permission.
+    pub(crate) fn check_saved(&self, saved: &Summary) -> Result<()> {
+        if self.existing.as_ref().is_some_and(|a| a.id != saved.id)
+            || self.name != saved.name
+            || self.projects != saved.projects
+            || self.roots != saved.roots
+            || self.scopes != saved.scopes
+            || self.run_commands != saved.run_commands
+            || self.wildcards.all_projects != saved.all_projects
+            || self.wildcards.any_root != saved.any_root
+        {
+            return Err(Error::Conflict(
+                "Agent permissions changed. Review the request again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn reissued(&self) -> bool {
         self.existing.is_some()
+    }
+
+    /// The identity resolved by name while preparing this plan. A second
+    /// lookup accepting IDs could display a different agent.
+    pub fn existing(&self) -> Option<&Agent> {
+        self.existing.as_ref()
     }
 }
 
@@ -185,7 +237,7 @@ fn check_scopes(scopes: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn check_commands(commands: &[String]) -> Result<Vec<String>> {
+pub(crate) fn check_commands(commands: &[String]) -> Result<Vec<String>> {
     if commands.len() > MAX_RUN_COMMANDS {
         return Err(Error::invalid(format!(
             "At most {MAX_RUN_COMMANDS} commands"
@@ -205,6 +257,54 @@ fn check_commands(commands: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+fn grant_roots(data_dir: &Path, roots: &[String]) -> Result<Vec<String>> {
+    if roots.len() > 100 {
+        return Err(Error::invalid("Invalid agent access"));
+    }
+    let data =
+        std::fs::canonicalize(data_dir).map_err(Error::io("cannot resolve the data directory"))?;
+    let mut folders: Vec<String> = Vec::new();
+    for r in roots {
+        let choose = || Error::invalid("Choose an existing absolute folder");
+        let path = Path::new(r);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(choose());
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| choose())?;
+        if canonical.parent().is_none() || data == canonical || data.starts_with(&canonical) {
+            return Err(Error::invalid(
+                "Choose a project folder, not a folder containing the vault",
+            ));
+        }
+        let s = canonical.to_string_lossy().into_owned();
+        if !folders.contains(&s) {
+            folders.push(s);
+        }
+    }
+    Ok(folders)
+}
+
+/// Validate the parts of a grant that need no unlocked state. A batch can
+/// create projects and agents before granting them. Resolve those under the
+/// store lock at execution, which also repeats these checks.
+pub fn validate_grant_options(
+    data_dir: &Path,
+    scopes: Option<&[String]>,
+    roots: Option<&Selection>,
+    commands: Option<&[String]>,
+) -> Result<()> {
+    if let Some(scopes) = scopes {
+        check_scopes(scopes)?;
+    }
+    if let Some(Selection::Only(roots)) = roots {
+        grant_roots(data_dir, roots)?;
+    }
+    if let Some(commands) = commands {
+        check_commands(commands)?;
+    }
+    Ok(())
 }
 
 fn not_found() -> Error {
@@ -236,7 +336,11 @@ impl Store {
             .into_iter()
             .map(|a| Summary {
                 reference: a.reference(),
-                revoked: a.revoked_at.is_some(),
+                awaiting_enrollment: a.awaiting_enrollment(),
+                revoked: a.revoked_at.is_some() || (a.limited() && a.credential_hash().is_none()),
+                project_access: a.project_access(self),
+                credential_expires_at: a.credential_expiry(),
+                one_use: a.one_use(),
                 id: a.id,
                 name: a.name,
                 scopes: a.scopes,
@@ -248,6 +352,7 @@ impl Store {
                 all_projects: a.all_projects,
                 any_root: a.any_root,
                 run_commands: a.run_commands,
+                environment_grants: a.environment_grants,
             })
             .collect())
     }
@@ -264,7 +369,7 @@ impl Store {
     }
 
     /// Resolve project names and IDs before applying a grant or comparing two edits.
-    pub(crate) fn grant_project_ids(&self, projects: &[String]) -> Result<Vec<String>> {
+    pub fn grant_project_ids(&self, projects: &[String]) -> Result<Vec<String>> {
         if projects.len() > 1000 {
             return Err(Error::invalid("Invalid agent access"));
         }
@@ -287,40 +392,25 @@ impl Store {
         projects: &[String],
         roots: &[String],
     ) -> Result<(Vec<String>, Vec<String>)> {
-        if roots.len() > 100 {
-            return Err(Error::invalid("Invalid agent access"));
-        }
         let ids = self.grant_project_ids(projects)?;
-        let data = std::fs::canonicalize(self.data_dir())
-            .map_err(Error::io("cannot resolve the data directory"))?;
-        let mut folders: Vec<String> = Vec::new();
-        for r in roots {
-            let choose = || Error::invalid("Choose an existing absolute folder");
-            let path = Path::new(r);
-            if !path.is_absolute() || !path.is_dir() {
-                return Err(choose());
-            }
-            let canonical = std::fs::canonicalize(path).map_err(|_| choose())?;
-            if canonical.parent().is_none() || data == canonical || data.starts_with(&canonical) {
-                return Err(Error::invalid(
-                    "Choose a project folder, not a folder containing the vault",
-                ));
-            }
-            let s = canonical.to_string_lossy().into_owned();
-            if !folders.contains(&s) {
-                folders.push(s);
-            }
-        }
+        let folders = grant_roots(self.data_dir(), roots)?;
         Ok((ids, folders))
+    }
+
+    /// Enrollment and connection take a name, never an agent selector.
+    pub fn enrollment_agent(&self, name: &str) -> Result<Option<Agent>> {
+        validate::text(name, "agent name", 100, false)?;
+        let all = self.agent_records()?;
+        let name = name.trim().to_lowercase();
+        if all.iter().any(|a| a.id.eq_ignore_ascii_case(&name)) {
+            return Err(Error::invalid("An agent name cannot be another agent's ID"));
+        }
+        Ok(all.into_iter().find(|a| a.name.to_lowercase() == name))
     }
 
     pub fn prepare_enrollment(&self, request: &Enrollment) -> Result<EnrollmentPlan> {
         let name = request.name.trim();
-        validate::text(&request.name, "agent name", 100, false)?;
-        let mut existing = self
-            .agent_records()?
-            .into_iter()
-            .find(|a| a.name.to_lowercase() == name.to_lowercase());
+        let mut existing = self.enrollment_agent(&request.name)?;
         if let Some(agent) = &mut existing {
             // Activity during review does not change what the human is authorizing.
             agent.last_seen_at = None;
@@ -412,12 +502,7 @@ impl Store {
                 .into_iter()
                 .find(|agent| agent.id == issue.id)
                 .ok_or_else(not_found)?;
-            // A folder could have been redirected since the grants were reviewed.
-            if summary.projects != plan.projects || summary.roots != plan.roots {
-                return Err(Error::Conflict(
-                    "Enrollment grants changed; request enrollment again".into(),
-                ));
-            }
+            plan.check_saved(&summary)?;
             let action = if plan.reissued() {
                 "reissue_agent"
             } else {
@@ -440,15 +525,13 @@ impl Store {
         roots: &[String],
         wildcards: Wildcards,
     ) -> Result<Issued> {
-        validate::text(name, "agent name", 100, false)?;
-        let (projects, roots) = self.validate_access(projects, roots)?;
-        let mut all = self.agent_records()?;
-        let lower = name.to_lowercase();
-        if all.iter().any(|a| a.name.to_lowercase() == lower) {
+        if self.enrollment_agent(name)?.is_some() {
             return Err(Error::Conflict(format!(
                 "an agent named \"{name}\" is already enrolled"
             )));
         }
+        let (projects, roots) = self.validate_access(projects, roots)?;
+        let mut all = self.agent_records()?;
         let scopes = match scopes {
             Some(s) => check_scopes(s)?,
             None => DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
@@ -467,6 +550,10 @@ impl Store {
             last_seen_at: None,
             revoked_at: None,
             run_commands: Vec::new(),
+            environment_grants: BTreeMap::new(),
+            pending_access: None,
+            limited: None,
+            project_grants: Vec::new(),
             extra: Map::new(),
         };
         let issued = Issued {
@@ -484,6 +571,14 @@ impl Store {
         let mut all = self.agent_records()?;
         let a = all.iter_mut().find(|a| a.id == id).ok_or_else(not_found)?;
         let r = f(a);
+        // A new desktop connection may be revoked or explicitly reissued,
+        // but cannot acquire unreviewed grants before its token is activated.
+        if a.awaiting_enrollment() {
+            return Err(Error::Conflict(
+                "Review the pending enrollment first".into(),
+            ));
+        }
+        a.refresh_request();
         self.save_agents(&all)?;
         Ok(r)
     }
@@ -497,6 +592,9 @@ impl Store {
     ) -> Result<()> {
         let (projects, roots) = self.validate_access(projects, roots)?;
         self.change_agent(id, |a| {
+            if !wildcards.all_projects {
+                a.environment_grants.retain(|pid, _| projects.contains(pid));
+            }
             a.projects = projects;
             a.roots = roots;
             a.all_projects = wildcards.all_projects;
@@ -506,7 +604,12 @@ impl Store {
 
     pub fn set_agent_scopes(&mut self, id: &str, scopes: &[String]) -> Result<()> {
         let scopes = check_scopes(scopes)?;
-        self.change_agent(id, |a| a.scopes = scopes)
+        self.change_agent(id, |a| {
+            a.scopes = scopes;
+            // An explicit replacement must also remove project-specific
+            // rights which are absent from the new base scope list.
+            a.project_grants.clear();
+        })
     }
 
     /// The commands an agent with the run scope may run with secrets.
@@ -520,6 +623,9 @@ impl Store {
         let token = new_token();
         let hash = token_hash(token.expose());
         self.change_agent(id, |a| {
+            a.pending_access = None;
+            a.limited = None;
+            a.project_grants.clear();
             a.token_hash = hash;
             a.revoked_at = None;
             Issued {
@@ -541,7 +647,12 @@ impl Store {
     }
 
     pub fn revoke_agent(&mut self, id: &str) -> Result<()> {
-        self.change_agent(id, |a| a.revoked_at = Some(now_iso()))
+        self.change_agent(id, |a| {
+            a.pending_access = None;
+            a.revoked_at = Some(now_iso());
+            a.limited = None;
+            a.project_grants.clear();
+        })
     }
 
     /// The active agent holding `token`, comparing hashes in constant time.
@@ -550,11 +661,10 @@ impl Store {
             return Ok(None);
         }
         let h = token_hash(token);
-        Ok(self
-            .agent_records()?
-            .into_iter()
-            .find(|a| ct_eq(a.token_hash.as_bytes(), h.as_bytes()))
-            .filter(|a| a.revoked_at.is_none()))
+        Ok(self.agent_records()?.into_iter().find(|a| {
+            a.credential_hash()
+                .is_some_and(|hash| ct_eq(hash.as_bytes(), h.as_bytes()))
+        }))
     }
 }
 

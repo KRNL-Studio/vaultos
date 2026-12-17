@@ -69,7 +69,7 @@ exists.
 A vault created by VaultOS 0.2 or earlier opens only to be upgraded: the unlock
 screen offers **Upgrade this vault**. The upgrade is one-way and keeps a backup;
 never start it, or run `vaultos upgrade`, unless the human asked. Sync from 0.2
-does not carry over (see the [sync guide](../../../docs/SYNC.md)).
+does not carry over (see the [sync guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/SYNC.md)).
 
 ## Install on Linux
 
@@ -97,8 +97,41 @@ extract `vaultos-headless-<version>-linux-<arch>.tar.gz` and run its
 `./install.sh`. Tools default to `~/.local/bin` (`--prefix` for another absolute
 binary directory). Use the installed absolute `vaultos-mcp` path. The user
 units are initially inactive. Keep the same absolute test data override for
-the installer and clients. The human initializes a new vault before starting
-the owner and can enroll agents after unlocking it.
+the installer and clients.
+
+Have the human run `vaultos server setup --dry-run` and then
+`vaultos server setup` as the service user. Setup checks systemd, linger,
+Git and the Tailscale address, creates or reuses the vault, starts and
+unlocks the user service, offers installed tools and checks health. An
+existing vault needs one password entry and any Secret Key. Creating one
+also needs confirmation. On interruption have the human rerun the command.
+Only consent to stopping a running service after checking supervised jobs.
+Setup collects the owner's code before stopping and restores the service
+before waiting for approval. Finishing pairing can require a second stop.
+Have the human check `vaultos status --json` after a disconnect.
+
+For requested [encrypted sync](operations.md#optional-sync-and-removal)
+use an existing owner's private Git group. The human compares the owner's
+code on the server, then compares the server code on the owner, chooses
+**agent server** and restricts private projects before approving. Every new
+project goes to every device by default. The human checks each local
+access review and types the fresh confirmation code or, inside tmux,
+screen or Zellij, re-enters the password. This is separate from comparing device
+codes. Use `--no-sync` to skip pairing.
+Leave auto-sync, unattended unlock and linger to the human. The service
+user and host administrators can recover an unattended password. Linger
+keeps all of the user's enabled services running after logout. Tool setup
+does not authorize these choices or grant project access.
+
+For expressly authorized automation, see the [noninteractive flags](https://github.com/KRNL-Studio/vaultos/blob/main/docs/LINUX-SERVER.md#noninteractive-setup).
+Use `--non-interactive --password-stdin` only with a trusted local password
+box piping directly to VaultOS. Never handle the password in the agent.
+A pending request prints the server code and exits 2. Resume after owner
+approval. Keep existing credentials and require review before config changes.
+
+Device access covers all environments in a project. Links need both projects
+on that device. Existing agent grants cover Normal only. Update every client
+before using either feature. See [environment access](operations.md#selecting-environments-and-using-links).
 
 The tools from the desktop package can also run independently. Keep
 `vaultosd` next to `vaultos` or on `PATH`. For manual startup with a new vault,
@@ -109,7 +142,8 @@ vaultos init
 vaultos start
 vaultos unlock
 vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
+vaultos connect codex --project "Example App"
+vaultos approve --all   # after checking the displayed agents and projects
 ```
 
 `vaultos add` creates the project and asks for the value at a hidden prompt (or
@@ -119,18 +153,17 @@ every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
 key, to a new 0600 file. The human can manage projects, keys, agents (including
 enrollment and grants) and pending approvals through an unlocked `vaultosd`.
-Each command requires the master password and any Secret Key. With no owner,
+A paired agent server with automatic sync asks an owner desktop to review
+eligible changes. Press Enter for the master password and any required
+Secret Key instead.
+Use `vaultos admin` for several commands with one password and any Secret
+Key. Leave the terminal and access confirmations to the human. With no owner,
 the CLI opens the vault itself. Password rotation still needs exclusive access.
 For a manually started daemon, use `--stop-backend` for that operation, then
 `vaultos start` and `vaultos unlock` again. No agent client starts the daemon.
 A manual `vaultos start` logs to `vaultosd.log` in the data directory.
 
-For a requested systemd service, use `./install.sh --enable-service` in place
-of `vaultos start`. Use `--enable-linger` only if requested for operation without
-a login. The owner starts locked by default. On Linux with user-scoped systemd
-credentials, the human can explicitly opt in to startup unlock on a stopped,
-password-only vault with `vaultos server auto-unlock enable`. Then reload the
-user manager and start the service. After setup, `vaultos status --check` exits
+After setup, `vaultos status --check` exits
 5 for an unlocked owner with sync off and no failure. A halt or sync error
 exits 6 even with automatic sync off. Leave sync off unless the human opts in.
 For password rotation, stop the unit and have the human run `vaultos rotate-password`
@@ -141,7 +174,64 @@ Never enable unattended unlock or its plaintext
 hosting provider can unlock an unattended vault. Keep only agent-project
 secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
 
-## Enroll and configure
+## Connect Claude Code or Codex
+
+Have the human unlock VaultOS and create a project. Use the `vaultos` binary
+next to `vaultos-mcp` and `vaultos-agent`. The human runs one command under
+the account that runs the coding tool. Choose the line for that tool. On a
+paired agent server, the human may approve on their Mac. For local password
+authorization supply `--secret-key-file PATH` if required.
+
+```sh
+vaultos connect claude --project "Example App"
+vaultos connect codex --project "Example App" --project Staging
+```
+
+- Repeat `--project` for each existing name or ID. Omit it to configure the
+  tool without project access. `--name NAME` changes the default agent name
+  (`claude` or `codex`). The tool has one user-level `vaultos` entry.
+- Add `--dry-run` for a preview of assignments, backup paths and requests.
+  No config, credential or grant changes during the preview. A real run
+  backs up each existing config it edits as a private `.vaultos.bak` sibling
+  with a numeric suffix if needed. Backups may contain other credentials.
+- VaultOS saves `<data dir>/agents/NAME.token` privately (0600). Repeating
+  setup reuses it, keeps existing grants and avoids duplicate requests.
+  If a token is missing, revoked or mismatched, have the human review and
+  explicitly reissue it or pick another name. Never copy tokens between agents.
+- From **Projects** or **Settings → Agents**, the human opens **Needs your
+  review**. Under **Agent access requests** they select the intended rows and approve
+  enrollment and projects together. A new desktop token stays inactive until
+  approval. Remote approval can grant enrollment and the displayed projects
+  in one decision. With local password authorization on a server or offline,
+  the password authorizes enrollment. The human reviews `vaultos requests` and uses
+  `vaultos approve ID1 ID2` or `vaultos approve --all`. `vaultos deny ID`
+  declines a request. Review the displayed requests and confirm on `/dev/tty`.
+  With `--password-stdin`, the CLI requires explicit IDs and prints the
+  selection to stderr before applying it. `--all` is interactive only.
+  An agent must never approve its own access.
+- New agents start with `read,inject` and no folders. For persistent file
+  injection, the human also approves the intended folder in **Settings → Agents**
+  or with `vaultos agents grant NAME --roots /absolute/project`. This replaces
+  the folder list. Leave reveal and wildcard permissions off.
+
+Claude Code uses `~/.claude.json` (`mcpServers.vaultos`) and
+`~/.claude/settings.json` (`env`), or both files inside `CLAUDE_CONFIG_DIR`.
+Codex uses `config.toml` under `CODEX_HOME` or `~/.codex`
+(`[mcp_servers.vaultos]` and `[shell_environment_policy.set]`).
+VaultOS preserves symlinks to user-owned config files and folders. The
+resolved file and its folder must have no group or other write access.
+Backups go beside the resolved file. The limit is 64 MiB for `.claude.json`
+and 8 MiB for each other config file.
+The tool receives absolute `VAULTOS_DATA_DIR` and `VAULTOS_AGENT_TOKEN_FILE`
+paths. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. Restart the tool
+and [verify the connection](#verify-connection). The owner must be unlocked.
+
+To populate a project from a file, have the human run
+`vaultos import PROJECT /absolute/project/.env` and confirm the new and
+overwritten names on the terminal. See [human imports](operations.md#human-imports)
+for the dry-run digest and noninteractive options.
+
+## Manual setup for other clients
 
 1. Have the human open and unlock the app, create a test project and disposable
    key, then use **Settings → Agents** to enroll this client. Start with `read`
@@ -164,6 +254,11 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
    CLI saves it directly to `<data dir>/agents/NAME.token` (0600) or an
    absolute `--token-file PATH`. Configure the client for that file and
    skip the manual token save in step 2.
+
+   On a paired agent server, use `vaultos-agent --remote --wait 300 request-enroll NAME --scopes read,inject --projects "Example App"` for
+   [remote review](operations.md#remote-requests). Leave the CLI running to
+   receive the private credential. A timeout cancels enrollment. Do not
+   display the token or enter a password on the human's behalf.
 
    To update existing access the human can run `vaultos agents grant NAME
    --add-project "Example App"` or `--remove-project "Example App"`. Repeat
@@ -215,7 +310,7 @@ Reconnect/restart this client's MCP server, discover its tools, then:
    does not prove agent authentication.
 2. Call `list_projects`, then `list_secrets` for the intended project. Empty lists
    can mean missing grants. Never infer access to another project.
-3. For an authorized smoke test, inject a disposable, human-approved key to a new
+3. Only with an approved folder and an authorized smoke test, inject a disposable, human-approved key to a new
    file inside the approved folder. Example tool arguments (replace placeholders):
 
 ```json

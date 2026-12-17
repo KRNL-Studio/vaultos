@@ -39,6 +39,49 @@ fn value(s: &mut Store, key: &str) -> String {
         .to_owned()
 }
 
+#[test]
+fn env_review_is_names_only_and_rechecks_the_project_and_item_versions() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = new_store(d.path());
+    let project = "Example App";
+    s.set_item(project, &field("EXISTING", "first"), "human")
+        .unwrap();
+    let data =
+        vaultos_core::env::EnvImport::parse(&pw("NEW_KEY=synthetic-one\nEXISTING=synthetic-two\n"))
+            .unwrap();
+    let review = data.preview(&s, project).unwrap();
+    assert_eq!(review.new_keys, ["NEW_KEY"]);
+    assert_eq!(review.overwritten_keys, ["EXISTING"]);
+    assert!(!format!("{data:?}").contains("synthetic-"));
+    let shown = serde_json::to_string(&review).unwrap();
+    assert!(!shown.contains("synthetic-"));
+    assert!(!shown.contains("versions"));
+
+    s.set_item(project, &field("EXISTING", "changed"), "human")
+        .unwrap();
+    assert!(matches!(
+        data.apply(&mut s, &review),
+        Err(Error::Conflict(_))
+    ));
+    assert!(s.find_item(project, "NEW_KEY").unwrap().is_none());
+    assert!(value(&mut s, "EXISTING") == "changed");
+
+    let review = data.preview(&s, project).unwrap();
+    s.set_item(project, &field("NEW_KEY", "added"), "human")
+        .unwrap();
+    assert!(matches!(
+        data.apply(&mut s, &review),
+        Err(Error::Conflict(_))
+    ));
+    assert!(value(&mut s, "NEW_KEY") == "added");
+    assert!(value(&mut s, "EXISTING") == "changed");
+    let review = data.preview(&s, project).unwrap();
+    assert_eq!(review.overwritten_keys, ["NEW_KEY", "EXISTING"]);
+    data.apply(&mut s, &review).unwrap();
+    assert!(value(&mut s, "NEW_KEY") == "synthetic-one");
+    assert!(value(&mut s, "EXISTING") == "synthetic-two");
+}
+
 fn edit_file(dir: &Path, f: impl FnOnce(&mut Value)) {
     let path = dir.join("vault.enc");
     let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -688,4 +731,166 @@ fn rename_is_human_only_and_preserves_project_identity_and_item_versions() {
             .expose()
             == "synthetic-value"
     );
+}
+
+#[test]
+fn pending_review_batch_binds_sealed_versions_and_saves_once() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = new_store(d.path());
+    s.create_project("Second", "human").unwrap();
+    for (project, key) in [("Example App", "A"), ("Second", "B"), ("Second", "C")] {
+        s.set_item(project, &field(key, "synthetic-before"), AGENT)
+            .unwrap();
+    }
+    let list = s.pending_reviews().unwrap();
+    assert!(!serde_json::to_string(&list)
+        .unwrap()
+        .contains("synthetic-before"));
+    assert!(!list[0].replaces_existing);
+    assert_eq!(list[0].modified_by, AGENT);
+    let ids: Vec<_> = list.iter().map(|r| r.id.clone()).collect();
+    s.lock();
+    s.unlock(&pw(PW), None).unwrap();
+    assert_eq!(s.pending_reviews().unwrap()[1].id, ids[1]);
+    // Simulate a different signed version at the same revision and time.
+    let mut replacement = s.sync_records().unwrap().remove(1);
+    replacement.record.value = "synthetic-after".into();
+    s.apply_sync(&vaultos_core::store::SyncChanges {
+        upsert: vec![replacement],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(s.reveal_pending(&ids[1]).is_err());
+    assert!(s.reveal_pending(&ids[0]).unwrap().value.expose() == "synthetic-before");
+    assert!(s
+        .decide_pending(&[ids[0].clone(), ids[0].clone()], true, "test")
+        .is_err());
+    s.set_item("Second", &field("D", "synthetic-late"), AGENT)
+        .unwrap();
+    let count = s.change_count();
+    let done = s.decide_pending(&ids, true, "test").unwrap();
+    assert_eq!(s.change_count(), count + 1);
+    assert_eq!(done.stale, [ids[1].clone()]);
+    assert_eq!(
+        done.decided
+            .iter()
+            .map(|r| r.key.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "C"]
+    );
+    assert_eq!(s.pending_reviews().unwrap().len(), 2);
+    assert!(s
+        .decide_pending(&ids, true, "test")
+        .unwrap()
+        .decided
+        .is_empty());
+    assert_eq!(s.change_count(), count + 1);
+    let ids: Vec<_> = s
+        .pending_reviews()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    s.set_item("Second", &field("D", "synthetic-revision"), AGENT)
+        .unwrap();
+    let count = s.change_count();
+    let done = s.decide_pending(&ids, false, "test").unwrap();
+    assert_eq!(done.stale, [ids[1].clone()]);
+    assert_eq!(done.decided[0].key, "B");
+    assert_eq!(s.change_count(), count + 1);
+    assert_eq!(s.pending_reviews().unwrap()[0].key, "D");
+    assert!(!s
+        .find_item("Second", "B")
+        .unwrap()
+        .unwrap()
+        .trashed_at
+        .is_empty());
+    let entries = s.verify_audit().unwrap().1;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.action == "approve_inject")
+            .count(),
+        2
+    );
+    assert_eq!(
+        entries.iter().filter(|e| e.action == "deny_inject").count(),
+        1
+    );
+}
+
+#[test]
+fn pending_review_holds_delegated_and_previously_approved_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = new_store(d.path());
+    let p = "Example App";
+    s.set_item(p, &field("DELEGATED", "synthetic-original"), "human")
+        .unwrap();
+    s.delegate(p, "DELEGATED", AGENT, true).unwrap();
+    s.set_item(p, &field("OWN", "synthetic-original"), AGENT)
+        .unwrap();
+    s.approve_inject(p, "OWN", true).unwrap();
+    for key in ["DELEGATED", "OWN"] {
+        for v in ["synthetic-first", "synthetic-second"] {
+            assert!(
+                !s.set_item(p, &field(key, v), AGENT)
+                    .unwrap()
+                    .inject_approved
+            );
+        }
+    }
+    let rows = s.pending_reviews().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r.replaces_existing && r.modified_by == AGENT));
+    assert_eq!(rows[0].owner, "human");
+    assert!(s
+        .env_values(p, None, "test", "human")
+        .unwrap()
+        .pairs
+        .is_empty());
+    let ids: Vec<_> = rows.into_iter().map(|r| r.id).collect();
+    let done = s.decide_pending(&ids, false, "test").unwrap();
+    assert_eq!(done.restored, ids);
+    for key in ["DELEGATED", "OWN"] {
+        assert!(value(&mut s, key) == "synthetic-original");
+    }
+    assert_eq!(
+        s.env_values(p, None, "test", "human").unwrap().pairs.len(),
+        2
+    );
+}
+
+#[test]
+fn adoption_and_another_writer_do_not_approve_unseen_agent_values() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = new_store(d.path());
+    let p = "Example App";
+    for key in ["ONE", "TWO"] {
+        s.set_item(p, &field(key, "synthetic-first"), AGENT)
+            .unwrap();
+    }
+    let ids: Vec<_> = s
+        .pending_reviews()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    s.adopt(p, "ONE").unwrap();
+    assert_eq!(s.pending_reviews().unwrap().len(), 2);
+    let mut writer = Store::new(d.path()).unwrap();
+    writer.unlock(&pw(PW), None).unwrap();
+    writer
+        .set_item(p, &field("TWO", "synthetic-second"), AGENT)
+        .unwrap();
+    assert!(s.reveal_pending(&ids[1]).is_err());
+    let out = s.decide_pending(&ids, true, "test").unwrap();
+    assert_eq!(out.stale, ids);
+    assert!(out.decided.is_empty());
+    assert!(s
+        .env_values(p, None, "test", "human")
+        .unwrap()
+        .pairs
+        .is_empty());
 }

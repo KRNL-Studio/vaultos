@@ -101,6 +101,14 @@ v, vaultId, kdf {alg, m, t, p, salt}, secretKey ({id} or null), vaultKey, auditK
 meta, projects [{id, key, meta, items [{id, rev, meta, secret}]}], history
 ```
 
+Once a vault uses project environments or linked keys, C includes
+`"requiresProjectValuesV1":true` then `"requiresProjectValuesV2":true` immediately
+after `v`. The first preview included only V1 and still verifies. The requirement stays
+set even if the data persists only in encrypted history. Older v4 readers
+reject unknown outer fields. The environment catalog is sealed in project
+metadata. Link pointers, source approvals and override IDs are sealed in item
+metadata. Override values are inside the item secret box.
+
 Each box is `{"n", "c"}`. VaultOS writes C followed by `,"mac":"…"` before the closing brace.
 Because the MAC covers C rather than the bytes read, the same values with other whitespace or
 field order still verify. It is verified after VK is unwrapped and before anything else is
@@ -111,13 +119,89 @@ update VaultOS).
 
 ## Audit log
 
-`audit-v4.log` is one JSON entry per line: `seq`, `at`, `actor`, `action`, `detail` (control
-characters replaced, at most 1024 characters), `prev` (hex SHA-256 of the previous line; 64 zeros
-for the first) and `sig`: Ed25519 over `"vaultos/v4/audit"` ‖ 0x00 ‖ vault id ‖ 0x00 ‖ the
+`audit-v4.log` has one JSON entry per line with `seq`, `at`, `actor`, `action`,
+`detail`, `prev` and `sig`. The `prev` field is the hex SHA-256 of the previous
+line, or 64 zeros for the first. The signature uses Ed25519 over `"vaultos/v4/audit"` ‖ 0x00 ‖ vault id ‖ 0x00 ‖ the
 entry's JSON without `sig`. The 32-byte signing seed is random and sealed in the vault
 (`auditSeed`); its public key is in the file in the clear (`auditKey`), so the log can be
 checked without unlocking. The vault metadata keeps the last entry's sequence and hash, so truncating the log or
-rewriting it without the seed is detected when the vault is unlocked. Entries hold no values.
+rewriting it without the seed is detected when the vault is unlocked.
+
+The writer replaces control characters and limits each field to 1024
+characters. For runs, resolutions, injections, imports and some reveals, the
+detail can contain two such fields. A typed header precedes the original local evidence, separated
+by a JSON-escaped U+001F. Earlier writers stripped that character. The
+entire detail is signed. The reader discards the suffix before projecting
+metadata. The writer never inserts secret values, but raw commands, paths and
+diagnostics can contain sensitive text supplied by a caller.
+
+### Owner activity receipts
+
+The optional format 4 sync stream uses separate files in `audit/`. Its absence
+does not invalidate the record manifests. The publisher checks the local chain
+and selects only typed names, actions, actors, outcomes, sequence numbers and
+timestamps. It never forwards an original line or its free-form detail.
+
+* A batch in sequence order has `group` (device-history root), `device`,
+  `vault`, `previous`, `last` and `events`. The two endpoints are
+  `{seq,hash}` checkpoints on the original signed log. The audit key signs
+  `vaultos/v4/audit-projection/1` followed by NUL and the compact JSON in
+  Rust struct order. The signature authenticates the selection of fields.
+  Recipients cannot reconstruct or verify the withheld raw lines.
+* Serialize `{batch,signature}`, pad with spaces to a 256-byte boundary
+  and encrypt with age to the X25519 keys of the owners in the verified
+  membership history. No adaptive compression combines attacker-controlled
+  names and private metadata. Sizes still leak approximate lengths. Store at
+  `audit/DEVICE-FIRST.age` with the first sequence as 16 lowercase hex digits.
+* `audit/DEVICE.json` contains `{head,signature}`. The pinned sync Ed25519
+  key signs `vaultos/v4/sync-audit-head/1` followed by NUL and canonical JSON
+  of `head`. This binds the group, device, vault, audit public key, original
+  checkpoint, revision, publication time, sharing setting, latest checkpoint,
+  secret manifest counter, any restart or retention boundary and the ordered
+  parts. Each part names its first and last sequence, final chain hash,
+  SHA-256 ciphertext digest and the device-history prefix naming its audience.
+  An explicit signed pause suppresses the warning when later secret manifests
+  arrive without a new activity checkpoint.
+  A receiver checks the sync signature against the signed device history,
+  then checks the enclosed audit signature, sequence and links. It compares
+  overlaps and the latest checkpoint with its private receipts. A full window
+  of 384 segments may drop only an old prefix. The signed boundary records
+  the last expired sequence and its membership history. The receiver checks
+  the audience before reporting lost coverage. An owner pins the device-list
+  prefix observed when it accepted each window. Newly claimed ranges and
+  expiries cannot move behind that prefix. An audit-signed resume event
+  identifies a pause. Other unexplained holes are integrity failures.
+* A restart binds the old device-wide checkpoint, a verified local starting
+  checkpoint and a recording time. The receiver verifies the original local
+  sequence and audit signature before mapping each new row to
+  `previous.seq + (local.seq - start.seq)`. Received rows never change their
+  sequence. The owner retains earlier restart mappings when the window rolls.
+  A writer that cannot verify the local log can sign an unavailable status
+  without advancing its sequence.
+* The signed heartbeat’s `activity` object carries `revision`, the checkpoint
+  revision, `latest`, the local sequence before batching, and `failed`.
+  The owner compares the local sequence with the signed window after
+  reversing any restart mapping. Missing progress after an earlier report,
+  a rollback or a failed publication raises an integrity warning. A pending
+  tail counts as incomplete. A peer without activity support can still sync.
+* Before a fetch, the publisher sets aside uncommitted activity files for
+  all devices and restores the committed versions. A leftover segment can
+  complete an older
+  committed checkpoint only if the signed digest matches and the audience
+  is still current. The writer checks the exact header and segment bytes
+  against the Git commit before pinning them. When a pin outlives the
+  checkout’s copy, the sender can restore those exact ciphertexts from
+  the pinned commit and verify their digests before republishing.
+* The owner keeps original ciphertext under `activity-segments/SHA256.age`.
+  `activity-state.enc` seals the certified heads, ranges, digests and
+  verification status with the normal raw XChaCha20-Poly1305 box, using the
+  group root as associated data and the sync index key derivation with
+  purpose `activity`. It also seals the publisher’s own checkpoint, the Git
+  commit, accepted reports and exact acknowledged restart boundaries. The
+  MAC-protected sync index records whether the owner expects an archive.
+  Rollback detection assumes an intact local archive. It cannot establish
+  a tail the receiver never observed or tell whether a compromised writer
+  truthfully recorded a new event.
 
 ## Tokens and local keys
 
@@ -147,28 +231,83 @@ the authenticator data followed by the SHA-256 of the client data. A test in
 with WebCrypto, and python-fido2's relying party server accepted a registration and an
 assertion during development.
 
-## Sync format 3
+## Sync format 4
 
-Each device keeps an age X25519 identity and an Ed25519 seed in the sealed vault metadata, and
-pins the other devices' public keys there. Every record and tombstone in the Git remote is
-age-encrypted to its project's pinned recipients (all by default); the plaintext is canonical JSON. Machine files
-(each device's id, label and public keys), `recipients.txt`, manifests and heartbeats are in the
-clear; machine files are trusted only after their fingerprints are compared out of band.
-Each push signs a manifest (Ed25519 over `"vaultos/v4/sync-manifest/3"` ‖ 0x00 ‖ canonical JSON
-naming every file and its hash) and a heartbeat (`"vaultos/v4/sync-heartbeat"` ‖ 0x00 ‖ …), and
-a pull verifies them against the pins before applying anything. Manifests sign ciphertext
-digests, so the remote learns no hash of a value; an older ciphertext restored from Git
-history is refused (`ROLLBACK`) once a manifest has seen the push that replaced it. The
-remote's host can withhold pushes, but not forge or alter one. The local `sync-index.json` keys
-record hashes with HMAC-SHA256 under HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`), so
-it holds no plain hash of a value. During migration, frozen format 2 manifests retain the old
-`vaultos/v4/sync-manifest` prefix. Format 3 entries include a project tag (SHA-256 of
-`project:<id>`) and the
-controller's last policy-change counter (zero before any policy). The controller must be
-a member. Its signed manifest defines the set, and peer manifests and the MACed index
-witness that policy. A changed set requires fresh age encryption of records and tombstones.
-See `crates/vaultos-sync/src/lib.rs`, `scope.rs` and
-[the sync guide](../SYNC.md).
+Each device keeps an age X25519 identity and an Ed25519 seed inside the
+sealed vault metadata. Sync signatures use Ed25519 over the UTF-8 context
+below, one zero byte and the canonical JSON of the signed object.
+
+| Object | Context |
+| --- | --- |
+| Device history record | `vaultos/v4/sync-devices/4` |
+| Joining device's public request | `vaultos/v4/sync-request/4` |
+| Manifest | `vaultos/v4/sync-manifest/4` |
+| Heartbeat | `vaultos/v4/sync-heartbeat` |
+
+`devices.json` contains signed records with `previous`, `by` and `change`.
+The first predecessor is empty. Each subsequent predecessor is the lowercase
+hex SHA-256 of the preceding canonical record, excluding its signature. The
+first hash identifies the group. A new group starts with one owner. Each
+other record must verify against an owner in the preceding state. A pair
+record binds the device id, label, both public keys and role. Later changes
+can update the role, remove the device or set a project list. The vault pins
+the group and the verified head at enrollment. The local index pins progress.
+
+The pairing code is the first 64 bits of SHA-256 of canonical JSON containing
+`group` and `identity` (id, label, signingPublicKey, agePublicKey), displayed
+as four hexadecimal groups. A migration code uses the first 64 bits of the
+signed initial record's hash. Both require comparison out of band. The
+migration verifies the previous trusted identities, preserves format 3
+controllers as owners and grants all other devices the agent-server role.
+Without controllers only the explicit migrator is an owner. Frozen format 2
+and 3 manifest digests keep their respective signature contexts
+`vaultos/v4/sync-manifest` and `vaultos/v4/sync-manifest/3`.
+
+Records and deletion markers are age files for the project's recipients.
+Manifests sign ciphertext digests, originating pushes, the device history
+head, project scopes and observed counters. The tag is SHA-256 of
+`project:<id>`. The epoch starts at zero and increases per policy change,
+continuing from any format 3 epoch. The `controller` field records the last
+author in format 4. Authority comes from the signed history. A pending rotation
+pins the old entry for each path. A disjoint transfer also binds prior holders
+to their next counters. Before re-encryption, the receiving device verifies
+the encrypted reference against the path and the signed project tag, just
+as it does on pull. A retired writer's entry needs a signed copy from a
+project recipient and a counter within the signed retirement bound.
+See [the sync guide](../SYNC.md#limit-a-server-to-one-project).
+
+A format 4 manifest can require the project-values extension by signing
+`"syncVersion":"4.2"` with the format 4 context. Readers also accept the
+original `"4.1"` preview using the same context. The repository marker and
+device history remain at 4. A reader that cannot process the extension must
+refuse the signed manifest. Writers propagate the requirement from accepted
+manifests. The optional record hash fields are `overrides`, `link`, `shares` and
+`environmentCatalog`. They are omitted on ordinary records. Each environment
+catalog travels as a separate revisioned record with the reserved item ID
+`vaultos-environments-v1`. An alias and its source-side approval travel under
+their respective project recipients. In 4.2 the alias carries just the hex
+SHA-256 of `vaultos/v4/link`, the source project ID, the source item ID and
+a hex-encoded random 16-byte nonce, separated with NUL bytes. The source
+approval holds the nonce and exact destination IDs. This permits checking
+a match without putting the source IDs in destination metadata.
+See [environments and links](../SYNC.md#environments-and-links).
+
+The local `sync-index.json` keys record hashes with HMAC-SHA256 under
+HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`). The MAC over the
+canonical unsigned index uses the separate `vaultos/v4/sync-index/mac`
+context. The optional `valueBases` table contains device-keyed fingerprints
+of the normal component and each override, bound to the whole-record base.
+It uses the same box format under the `vaultos/v4/sync-index/project-values`
+key with the machine ID as associated data. The override HMAC context is
+`vaultos/v4/sync-index/override`. This keeps environment IDs and associations
+out of the cleartext index. For a pending device or scope change, the live index authenticates
+the Git base and branch, the signed transition and, once prepared, the exact
+commit and candidate index MAC. The candidate index takes effect only after
+the fetched remote branch contains that commit. The old pins survive a
+competing push. Heartbeat addresses are public, signed hints. The single-byte
+UDP notification never substitutes for Git verification. See
+`crates/vaultos-sync/src/authority.rs`, `pairing.rs`, `scope.rs`,
+`control.rs`, `lib.rs` and `nudge.rs`.
 
 ## Format v3 (read once, to upgrade)
 

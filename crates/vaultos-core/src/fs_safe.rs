@@ -174,6 +174,28 @@ pub struct StagedWrite {
     installed: bool,
 }
 
+// Only enabled by the sync crate's dev-dependency in debug builds; compiled
+// out of every release build. A probe gets no paths or bytes, is scoped to
+// one test thread, and cannot alter I/O results.
+#[cfg(all(feature = "test-io", debug_assertions))]
+pub mod test_io {
+    use std::cell::Cell;
+    type Probe = fn(&'static str);
+    thread_local! {
+        static PROBE: Cell<Option<Probe>> = const { Cell::new(None) };
+    }
+
+    pub fn observe(probe: Option<Probe>) {
+        PROBE.set(probe);
+    }
+
+    pub fn step(name: &'static str) {
+        if let Some(probe) = PROBE.get() {
+            probe(name);
+        }
+    }
+}
+
 impl StagedWrite {
     const RANDOM_BYTES: usize = 12;
 
@@ -194,6 +216,53 @@ impl StagedWrite {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
+    #[cfg(unix)]
+    fn lock_temporary(file: &File) -> bool {
+        // SAFETY: the borrowed File keeps the descriptor open throughout flock.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// Best-effort cleanup for shared sync folders. Keep a live writer's
+    /// file even if its clock is slow. Refuse links and recheck the inode
+    /// after taking the same advisory lock as the writer.
+    #[cfg(unix)]
+    pub fn prune_temporary(path: &Path, target: &str) {
+        if !path
+            .file_name()
+            .is_some_and(|n| Self::is_temporary_for(n, target))
+        {
+            return;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return;
+        };
+        if !Self::lock_temporary(&file) {
+            return;
+        }
+        let (Ok(held), Ok(Some(named))) =
+            (file.metadata(), regular_file(path, true, MAX_VAULT_BYTES))
+        else {
+            return;
+        };
+        if held.dev() == named.dev()
+            && held.ino() == named.ino()
+            && held.uid() == crate::session::euid()
+            && held.mode() & 0o7777 == 0o600
+            && held
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= 3600)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn new(file: &Path, bytes: &[u8]) -> Result<Self> {
         regular_file(file, true, u64::MAX)?;
         let dir = file.parent().unwrap_or(Path::new("."));
@@ -209,6 +278,12 @@ impl StagedWrite {
         let file_handle = opts
             .open(&tmp)
             .map_err(Error::io("cannot create a temporary file"))?;
+        // Cleanup of old sync temporaries can skip this file while
+        // its writer is alive. Unsupported locks never prevent a save.
+        #[cfg(unix)]
+        Self::lock_temporary(&file_handle);
+        #[cfg(all(feature = "test-io", debug_assertions))]
+        test_io::step("create");
         let mut staged = Self {
             target: file.to_owned(),
             temporary: tmp,
@@ -219,10 +294,14 @@ impl StagedWrite {
             .file
             .write_all(bytes)
             .map_err(Error::io("cannot write the vault"))?;
+        #[cfg(all(feature = "test-io", debug_assertions))]
+        test_io::step("write");
         staged
             .file
             .sync_all()
             .map_err(Error::io("cannot flush the vault to disk"))?;
+        #[cfg(all(feature = "test-io", debug_assertions))]
+        test_io::step("flush");
         Ok(staged)
     }
 
@@ -248,6 +327,8 @@ impl StagedWrite {
         regular_file(&self.target, true, u64::MAX)?;
         fs::rename(&self.temporary, &self.target)
             .map_err(Error::io("cannot replace the vault file"))?;
+        #[cfg(all(feature = "test-io", debug_assertions))]
+        test_io::step("rename");
         self.installed = true;
         sync_dir(self.target.parent().unwrap_or(Path::new("."))).map_err(|e| match e {
             Error::Io { source, .. } => Error::Unconfirmed(source),
@@ -401,6 +482,8 @@ pub fn claim(dir: &Path, name: &str) -> Result<LockFile> {
                     guard,
                 };
                 write!(f, "{pid}").map_err(Error::io("cannot write a lock file"))?;
+                #[cfg(all(feature = "test-io", debug_assertions))]
+                test_io::step("lock");
                 return Ok(lock);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

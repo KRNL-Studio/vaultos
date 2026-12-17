@@ -18,7 +18,8 @@
   "scripts": {
     "start": "cargo run -p vaultos-desktop",
     "test": "node --test test/*.test.js",
-    "test:desktop": "node scripts/test-desktop-ui.mjs && node scripts/test-desktop-service.mjs",
+    "test:desktop": "node scripts/test-desktop-ui.mjs && npm run test:desktop:remote && node scripts/test-desktop-service.mjs",
+    "test:desktop:remote": "cargo test --locked -p vaultos-desktop --features ui-test --test remote_approvals",
     "check": "node scripts/check.mjs && npm test",
     "dist:mac": "node scripts/package-mac.mjs",
     "dist:linux": "node scripts/package-linux.mjs",

@@ -5,6 +5,8 @@
 #[cfg(not(debug_assertions))]
 compile_error!("the ui-test feature is for debug builds only");
 
+mod reviews;
+
 use crate::app::{lock, App};
 use crate::ui;
 use serde_json::{json, Value};
@@ -100,6 +102,11 @@ pub async fn ui_test(
             *lock(&PHASE) = arg.as_str().unwrap_or_default().to_owned();
             Ok(Value::Null)
         }
+        "prepareReviews" | "changePending" | "changeRemote" => {
+            let me = state.inner().clone();
+            crate::app::blocking(move || reviews::fixture(&me, &action)).await??;
+            Ok(Value::Null)
+        }
         "pid" => Ok(json!(std::process::id())),
         "ownerLock" => Ok(std::fs::read_to_string(state.data_dir.join("owner.lock"))
             .map_or(Value::Null, Value::String)),
@@ -137,6 +144,9 @@ pub async fn ui_test(
             let ok = arg["ok"] == json!(true);
             eprintln!("ui-test: {}", arg["report"].as_str().unwrap_or_default());
             state.shut_down().await;
+            if ok {
+                eprintln!("ui-test: complete");
+            }
             std::process::exit(if ok { 0 } else { 1 });
         }
         _ => Err(format!("ui-test: unknown action {action}")),

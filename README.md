@@ -14,13 +14,14 @@ VaultOS is a local desktop vault with an MCP bridge. Organize credentials by pro
 
 - **Fewer secrets in chat.** `inject_secrets` writes approved keys to an approved file; its response contains names and counts, not values. Revealing a value requires a separate, off-by-default permission.
 - **A human controls access.** Enroll and revoke individual agents. Choose their projects, output directories, and scopes. Agents cannot widen their own permissions.
-- **Protect existing credentials.** Human-owned entries require explicit delegation before an agent can edit them. Agent-created credentials start awaiting approval for injection.
+- **Protect existing credentials.** Human-owned entries require explicit delegation before an agent can edit them. Each new key or edit by an agent waits for [your approval](docs/AGENTS.md#review-agent-changes) before injection.
 - **Local by default.** No account, hosted vault service, telemetry, or automatic cloud upload. Desktop password remembering is optional and uses macOS Keychain or the Linux Secret Service, without a plaintext fallback.
 - **Practical daily tools.** A menu bar item, a Quick Access panel (⇧⌘Space) to find and copy a key from any app, search across every project, expiry metadata, short-lived clipboard copies, encrypted PDF export, password rotation, encrypted backups, and guarded undo.
 - **Secrets for programs, not prompts.** `vault://` references with `vaultos read`, `render` and `run` (output masked); a `run` scope so an agent can start an allowed command with secrets it never sees; and `vaultos scan` to catch the vault's values in files, staged changes and Git history.
 - **SSH keys and commit signing.** An opt-in SSH agent serves your Ed25519 keys to ssh and Git, asking for Touch ID before each new program signs, and agents can ask for time-boxed access that you confirm.
 - **A full password manager too.** Logins, API keys, notes, SSH keys, databases, servers and certificates with tags, favorites and custom fields; one-time codes; a password and passphrase generator; a Trash and archive; per-item versions; encrypted attachments; Watchtower for weak, reused, old and expiring secrets with an opt-in breach check; and import from 1Password, Bitwarden and CSV.
-- **Optional encrypted sync.** Use a separate Git repository with age encryption, pinned peer signing identities, tamper checks, and explicit conflict acceptance.
+- **Optional encrypted sync.** [Pair computers and agent servers](docs/SYNC.md) through a private Git repository. Owners control project access. New projects sync to all devices by default. Autosync can receive Tailscale notifications. [Review conflicts](docs/SYNC.md#review-conflicts) to keep either edit or both.
+- **Activity across devices.** Open **Projects → Activity** or use [`vaultos audit`](docs/AGENTS.md#read-activity) to see who used a key, filter by device and verify signed activity. Paired devices share new entries with owners by default. You can pause sharing on each device. Verification lists damaged entries separately from pauses and expired history.
 
 Injection reduces accidental disclosure in tool transcripts. **It does not stop an agent with filesystem or shell access from reading the resulting file.** VaultOS is not an operating-system sandbox or an enterprise access-control service. Read the [threat model](SECURITY.md) before deciding what to store.
 
@@ -36,7 +37,13 @@ The app is a small native program (Rust, with the system's own web view for its 
 
 ### First five minutes
 
-Create an **Example App** project and add a disposable credential. In **Settings → Agents**, enroll your coding tool with `read` and `inject`, select that project, and approve its project folder. Save the one-time token in a private file and follow [MCP setup](docs/AGENTS.md). Ask the agent to inject the chosen key into that folder's `.env`; check the application works without asking it to print the file.
+Create **Example App** and add a disposable credential, or choose **Import .env…** in the project to review new and existing keys. With VaultOS unlocked, run one command from the folder containing the VaultOS tools (on macOS, `/Applications/VaultOS.app/Contents/Helpers`).
+
+```sh
+./vaultos connect claude --project "Example App"   # use codex for Codex
+```
+
+In **Projects → Needs your review → Agent access requests**, check the agent and project, select the request and choose **Approve 1**. Restart the coding tool and ask it to call `whoami` and `list_projects`. VaultOS configured MCP and the agent CLI and saved the token privately. New agents get `read` and `inject`. To write a file, also approve a folder in **Settings → Agents**. See [agent setup](docs/AGENTS.md) for a preview, more projects and headless approval.
 
 Use **Lock** when finished. While the desktop is running, Lock, system sleep, screen lock, or 15 minutes without a privileged desktop action stop the local API and clear the decrypted application state. Closing the window locks the vault the same way. On macOS VaultOS then stays in the menu bar, locked, until you reopen it, unlock Quick Access, or choose **Quit VaultOS**; turn the menu bar item off in **Settings** to quit when the window closes. Optional opt-in settings change this posture: background access with the always-on service ([background access](docs/AGENTS.md#background-access)) keeps agents served after the window closes, until a Lock, screen lock, sleep or idle lock blocks it; a soft lock policy keeps agents served while the Mac is locked; autosync keeps [Git sync](docs/SYNC.md) running in the background, and on Macs with Touch ID **Settings → Touch ID** can unlock the window and confirm reveals, exports, approvals and agent changes with a fingerprint, falling back to the master password. Read [SECURITY.md](SECURITY.md) before enabling them.
 
@@ -46,16 +53,36 @@ The menu bar item shows whether the vault is locked, how many agent records awai
 
 ### Manage a running vault from the CLI
 
-Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. Each command asks for your master password and, if configured, your Secret Key. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
+Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. On a paired agent server with automatic sync, [review changes on your Mac](docs/REMOTE-APPROVALS.md) with Touch ID. Press Enter on the server to use the master password and any required Secret Key instead. Other local administration keeps the password prompt. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
 
 ```sh
 vaultos projects
+vaultos import "Example App" /absolute/project/.env   # confirm the key names on the terminal
 vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
 vaultos keys "Example App"              # metadata only
-vaultos agents grant NAME --add-project "Example App"
+vaultos connect codex --project "Example App"
+vaultos requests
+vaultos approve --all                   # review the agents and projects first
+vaultos agents grant codex --add-project "Another App"   # choose an existing project
 ```
 
-Repeat `--add-project` or `--remove-project` to edit individual grants. `--projects` replaces the entire list. Each change prints the resulting projects. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+`connect` requests additional projects and keeps existing grants. To edit an existing grant, repeat `--add-project` or `--remove-project` for individual projects. `--projects` replaces the entire list. Each change prints the resulting projects.
+
+`import` reads the file once and asks you to confirm the new and overwritten keys. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for noninteractive imports, key management and approvals.
+
+### Environments and shared keys
+
+Choose **New environment…** in a project or run `vaultos env create App dev`.
+Set an override with `vaultos edit App API_KEY --env dev`. A missing override
+falls back to Normal unless you pass `--strict` or protect the environment.
+`prod` starts protected. Existing agent grants cover Normal only. Device
+sharing covers the whole project.
+
+Use **Link key…** or `vaultos link App API_KEY Shared API_KEY` to maintain
+one value across two projects. For a file that follows local and synced
+changes, use `vaultos render config.tmpl -o config.yml --watch` with an
+unlocked owner. See [environments, linked keys and watched files](docs/PROJECT-VALUES.md)
+for access controls and examples.
 
 ### Secrets for programs and SSH
 
@@ -97,12 +124,16 @@ sha256sum -c "$pkg.tar.gz.sha256"
 tar -xzf "$pkg.tar.gz"
 cd "$pkg"
 ./install.sh
+"$HOME/.local/bin/vaultos" server setup
 ```
 
 The installer writes tools to `~/.local/bin` and installs a systemd user unit
-that runs `vaultosd`. Follow the [server guide](docs/LINUX-SERVER.md) to create
-a vault, enroll agents, start at boot, and optionally configure encrypted
-startup credentials and a five-minute health timer. The service starts locked
+that runs `vaultosd`. [Server setup](docs/LINUX-SERVER.md) creates or reuses
+a vault, pairs it as an agent server and offers to connect installed coding
+tools. Use [`vaultos admin`](docs/AGENTS.md#one-password-for-an-admin-session)
+for multiple changes with one password prompt. Widening access requires a
+fresh confirmation code or, in tmux, screen or Zellij, the password again.
+The service starts locked
 by default. **Without a TPM, host root and the hosting provider can unlock an
 unattended vault.** Keep only agent-project secrets there. See the
 [threat model](SECURITY.md#linux-server-unlock).

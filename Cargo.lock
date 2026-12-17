@@ -3225,6 +3225,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -4355,27 +4356,6 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 3.0.9",
-]
-
-[[package]]
-name = "rpassword"
-version = "7.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da316a15f47e3d053de9cb2c439650bd8fa4aaeb9365f2e5f27f492ff73c196"
-dependencies = [
- "libc",
- "rtoolbox",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "rtoolbox"
-version = "0.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5827,6 +5807,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 
@@ -6119,12 +6100,14 @@ version = "0.3.0-preview.5"
 dependencies = [
  "age",
  "clap",
+ "libc",
  "nix",
- "rpassword",
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "vaultos-client",
  "vaultos-core",
  "vaultos-daemon",
@@ -6252,6 +6235,7 @@ name = "vaultos-sync"
 version = "0.3.0-preview.5"
 dependencies = [
  "age",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",

@@ -59,8 +59,9 @@ const tar = execFileSync("tar", [ "--sort=name", "--format=gnu", "--owner=0", "-
     maxBuffer: 512 * 1024 * 1024
 });
 writeFileSync(archive, gzipSync(tar, { level: 9 }));
-budget(path.basename(folder), folder, 28);
-budget(path.basename(archive), archive, 10);
+// Combined desktop and CLI tools with all sync features measure 32.2 MiB unpacked and ~12.7 MiB compressed.
+budget(path.basename(folder), folder, 34);
+budget(path.basename(archive), archive, 13);
 checksum(archive);
 sbom(triple, archive.replace(/\.tar\.gz$/, ".cdx.json"), packages);
 console.log("Built " + archive);

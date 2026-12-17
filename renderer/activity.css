@@ -1,0 +1,35 @@
+/* Activity uses the same surfaces and status colours as Settings. */
+.activity-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.activity-head h1 { margin: 0; }
+.activity [hidden] { display: none; }
+.activity summary { cursor: pointer; color: var(--accent-text); font-size: 12px; padding: 4px 0; }
+.activity-checks { padding: 8px 14px 12px; overflow-wrap: anywhere; }
+.activity-checks summary { color: var(--soft); font-size: 13px; font-weight: 600; }
+.activity-checks[data-state="verified"] summary { color: var(--good-text); }
+.activity-checks[data-state="problem"] summary, .activity .activity-problem { color: var(--warn-text); }
+.activity-checks[data-state="waiting"] summary { color: var(--amber-text); }
+.activity-checks .toggle { margin-top: 6px; padding-top: 10px; border-top: 1px solid var(--divider); }
+.activity-checks ul, .activity-list { list-style: none; }
+.activity-checks li { padding: 6px 0; }
+.activity-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+.activity-fields .field { min-width: 0; margin: 0; }
+.activity-fields input, .activity-fields select { min-width: 0; min-height: 30px; max-width: 100%; }
+.activity-filter details { margin: 6px 0 10px; }
+.activity-filter details[open] summary { margin-bottom: 6px; }
+.activity-filter .err:empty { display: none; }
+.activity-filter .err:not(:empty) { margin-top: 8px; }
+.activity-list li { padding: 12px 14px; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.activity-list li + li { border-top: 1px solid var(--divider); }
+.activity-list li:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+.activity-list .note { margin-top: 3px; }
+.activity-code { font: 11px var(--font-mono); }
+.activity-outcome { flex: none; font-size: 12px; color: var(--soft); }
+.activity-list [data-outcome="success"] .activity-outcome { color: var(--good-text); }
+.activity-list [data-outcome="denied"] .activity-outcome,
+.activity-list [data-outcome="failed"] .activity-outcome { color: var(--warn-text); }
+.activity-list [data-outcome="pending"] .activity-outcome { color: var(--amber-text); }
+.activity-older { margin-top: 12px; width: 100%; }
+.activity-empty { text-align: center; padding: 20px 0; }
+@media (max-width: 460px) {
+  .activity-fields .field:has(input[type="datetime-local"]) { grid-column: 1 / -1; }
+}

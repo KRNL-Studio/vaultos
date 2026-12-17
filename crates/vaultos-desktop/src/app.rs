@@ -10,6 +10,8 @@
 //! still waiting (for its turn, for Touch ID, for another process to hand over the vault)
 //! cannot finish after a later Lock.
 
+mod remote;
+
 use crate::enclave::{self, Unsealed};
 use crate::keyring::{self, Keyring};
 use crate::platform::{self, Clipboard};
@@ -90,6 +92,7 @@ pub struct App {
     pub shortcut_error: Mutex<String>,
     pub ssh_error: Mutex<String>,
     pub pending_command: Mutex<Option<Value>>,
+    pub env_import: Mutex<Option<crate::items::PendingImport>>,
     pub quitting: AtomicBool,
     pub prompting: AtomicUsize,
     pub last_pending: AtomicUsize,
@@ -129,6 +132,7 @@ impl App {
             shortcut_error: Mutex::default(),
             ssh_error: Mutex::default(),
             pending_command: Mutex::default(),
+            env_import: Mutex::default(),
             quitting: AtomicBool::new(false),
             prompting: AtomicUsize::new(0),
             last_pending: AtomicUsize::new(0),
@@ -288,6 +292,37 @@ impl App {
         self.handle().map(|h| h.sync_status())
     }
 
+    /// A halted scheduler only resumes after a successful manual round.
+    /// Never clear a verification or delivery halt just because the UI closed.
+    pub fn resume_after_conflicts(&self) -> Option<String> {
+        let handle = self.handle()?;
+        let status = handle.sync_status();
+        if status["halted"] == true && status["state"] == "CONFLICTS_PENDING" {
+            if let Err(e) = handle.sync_round() {
+                return Some(e.message);
+            }
+        }
+        None
+    }
+
+    pub fn refresh_sync(&self) {
+        if let Some(h) = self.handle() {
+            h.refresh_sync();
+        }
+        if let Some(app) = self.tauri.get() {
+            ui::refresh_tray(app);
+        }
+    }
+
+    pub fn resume_sync(&self) {
+        if let Some(h) = self.handle() {
+            h.resume_sync();
+        }
+        if let Some(app) = self.tauri.get() {
+            ui::refresh_tray(app);
+        }
+    }
+
     pub fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
     }
@@ -296,7 +331,7 @@ impl App {
         lock(&self.last_used).elapsed()
     }
 
-    fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
@@ -327,6 +362,7 @@ impl App {
     }
 
     fn forget_proof(&self) {
+        *lock(&self.env_import) = None;
         let mut p = lock(&self.proof);
         p.last = None;
         p.epoch += 1;
@@ -389,6 +425,9 @@ impl App {
     /// this process keeps the vault open for enrolled agents.
     pub fn lock_window(&self) {
         let _gate = lock(&self.finishing);
+        if let Some(handle) = self.handle() {
+            handle.end_watches();
+        }
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.human.store(false, Ordering::SeqCst);
         if let Some(app) = self.tauri.get() {
@@ -863,7 +902,7 @@ impl App {
     }
 
     /// Shows one Touch ID sheet at a time. `Err` when a Lock happened meanwhile.
-    async fn prompt(self: &Arc<Self>, reason: &str) -> Result<bool, String> {
+    async fn prompt(self: &Arc<Self>, reason: &str, reuse: bool) -> Result<bool, String> {
         if !platform::touch_id_available() {
             return Ok(false);
         }
@@ -872,7 +911,7 @@ impl App {
         if lock(&self.proof).epoch != epoch {
             return Err("Vault is locked".into());
         }
-        if self.fresh() {
+        if reuse && self.fresh() {
             return Ok(true);
         }
         self.prompting.fetch_add(1, Ordering::SeqCst);
@@ -1026,7 +1065,7 @@ impl App {
         if !enabled || self.fresh() {
             return Ok(());
         }
-        if self.prompt(reason).await? {
+        if self.prompt(reason, true).await? {
             return Ok(());
         }
         // An action that already carries the master password is confirmed by it.
@@ -1044,6 +1083,33 @@ impl App {
         let enabled = self
             .with_store(|s| Ok(settings::touch_id(s.settings()?)["humanActions"] == json!(true)))?;
         self.require(enabled, reason, None).await
+    }
+
+    /// A batch is a fresh, single confirmation. Never reuse a previous unlock
+    /// or another action's grace period. The password fallback is verified
+    /// inside the same command that carries the reviewed versions.
+    pub async fn confirm_review(
+        self: &Arc<Self>,
+        reason: &str,
+        password: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(pw) = password {
+            let result = self.confirm_password(Some(pw)).await;
+            return if result["ok"] == true {
+                Ok(())
+            } else {
+                let error = result["error"].as_str().unwrap_or("Try again.");
+                Err(format!("{NEED_PASSWORD}: {error}"))
+            };
+        }
+        let enabled =
+            self.with_store(|s| Ok(settings::touch_id(s.settings()?)["humanActions"] == true))?;
+        if enabled && self.prompt(reason, false).await? {
+            return Ok(());
+        }
+        Err(format!(
+            "{NEED_PASSWORD}: Confirm with the master password to {reason}."
+        ))
     }
 
     /// Checks the master password without changing the vault.

@@ -2,13 +2,18 @@
 //! accepted only from its own window at its own page, so Quick Access cannot reach settings,
 //! agents or sync. Every non-public call needs the human's unlock and resets the idle timer.
 
+#[path = "project_values.rs"]
+mod project_values;
+mod reviews;
+
 use crate::app::{blocking, lock, App};
 use crate::{export, items, keyring, login, platform, prefs, search, settings, ui, update};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
-use vaultos_core::agents::{Wildcards, ALL_SCOPES};
+use vaultos_core::agents::{AccessReview, Wildcards, ALL_SCOPES};
+use vaultos_core::environments::Lookup;
 use vaultos_core::model::HUMAN;
 use vaultos_core::validate::FieldInput;
 use vaultos_core::{Error, Fields, SecretKey, SecretString, Store};
@@ -93,6 +98,7 @@ pub async fn vault(
     let a = Args(args);
     match channel.as_str() {
         "state" => return Ok(app.state()),
+        "remoteApprovals" => return app.remote_approvals().await,
         "providers" => return serde_json::from_str(PROVIDERS).map_err(|e| e.to_string()),
         "init" => return app.create(a.opt_str(0)).await,
         "unlock" => return Ok(app.unlock_password(a.opt_str(0), a.opt_str(1)).await),
@@ -105,7 +111,7 @@ pub async fn vault(
         }
         _ => {}
     }
-    unlocked(&app)?;
+    unlocked(&app, channel != "reviewCount")?;
     let r = main_call(&app, &handle, &channel, &a).await;
     if r.is_ok() && changes(&channel) {
         app.changed();
@@ -122,6 +128,11 @@ fn changes(channel: &str) -> bool {
     !matches!(
         channel,
         "projects"
+            | "environments"
+            | "compareEnvironments"
+            | "trashLinks"
+            | "linkedFrom"
+            | "linkSource"
             | "secrets"
             | "reveal"
             | "copy"
@@ -133,12 +144,24 @@ fn changes(channel: &str) -> bool {
             | "agents"
             | "allScopes"
             | "pending"
+            | "reviewCount"
+            | "revealPending"
+            | "syncConflicts"
+            | "revealConflict"
+            | "syncResolve"
+            | "accessRequests"
+            | "decideRemote"
+            | "previewEnv"
+            | "cancelEnv"
+            | "activity"
+            | "acknowledgeRestart"
             | "history"
             | "chooseFolder"
             | "syncStatus"
             | "syncIdentity"
             | "syncDevices"
             | "syncPending"
+            | "syncScopes"
             | "confirmHuman"
             | "trash"
             | "generate"
@@ -152,6 +175,8 @@ fn changes(channel: &str) -> bool {
             | "secretKeyState"
             | "saveEmergencyKit"
             | "itemHistory"
+            | "previewEnvironmentRemoval"
+            | "previewVersion"
             | "watchtower"
             | "breachCheck"
             | "scanFolder"
@@ -159,11 +184,14 @@ fn changes(channel: &str) -> bool {
     )
 }
 
-fn unlocked(app: &App) -> Result<(), String> {
+fn unlocked(app: &App, touch: bool) -> Result<(), String> {
     if !app.human_unlocked() {
         return Err("Vault is locked".into());
     }
-    app.touch();
+    // A badge refresh triggered by the tray must never extend the idle timer.
+    if touch {
+        app.touch();
+    }
     // Picks up a save another process made (the CLI, another device's sync).
     match app.with_store(|s| s.reload_if_changed()) {
         Ok(_) => Ok(()),
@@ -235,6 +263,7 @@ fn field_input(v: &Value) -> Result<FieldInput, String> {
 fn revealed_json(r: &vaultos_core::store::Revealed) -> Value {
     json!({
         "key": r.key,
+        "origin": r.origin,
         "value": r.value.expose(),
         "password": r.password.expose(),
         "provider": r.provider,
@@ -249,13 +278,14 @@ async fn reveal(
     app: &Arc<App>,
     project: String,
     key: String,
+    lookup: Lookup,
 ) -> Result<vaultos_core::store::Revealed, String> {
-    store(app, move |s| s.reveal(&project, &key, HUMAN)).await
+    store(app, move |s| s.reveal_in(&project, &key, &lookup, HUMAN)).await
 }
 
-async fn copy_value(app: &Arc<App>, project: String, key: String) -> Reply {
+async fn copy_value(app: &Arc<App>, project: String, key: String, lookup: Lookup) -> Reply {
     app.gate("copy a secret value").await?;
-    let r = reveal(app, project, key).await?;
+    let r = reveal(app, project, key, lookup).await?;
     let value = if r.value.expose().is_empty() {
         &r.password
     } else {
@@ -265,7 +295,7 @@ async fn copy_value(app: &Arc<App>, project: String, key: String) -> Reply {
         return Err("This key has no value to copy".into());
     }
     let mode = app.copy_secret(value.expose())?;
-    Ok(json!({ "ok": true, "mode": mode }))
+    Ok(json!({ "ok": true, "mode": mode, "origin": r.origin }))
 }
 
 async fn search_items(app: &Arc<App>, q: &Value) -> Reply {
@@ -298,7 +328,12 @@ async fn sync_call(
 ) -> Reply {
     let sync = sync_for(app)?;
     let me = app.clone();
-    blocking(move || me.with_store(|s| Ok(f(&sync, s)))?.map_err(|e| e.message)).await?
+    blocking(move || {
+        let out = me.with_store(|s| Ok(f(&sync, s)))?;
+        me.refresh_sync();
+        out.map_err(|e| e.message)
+    })
+    .await?
 }
 
 pub fn prefs_state(app: &App) -> Value {
@@ -476,6 +511,10 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             app.lock(true);
             Ok(json!({ "ok": true }))
         }
+        "environments" | "configureEnvironment" | "compareEnvironments" | "linkedFrom"
+        | "previewEnvironmentRemoval" | "removeEnvironment"
+        | "previewVersion" | "restoreVersion"
+        | "linkSource" | "linkSecret" | "renameSecret" | "setAgentEnvironments" => project_values::call(app, channel, a).await,
         "projects" => store(app, |s| s.list_projects())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
@@ -486,38 +525,53 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         }
         "deleteProject" => {
             let id = a.str(0, "project")?;
-            let (id, name) = store(app, move |s| s.delete_project(&id, HUMAN)).await?;
+            let reviewed = a.strings(1, "linked keys")?;
+            let (id, name) = store(app, move |s| {
+                project_values::reviewed_links(s, &id, None, &reviewed)?;
+                s.delete_project(&id, HUMAN)
+            }).await?;
             Ok(json!({ "id": id, "name": name }))
         }
         "secrets" => {
             let p = a.str(0, "project")?;
-            store(app, move |s| s.list_items(&p))
+            let lookup = project_values::lookup(a, 1)?;
+            store(app, move |s| s.list_items_in(&p, &lookup))
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
         "setSecret" => {
             let p = a.str(0, "project")?;
             let fields = item_fields(a.get(1))?;
-            store(app, move |s| s.set_item(&p, &fields, HUMAN))
+            let lookup = project_values::lookup(a, 2)?;
+            store(app, move |s| s.set_item_in(&p, &fields, lookup.environment.as_deref(), HUMAN))
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
         "deleteSecret" => {
             let (p, k) = (a.str(0, "project")?, a.str(1, "key")?);
-            store(app, move |s| s.delete_item(&p, &k, HUMAN)).await?;
+            let lookup = project_values::lookup(a, 2)?;
+            let reviewed = a.strings(3, "linked keys")?;
+            store(app, move |s| {
+                project_values::reviewed_links(s, &p, Some(&k), &reviewed)?;
+                match lookup.environment {
+                    Some(name) => s.clear_override(&p, &k, &name, HUMAN),
+                    None => s.delete_item(&p, &k, HUMAN),
+                }
+            }).await?;
             Ok(json!({ "ok": true }))
         }
         "reveal" => {
             app.gate("reveal a secret value").await?;
-            let r = reveal(app, a.str(0, "project")?, a.str(1, "key")?).await?;
+            let r = reveal(app, a.str(0, "project")?, a.str(1, "key")?, project_values::lookup(a, 2)?).await?;
             Ok(revealed_json(&r))
         }
-        "copy" => copy_value(app, a.str(0, "project")?, a.str(1, "key")?).await,
+        "copy" => copy_value(app, a.str(0, "project")?, a.str(1, "key")?, project_values::lookup(a, 2)?).await,
         "search" => search_items(app, a.get(0)).await,
         "trash" => items::trash(app).await,
         "restoreSecret" => items::restore(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "purgeSecret" => items::purge(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "emptyTrash" => items::empty_trash(app).await,
+        "trashLinks" => store(app, |s| Ok(json!(s.linked_from_trash(HUMAN)?))).await,
+        "purgeSecret" => items::purge(app, Some((a.str(0, "project")?, a.str(1, "key")?)), a.strings(2, "linked keys")?).await,
+        "emptyTrash" => items::purge(app, None, a.strings(0, "linked keys")?).await,
         "generate" => items::generate(a.get(0)),
         "generateSshKey" => items::generate_ssh_key(&a.str(0, "comment")?),
         "browsers" => {
@@ -574,12 +628,13 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             items::remove_attachment(app, p, k, id).await
         }
         "itemHistory" => items::item_history(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "restoreVersion" => items::restore_version(app, a.str(0, "history entry")?).await,
         "watchtower" => items::watchtower(app).await,
         "breachCheck" => items::breach_check(app).await,
         "scanFolder" => items::scan_folder(app, handle).await,
         "saveLeakIndex" => items::save_leak_index(app).await,
         "importFile" => items::import_file(app, handle, a.str(0, "project")?).await,
+        "previewEnv" => items::preview_env(app, handle, a.str(0, "project")?, project_values::lookup(a, 1)?.environment).await,
+        "importEnv" | "cancelEnv" => items::finish_env(app, a.str(0, "import")?, channel == "importEnv").await,
         "getDesktopPrefs" => Ok(prefs_state(app)),
         "checkUpdate" => update::check(handle).await,
         "installUpdate" => {
@@ -620,10 +675,48 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "setSecretKey" => set_secret_key(app, handle, a).await,
         "removeSecretKey" => remove_secret_key(app, a).await,
         "saveEmergencyKit" => save_emergency_kit(app, handle, a).await,
-        "export" => export::export_project(app, handle, a.str(0, "project")?).await,
+        "export" => export::export_project(app, handle, a.str(0, "project")?, project_values::lookup(a, 1)?).await,
         "agents" => store(app, |s| s.list_agents())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "accessRequests" => store(app, |s| s.access_requests())
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "decideRemote" => {
+            let id = a.str(0, "request ID")?;
+            let choice = serde_json::from_value(a.get(1).clone()).map_err(|_| "Invalid approval choice")?;
+            app.decide_remote(id, choice, a.opt_str(2)).await
+        }
+        "revokeProjectAccess" => {
+            let agent = a.str(0, "agent")?;
+            let project = a.str(1, "project")?;
+            let generation = app.generation();
+            app.gate("revoke project access").await?;
+            let me = app.clone();
+            store(app, move |s| {
+                if !me.human_unlocked() || me.generation() != generation {
+                    return Err(Error::Locked);
+                }
+                s.revoke_scoped(&agent, Some(&project))
+            }).await?;
+            Ok(json!({"ok": true}))
+        }
+        "decideAccess" => {
+            let reviews: Vec<AccessReview> = serde_json::from_value(a.get(0).clone())
+                .map_err(|_| "Invalid access requests")?;
+            let approve = a.get(1).as_bool().ok_or("Invalid access decision")?;
+            let generation = app.generation();
+            app.confirm_review("decide agent access requests", a.opt_str(2)).await?;
+            let me = app.clone();
+            store(app, move |s| {
+                if !me.human_unlocked() || me.generation() != generation {
+                    return Err(Error::Locked);
+                }
+                vaultos_sync::approvals::require_review_owner(s)?;
+                s.decide_access(&reviews, approve, "desktop")
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "enrolAgent" => {
             app.gate("enrol an agent").await?;
             let name = a.str(0, "agent name")?;
@@ -670,7 +763,14 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             app.gate("delegate a key to an agent").await?;
             let (p, k, agent) = (a.str(0, "project")?, a.str(1, "key")?, a.str(2, "agent")?);
             let on = a.bool(3);
-            let editors = store(app, move |s| s.delegate(&p, &k, &agent, on)).await?;
+            let editors = store(app, move |s| {
+                if on && !s.list_agents()?.iter().any(|a| {
+                    a.reference == agent && !a.revoked && !a.awaiting_enrollment
+                }) {
+                    return Err(Error::Forbidden("Choose an active agent".into()));
+                }
+                s.delegate(&p, &k, &agent, on)
+            }).await?;
             Ok(json!(editors))
         }
         "adopt" => {
@@ -679,38 +779,25 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             store(app, move |s| s.adopt(&p, &k)).await?;
             Ok(json!({ "ok": true }))
         }
-        "approveInject" => {
-            app.gate("approve keys for .env").await?;
-            let (p, k, on) = (a.str(0, "project")?, a.str(1, "key")?, a.bool(2));
-            Ok(json!(store(app, move |s| s.approve_inject(&p, &k, on)).await?))
+        "pending" | "reviewCount" | "revealPending" | "decidePending"
+        | "syncConflicts" | "revealConflict" | "syncResolve" => reviews::call(app, channel, a).await,
+        "activity" => {
+            let query = serde_json::from_value(a.get(0).clone()).map_err(|_| "Invalid activity filter")?;
+            let page = store(app, move |s| vaultos_sync::activity::read(s, &query)).await?;
+            Ok(json!(page))
         }
-        "approveInjectAll" => {
-            let items: Vec<(String, String)> = a
-                .get(0)
-                .as_array()
-                .filter(|v| v.len() <= 5000)
-                .and_then(|v| {
-                    v.iter()
-                        .map(|i| Some((i["project"].as_str()?.to_owned(), i["key"].as_str()?.to_owned())))
-                        .collect()
-                })
-                .ok_or("Invalid approval list")?;
-            app.gate("approve keys for .env").await?;
-            // One confirmation and one save: every listed key is approved, or none is.
-            let done = store(app, move |s| {
-                s.batch(|s| {
-                    items
-                        .iter()
-                        .map(|(p, k)| s.approve_inject(p, k, true))
-                        .collect::<Result<Vec<bool>, Error>>()
-                })
-            })
-            .await?;
-            Ok(json!(done))
+        "acknowledgeRestart" => {
+            let device = a.str(0, "device")?;
+            let entry = a.get(1).as_u64().ok_or("Choose a restart entry")?;
+            app.gate("acknowledge an activity log restart").await?;
+            sync_call(app, move |sync, store| sync.acknowledge_restart(store, &device, entry)).await
         }
-        "pending" => store(app, |s| s.pending_approvals())
-            .await
-            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "setActivitySharing" => {
+            let enabled = a.get(0).as_bool().ok_or("Choose whether to share activity")?;
+            app.gate("change activity sharing").await?;
+            store(app, move |s| s.set_activity_sharing(enabled)).await?;
+            Ok(json!({ "sharing": enabled }))
+        }
         "history" => {
             let limit = a.get(0).as_u64().unwrap_or(100).clamp(1, 1000) as usize;
             store(app, move |s| s.list_history(limit))
@@ -727,11 +814,14 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             v["autoSync"] = app.sync_status().unwrap_or(Value::Null);
             Ok(v)
         }
-        "syncPush" => sync_call(app, |sync, s| sync.push_remote(s, None)).await,
-        "syncPull" => {
-            let accept = a.bool(0);
-            sync_call(app, move |sync, s| sync.pull_remote(s, accept)).await
+        "syncPush" => {
+            let out = sync_call(app, |sync, s| sync.push_remote(s, None)).await?;
+            if out["delivered"] == true {
+                app.resume_sync();
+            }
+            Ok(out)
         }
+        "syncPull" => sync_call(app, |sync, s| sync.pull_remote(s, false)).await,
         "syncInit" => {
             let label = a.str(0, "machine label")?;
             sync_call(app, move |sync, s| sync.init(s, &label)).await
@@ -749,46 +839,55 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         }
         "syncPending" => {
             sync_call(app, |sync, s| {
+                let _held = sync.try_hold()?;
                 // Offline, the devices already in the checkout are still listed.
                 let _ = sync.fetch();
                 sync.pending(s)
             })
             .await
         }
-        "syncApprove" => {
+        "syncScopes" => sync_call(app, |sync, s| sync.scope_list(s)).await,
+        "syncApprove" | "syncTrust" | "syncRole" => {
+            let role = match a.get(if channel == "syncRole" { 1 } else { 2 }).as_str() {
+                Some("owner") => vaultos_sync::Role::Owner,
+                Some("agent-server") => vaultos_sync::Role::AgentServer,
+                _ => return Err("Choose the role for this sync device".into()),
+            };
+            if channel == "syncRole" {
+                app.gate("change a sync device's role").await?;
+                let id = a.str(0, "device id")?;
+                return sync_call(app, move |sync, s| sync.set_role(s, &id, role)).await;
+            }
             app.gate("add a device to sync").await?;
-            let id = a.str(0, "device id")?;
             let code = a.str(1, "device code")?;
+            let tags = a.strings(3, "project selection")?;
+            let reviewed = a.strings(4, "reviewed projects")?;
+            let identity = (channel == "syncTrust").then(|| a.get(0).clone());
+            let id = match &identity {
+                Some(peer) => peer["id"].as_str().ok_or("Invalid device identity")?.to_owned(),
+                None => a.str(0, "device id")?,
+            };
             sync_call(app, move |sync, s| {
-                let pending = sync.pending(s)?;
-                let label = pending["pending"]
-                    .as_array()
-                    .and_then(|l| l.iter().find(|d| d["id"] == json!(id)))
-                    .and_then(|d| d["label"].as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let trusted = sync.approve(s, &id, &code)?;
-                let _ = s.audit("sync_trust", &format!("{label} ({id})"), HUMAN);
-                Ok(trusted)
+                match &identity {
+                    Some(peer) => sync.trust(s, peer, &code, role),
+                    None if role == vaultos_sync::Role::AgentServer => {
+                        sync.pair_server(s, &id, &code, &reviewed, &tags)
+                    }
+                    None => sync.approve_role(s, &id, &code, role),
+                }
             })
             .await
         }
-        "syncTrust" => {
-            app.gate("trust a sync peer").await?;
-            let identity = a.get(0).clone();
-            sync_call(app, move |sync, s| sync.trust(s, &identity)).await
-        }
         "syncDevices" => sync_call(app, |sync, s| sync.devices(s)).await,
+        "syncDismiss" => {
+            app.gate("dismiss a discarded access change").await?;
+            let target = a.str(0, "device id or project tag")?;
+            sync_call(app, move |sync, s| sync.dismiss_discard(s, &target)).await
+        }
         "syncUntrust" => {
             app.gate("remove a device from sync").await?;
             let id = a.str(0, "device id")?;
-            sync_call(app, move |sync, s| {
-                let removed = sync.untrust_remote(s, &id)?;
-                let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
-                let _ = s.audit("sync_untrust", &detail, HUMAN);
-                Ok(removed)
-            })
-            .await
+            sync_call(app, move |sync, s| sync.untrust_remote(s, &id)).await
         }
         _ => Err("Unknown call".into()),
     }
@@ -827,7 +926,7 @@ pub async fn quick(
         }
         _ => {}
     }
-    unlocked(&app)?;
+    unlocked(&app, true)?;
     match channel.as_str() {
         "confirmHuman" => Ok(app.confirm_password(a.opt_str(0)).await),
         "search" => search_items(&app, a.get(0)).await,
@@ -841,7 +940,7 @@ pub async fn quick(
             let (p, k) = (a.str(0, "project")?, a.str(1, "key")?);
             let field = a.opt_str(2).unwrap_or_else(|| "value".into());
             let r = match field.as_str() {
-                "value" => copy_value(&app, p, k).await?,
+                "value" => copy_value(&app, p, k, Lookup::default()).await?,
                 "username" | "email" => {
                     let item = quick_record(&app, p, k).await?;
                     let text = if field == "username" {

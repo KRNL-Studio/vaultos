@@ -76,12 +76,15 @@ pub(super) async fn request(shared: Arc<Shared>, mut req: Request, pid: Option<i
         None
     };
     shared.touch();
-    let reply = Reply::ok(json!({
+    let mut reply = Reply::ok(json!({
         "socket": name,
         "size": bytes.len(),
         "folder": folder.as_ref().map(scratch::ExecDir::path),
         "heldForApproval": env.held_for_approval,
     }));
+    if !env.origins.is_empty() {
+        reply.body["origins"] = json!(env.origins);
+    }
     tokio::spawn(async move {
         let send = async move {
             let _slot = slot;

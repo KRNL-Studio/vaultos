@@ -190,6 +190,10 @@ input.chk:disabled { opacity: 0.5; cursor: default; }
 .device.attn { border-color: var(--amber-line); background: var(--amber-tint); }
 .device .grow { flex: 1 1 200px; min-width: 0; }
 .device .name { font-weight: 600; }
+.device .pair-form { flex: 1 0 100%; display: grid; gap: 10px; min-width: 0; }
+.device .pair-form > .btn { justify-self: start; }
+.device .pair-projects { overflow-wrap: anywhere; }
+.device .pair-projects .toggle { margin-top: 6px; }
 .devcode { font: 600 13px var(--font-mono); letter-spacing: 0.04em; white-space: nowrap; user-select: all; }
 .manual { margin: 8px 0; }
 .pageh + .note { margin-bottom: 12px; }
@@ -412,3 +416,46 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .slider { display: grid; grid-template-columns: 56px 1fr 28px; align-items: center; gap: 8px; font-size: 13px; }
 .slider input { padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
 .slider b { font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; }
+
+/* Permanent access requests and the names-only .env preview. */
+.access-review { display: flex; align-items: flex-start; gap: 9px; padding: 10px 0; border-top: 1px solid var(--divider); cursor: pointer; }
+.access-review .chk { flex: none; margin-top: 2px; }
+.access-review > span { min-width: 0; overflow-wrap: anywhere; }
+.access-review .note { display: block; white-space: pre-wrap; margin-top: 3px; }
+.access-reviews .navrow { margin-top: 6px; align-items: center; }
+.access-reviews .navrow .iconbtn { margin-right: auto; }
+.modal .env-review { max-height: 100%; overflow: auto; overflow-wrap: anywhere; }
+.env-review .key-groups { max-height: 45vh; overflow: auto; }
+.env-review .mono { white-space: pre-wrap; margin: 4px 0 12px; }
+.env-review .row2 { flex-wrap: wrap; }
+
+/* The labels stay separate from any text supplied by a paired server. */
+.remote-request, .remote-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.remote-request { padding: 10px 0; border-top: 1px solid var(--divider); overflow-wrap: anywhere; }
+.remote-request bdi, .remote-request time, .remote-field bdi { display: block; }
+.remote-request .btn { flex: none; }
+.remote-modal .box { display: flex; flex-direction: column; max-height: 100%; overflow-wrap: anywhere; }
+.remote-modal .card-head { flex: none; }
+.remote-modal .box .card-body { min-height: 0; min-width: 0; gap: 8px; }
+.remote-modal .card-body > :not(.remote-details) { flex: none; }
+.remote-modal time.note, .remote-modal .remote-expiry { font-size: 12px; color: var(--soft); margin: 0; }
+.remote-modal .err:empty { display: none; }
+.remote-overview { display: grid; gap: 6px; }
+.remote-overview .remote-field { display: grid; grid-template-columns: 82px minmax(0, 1fr); padding: 0; border: 0; }
+.remote-overview .remote-field dd { display: flex; align-items: baseline; gap: 3px 6px; flex-wrap: wrap; margin: 0; font-weight: 600; }
+.remote-overview .remote-field dt { padding-top: 1px; }
+.remote-overview .remote-risk { border-radius: 4px; padding: 0 5px; color: var(--warn-text); background: var(--warn-tint); border: 1px solid var(--warn-line); }
+.remote-more { color: var(--soft); font-size: 11px; font-weight: 400; }
+.remote-details { margin: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; border-bottom: 1px solid var(--border); }
+.remote-progress { font-size: 12px; min-height: 18px; color: var(--amber-text); font-weight: 600; }
+.remote-field { padding: 7px 0; border-top: 1px solid var(--divider); }
+.remote-field dt { color: var(--soft); font-size: 12px; }
+.remote-field dd { margin: 2px 0 0; white-space: pre-wrap; }
+.remote-actions .btn { flex: 1 0 auto; }
+@media (max-height: 620px), (max-width: 410px) {
+  .modal.remote-modal { padding: 10px; }
+  .remote-modal .box .card-body, .remote-overview { gap: 4px; }
+  .remote-overview .remote-field { grid-template-columns: 76px minmax(0, 1fr); }
+  .remote-modal .card-head { padding-top: 8px; }
+  .remote-modal .box .card-body { padding: 6px 10px 10px; }
+}

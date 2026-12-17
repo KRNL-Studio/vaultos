@@ -14,9 +14,9 @@
     }).catch(e => {
         throw new Error(typeof e === "string" ? e : e && e.message || "The operation failed. Please retry.");
     });
-    const on = name => fn => {
+    const on = (name, payload = false) => fn => {
         let unlisten = null, stopped = false;
-        current.listen(name, () => fn()).then(u => {
+        current.listen(name, event => payload ? fn(event.payload) : fn()).then(u => {
             if (stopped) u(); else unlisten = u;
         });
         return () => {
@@ -47,10 +47,14 @@
         };
         return;
     }
-    const vault = api("vault", [ "state", "providers", "takeCommand", "search", "getDesktopPrefs", "setDesktopPrefs", "checkUpdate", "installUpdate", "chooseFolder", "setAgentAccess", "copy", "init", "unlock", "unlockTouchId", "upgrade", "confirmHuman", "lock", "projects", "createProject", "deleteProject", "secrets", "setSecret", "deleteSecret", "reveal", "getSettings", "setSettings", "changePassword", "secretKeyState", "setSecretKey", "removeSecretKey", "saveEmergencyKit", "agents", "enrolAgent", "reissueAgent", "revokeAgent", "setAgentScopes", "setAgentRunCommands", "allScopes", "delegate", "adopt", "approveInject", "approveInjectAll", "pending", "history", "revert", "syncStatus", "syncPush", "syncPull", "syncInit", "syncSetup", "syncPending", "syncApprove", "syncIdentity", "syncTrust", "syncDevices", "syncUntrust", "trash", "restoreSecret", "purgeSecret", "emptyTrash", "generate", "generateSshKey", "browsers", "setUpBrowsers", "removeBrowserHelper", "unpairBrowser", "accessGrants", "endAccess", "strength", "otp", "copyOtp", "addAttachment", "saveAttachment", "removeAttachment", "itemHistory", "restoreVersion", "watchtower", "breachCheck", "scanFolder", "saveLeakIndex", "importFile", "quit" ]);
-    vault.exportProject = project => invoke("vault", "export", [ project ]);
+    const vault = api("vault", [ "state", "providers", "takeCommand", "search", "getDesktopPrefs", "setDesktopPrefs", "checkUpdate", "installUpdate", "chooseFolder", "setAgentAccess", "copy", "init", "unlock", "unlockTouchId", "upgrade", "confirmHuman", "lock", "projects", "createProject", "deleteProject", "secrets", "setSecret", "deleteSecret", "reveal", "getSettings", "setSettings", "changePassword", "secretKeyState", "setSecretKey", "removeSecretKey", "saveEmergencyKit", "agents", "enrolAgent", "reissueAgent", "revokeAgent", "setAgentScopes", "setAgentRunCommands", "allScopes", "delegate", "adopt", "pending", "reviewCount", "revealPending", "decidePending", "syncConflicts", "revealConflict", "syncResolve", "accessRequests", "decideAccess", "remoteApprovals", "decideRemote", "revokeProjectAccess", "activity", "acknowledgeRestart", "setActivitySharing", "history", "revert", "syncStatus", "syncPush", "syncDismiss", "syncPull", "syncInit", "syncSetup", "syncPending", "syncScopes", "syncRole", "syncApprove", "syncIdentity", "syncTrust", "syncDevices", "syncUntrust", "trash", "restoreSecret", "purgeSecret", "emptyTrash", "generate", "generateSshKey", "browsers", "setUpBrowsers", "removeBrowserHelper", "unpairBrowser", "accessGrants", "endAccess", "strength", "otp", "copyOtp", "addAttachment", "saveAttachment", "removeAttachment", "itemHistory", "restoreVersion", "watchtower", "breachCheck", "scanFolder", "saveLeakIndex", "importFile", "previewEnv", "importEnv", "cancelEnv", "quit" ]);
+    Object.assign(vault, api("vault", [ "previewEnvironmentRemoval", "removeEnvironment", "previewVersion", "environments", "configureEnvironment", "compareEnvironments", "linkedFrom", "trashLinks", "linkSource", "linkSecret", "renameSecret", "setAgentEnvironments" ]));
+    vault.exportProject = (project, lookup) => invoke("vault", "export", [ project, lookup ]);
+    vault.onRemoteReview = on("vault:remote-review", true);
+    vault.onRemoteUpdate = on("vault:remote-update");
     vault.onLocked = on("vault:locked");
     vault.onUnlocked = on("vault:unlocked");
+    vault.onReviewsChanged = on("vault:reviews-changed");
     vault.onCommand = on("vault:command");
     window.vault = vault;
 })();

@@ -4,11 +4,37 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
+#[path = "vaultos/admin.rs"]
+mod admin;
+#[path = "vaultos/audit.rs"]
+mod audit;
+#[path = "vaultos/authorization.rs"]
+mod authorization;
+#[path = "vaultos/confirmation.rs"]
+mod confirmation;
+#[path = "vaultos/conflicts.rs"]
+mod conflicts;
+#[path = "vaultos/connect.rs"]
+mod connect;
+#[path = "vaultos/environments.rs"]
+mod environments;
+#[path = "vaultos/watch.rs"]
+mod watch;
+use vaultos_cli::project_values;
+use vaultos_core::admin::ProjectValues;
+use vaultos_core::environments::Lookup;
 #[path = "vaultos/health.rs"]
 mod health;
+#[path = "vaultos/pair.rs"]
+mod pair;
+use authorization::Owner as AdminOwner;
+#[path = "vaultos/pending.rs"]
+mod pending;
 #[cfg(target_os = "linux")]
 #[path = "vaultos/server.rs"]
 mod server;
+#[path = "vaultos/session.rs"]
+mod session;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -17,9 +43,10 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
+use vaultos_cli::terminal_output as visible;
 use vaultos_cli::{
-    emit, list, prepare_private_file, read_stdin, say, unsaved_token, write_token, Access, Enroll,
-    Fail, Result,
+    emit, list, prepare_private_file, read_stdin, remote, say, unsaved_token, write_token, Access,
+    Enroll, Fail, Result,
 };
 use vaultos_client::Client;
 use vaultos_core::admin::{Admin, ProjectChange, Request as AdminRequest};
@@ -28,7 +55,8 @@ use vaultos_core::fs_safe::{self, LockFile};
 use vaultos_core::model::HUMAN;
 use vaultos_core::refs::{self, SecretRef};
 use vaultos_core::store::VAULT_FILE;
-use vaultos_core::{Error, Fields, KdfParams, SecretKey, SecretString, Store};
+use vaultos_core::{Error, KdfParams, SecretKey, SecretString, Store};
+use vaultos_sync::Role;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -50,6 +78,10 @@ change the vault directly need it to themselves: quit the desktop app, or pass -
 to stop vaultosd first."
 )]
 struct Cli {
+    #[command(flatten)]
+    remote: remote::Options,
+    #[command(flatten)]
+    values: project_values::Options,
     /// Read the master password from stdin (rotate-password: the new one on the next line)
     #[arg(long, global = true)]
     password_stdin: bool,
@@ -65,6 +97,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage projects, keys and agents with one password until exit, lock or timeout
+    Admin(session::Options),
     /// Create a new vault
     Init {
         /// Also require a new Secret Key, written to this file (mode 0600). Without it the
@@ -106,8 +140,32 @@ enum Command {
     /// Inspect or stop any agent's jobs through the unlocked owner (requires the password)
     #[command(subcommand)]
     Job(vaultos_cli::JobCommand),
+    /// Read and verify activity on this device and the owner's paired devices
+    Audit(audit::Args),
+    /// List or stop live render watches through the unlocked owner
+    #[command(subcommand)]
+    Watch(watch::Command),
     /// List projects
     Projects,
+    /// Manage named environments and compare keys without showing values
+    #[command(subcommand, visible_alias = "environment")]
+    Env(environments::EnvironmentCommand),
+    /// Approve a link to one value in another project, including current matching environments
+    Link {
+        project: String,
+        key: String,
+        source_project: String,
+        source_key: String,
+        /// Replace or review an existing link. Never overwrites a stored value
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Rename a key in place, preserving links
+    Rename {
+        project: String,
+        key: String,
+        name: String,
+    },
     /// List a project's key names and metadata
     Keys { project: String },
     /// Show one item's metadata without revealing its value
@@ -121,9 +179,35 @@ enum Command {
     /// Replace an existing key's value, using the same input as add
     Edit(SetItem),
     /// Move a key to the Trash
-    Remove { project: String, key: String },
-    /// Store every KEY=VALUE from an absolute env file, creating the project if needed
-    Import { project: String, file: PathBuf },
+    Remove {
+        project: String,
+        key: String,
+        /// Confirm after reviewing affected links. With --env remove just the override
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Import an absolute .env file. Shows new and overwritten key names, never values
+    ///
+    /// Confirm the listed changes on the terminal. With --password-stdin, saving
+    /// requires --expect from a reviewed dry run or an exact --overwrite list.
+    Import {
+        project: String,
+        file: PathBuf,
+        /// Preview the keys and get a digest for --expect without saving
+        #[arg(long, conflicts_with = "stop_backend")]
+        dry_run: bool,
+        /// Require exactly these existing keys to be replaced (new keys are also imported)
+        #[arg(
+            long,
+            value_name = "KEY,...",
+            value_delimiter = ',',
+            conflicts_with_all = ["dry_run", "expect"]
+        )]
+        overwrite: Vec<String>,
+        /// Require the exact file and target reviewed in a dry run
+        #[arg(long, value_name = "DIGEST", conflicts_with = "dry_run")]
+        expect: Option<String>,
+    },
     /// Write a project's keys into an absolute file, replacing it
     Inject {
         project: String,
@@ -154,6 +238,8 @@ enum Command {
         template: PathBuf,
         #[arg(short, long, value_name = "PATH")]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        watch: watch::Options,
     },
     /// Look for the vault's values in files, in what is staged for the next commit, or in Git
     /// history, using a saved index of keyed hashes (no values are stored). Exits 1 when it
@@ -213,9 +299,32 @@ enum Command {
     /// Enrolled agents
     #[command(subcommand)]
     Agents(AgentsCommand),
-    /// Agent-added keys waiting for approval before injection
+    /// Connect Claude Code or Codex and request project access
+    Connect(connect::Connect),
+    /// Review remote requests on this paired owner device
     #[command(subcommand)]
-    Pending(PendingCommand),
+    Approvals(ApprovalsCommand),
+    /// List pending agent enrollments and permanent project access requests
+    Requests,
+    /// Approve the specified access requests together, or --all
+    Approve {
+        /// Request IDs from vaultos requests
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Review all pending access requests on the terminal. Cannot be used with --password-stdin
+        #[arg(long)]
+        all: bool,
+    },
+    /// Decline one or more access requests without changing existing grants
+    Deny {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    /// List keys and access requests waiting for review, or decide on keys
+    Pending {
+        #[command(subcommand)]
+        command: Option<pending::Command>,
+    },
     /// The approval relay's token
     #[command(subcommand)]
     Approver(ApproverCommand),
@@ -245,6 +354,9 @@ struct SetItem {
     note: Option<String>,
     #[arg(long)]
     provider: Option<String>,
+    /// In an admin batch, take one further line of stdin for this key
+    #[arg(long)]
+    value_stdin: bool,
     /// Caught so that a value passed by mistake is refused, never echoed.
     #[arg(hide = true, num_args = 0.., allow_hyphen_values = true)]
     extra: Vec<String>,
@@ -304,25 +416,53 @@ enum SyncCommand {
         url: String,
         label: String,
     },
-    /// The devices in the repository this vault does not trust yet, each with its code
+    /// Pair a new device with an owner, comparing codes and reviewing what it will receive
+    Pair(pair::Pair),
+    /// Change an approved device's role (owner devices only)
+    Role {
+        id: String,
+        #[arg(value_parser = pair::role, value_name = "owner|agent-server")]
+        role: Role,
+    },
+    /// List pending requests, or owners to verify on a joining device
     Pending,
-    /// Trust a pending device once its code matches the one that device shows for itself
+    /// Verify a device code and stage approval. Exits 2 until delivered with sync push
     Approve {
         /// The device's id, from `sync pending`
         id: String,
         /// The code that device shows (`sync identity`, or Settings → Sync)
         code: String,
+        #[arg(long, value_parser = pair::role, default_value = "agent-server")]
+        role: Role,
     },
     /// This device's public identity and fingerprint, to compare and trust on the others
     Identity,
     /// Trust another device's identity file (its machines/<id>.json, or `sync identity`
-    /// output) once its fingerprint matches what that device shows
-    Trust { file: PathBuf },
+    /// output) once its fingerprint matches. Exits 2 until delivered with sync push
+    Trust {
+        file: PathBuf,
+        /// Enter the code from the other device, not a code from the repository
+        #[arg(long)]
+        code: String,
+        #[arg(long, value_parser = pair::role, default_value = "agent-server")]
+        role: Role,
+    },
     /// Show or change which devices can read and write a project
     #[command(subcommand)]
     Scope(ScopeCommand),
-    /// Upgrade a verified sync format 2 repository after updating all devices
-    Migrate,
+    /// Upgrade a format 2 or 3 repository, or verify its migration on a peer
+    Migrate {
+        /// Migration code displayed by the owner who started the upgrade
+        #[arg(long)]
+        code: Option<String>,
+        /// Comma-separated device ids or labels of the reviewed owners
+        /// (required with --password-stdin or --non-interactive)
+        #[arg(long, value_delimiter = ',', requires = "code")]
+        owners: Vec<String>,
+        /// Do not prompt for confirmation; requires --owners naming the reviewed owners
+        #[arg(long, requires = "code")]
+        non_interactive: bool,
+    },
     /// The devices this vault trusts, with their ids, and the ones removed from sync
     Devices,
     /// Remove a device from sync (a lost or retired one), or confirm a removal another
@@ -331,6 +471,10 @@ enum SyncCommand {
         /// The device's id, from `sync devices`
         id: String,
     },
+    /// Acknowledge discarded access changes for a device id or project tag
+    Dismiss { target: String },
+    /// Cancel an undelivered pending access change and clean up its staging checkout
+    Cancel,
     /// Fetch, then report one state for the whole; exits 2 unless IN_SYNC
     Status,
     /// Encrypt, commit and push this device's changes; exits 2 unless delivered
@@ -339,6 +483,14 @@ enum SyncCommand {
     Pull,
     /// What a pull would change, by project and key name (never values)
     Plan,
+    /// Fetch and compare conflicting versions without showing secret values
+    Conflicts {
+        /// Print a structured review with its digest and per-item IDs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose versions, confirm the whole set, save and sync
+    Resolve(conflicts::Resolve),
     /// Fetch and merge, resolving concurrent edits by revision (back up first)
     AcceptConflicts,
     /// Ask the running vaultosd to sync now, the way autosync would (this also clears a
@@ -348,7 +500,7 @@ enum SyncCommand {
     Auto {
         #[arg(value_parser = ["on", "off"])]
         state: String,
-        /// Seconds between rounds, 30 to 86400 (default 120)
+        /// Seconds between rounds, 30 to 86400 (default 30)
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(30..=86_400))]
         interval: Option<u64>,
     },
@@ -356,12 +508,14 @@ enum SyncCommand {
 
 #[derive(Debug, Subcommand)]
 enum ScopeCommand {
+    /// List verified project names or opaque tags, membership and pending rotations
+    List,
     /// Show the project's policy in this checkout
     Show { project: String },
     /// Re-encrypt this project's synced files and push the new policy
     Set {
         project: String,
-        /// Comma-separated paired device ids or labels (include this device), or all
+        /// Comma-separated paired device ids or labels, or all
         #[arg(long, value_delimiter = ',', required = true)]
         devices: Vec<String>,
     },
@@ -386,6 +540,9 @@ enum AgentsCommand {
         /// Remove one project by name or ID, keeping the others (repeatable)
         #[arg(long = "remove-project", value_name = "P", conflicts_with_all = ["projects", "all_projects", "no_projects"])]
         remove_projects: Vec<String>,
+        /// Replace the environments granted for one project (repeatable). Include normal to allow fallback
+        #[arg(long, value_name = "PROJECT=normal,dev")]
+        environments: Vec<String>,
         /// Remove every project grant
         #[arg(long, conflicts_with = "projects")]
         no_projects: bool,
@@ -406,23 +563,17 @@ enum AgentsCommand {
 }
 
 #[derive(Debug, Subcommand)]
-enum PendingCommand {
+enum ApprovalsCommand {
+    /// List waiting requests with their verified device and exact changes
     List,
-    /// Approve PROJECT KEY, or --all [--project P]
+    /// Approve by the full ID from approvals list. A command always runs once
     Approve {
-        #[arg(value_name = "PROJECT")]
-        project_name: Option<String>,
-        key: Option<String>,
-        #[arg(long)]
-        all: bool,
-        /// With --all, only this project
-        #[arg(long = "project", value_name = "P", requires = "all")]
-        only: Option<String>,
+        id: String,
+        #[arg(long = "for", default_value = "once", value_parser = ["once","1h","hour","until-revoked"])]
+        choice: String,
     },
-    Deny {
-        project: String,
-        key: String,
-    },
+    /// Deny by the full ID from approvals list
+    Deny { id: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -453,19 +604,15 @@ enum SecretKeyCommand {
 }
 
 struct Ctx {
+    remote: remote::Options,
+    lookup: Lookup,
     data_dir: PathBuf,
     password_stdin: bool,
     secret_key_file: Option<PathBuf>,
+    // Only a follower spans repeated owner connections. Keep its credentials
+    // in memory for this command, still authenticating each fresh read.
+    follow_key: Option<std::sync::OnceLock<Option<SecretKey>>>,
     stop_backend: bool,
-}
-
-enum AdminOwner {
-    Direct(LockFile),
-    Running {
-        client: Client,
-        secret_key: bool,
-        desktop_enrollment: bool,
-    },
 }
 
 /// A vault this process has to itself, unlocked.
@@ -483,9 +630,7 @@ impl Drop for Open {
 }
 
 fn prompt(label: &str) -> Result<SecretString> {
-    rpassword::prompt_password(label)
-        .map(SecretString::new)
-        .map_err(|_| Fail::new("cannot read the password from the terminal"))
+    session::secret(label)
 }
 
 /// Writes a new Secret Key to a file that must not exist yet, so a key belonging to another
@@ -648,6 +793,17 @@ impl Ctx {
     }
 
     fn read_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
+        let Some(cache) = &self.follow_key else {
+            return self.load_secret_key(required);
+        };
+        if let Some(key) = cache.get() {
+            return Ok(key.clone());
+        }
+        let key = self.load_secret_key(required)?;
+        Ok(cache.get_or_init(|| key).clone())
+    }
+
+    fn load_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
         if let Some(file) = &self.secret_key_file {
             let bytes = zeroize::Zeroizing::new(fs_safe::read_regular(file, 256)?);
             let text = std::str::from_utf8(&bytes)
@@ -704,102 +860,94 @@ impl Ctx {
     }
 
     fn open(&self) -> Result<Open> {
-        let store = self.store()?;
-        let owner = self.own()?;
-        self.unlock_owned(store, owner, None)
+        self.open_with_password(None)
     }
 
-    /// Decide once, before sending any credentials or changes. Never replay a
-    /// request locally if the owner disconnects or refuses it.
-    fn admin_owner(&self) -> Result<AdminOwner> {
-        fs_safe::private_dir(&self.data_dir)?;
-        if self.stop_backend {
-            return Ok(AdminOwner::Direct(self.own()?));
-        }
-        match fs_safe::claim(&self.data_dir, "owner.lock") {
-            Ok(lock) => Ok(AdminOwner::Direct(lock)),
-            Err(Error::Busy) => {
-                let client = self.owner_client();
-                let info = client.owner("GET", "/human/admin", None)?;
-                Ok(AdminOwner::Running {
-                    client,
-                    secret_key: info["secretKeyRequired"] == true,
-                    desktop_enrollment: info["desktopEnrollment"] == true,
-                })
-            }
-            Err(e) => Err(e.into()),
-        }
+    fn open_with_password(&self, password: Option<SecretString>) -> Result<Open> {
+        let store = self.store()?;
+        let owner = self.own()?;
+        let mut open = self.unlock_owned(store, owner, password)?;
+        let _ = open.store.purge_expired_trash(HUMAN);
+        Ok(open)
     }
 
     fn admin(&self, command: Admin) -> Result<()> {
-        emit(&self.execute(self.admin_owner()?, None, || Ok(command))?)
+        let mut auth = self.authorize(self.admin_owner()?, None)?;
+        emit(&auth.send(command)?)
     }
 
-    fn execute(
+    fn with_admin(
         &self,
         owner: AdminOwner,
         password: Option<SecretString>,
-        build: impl FnOnce() -> Result<Admin>,
+        operation: impl FnOnce(&mut dyn FnMut(Admin) -> Result<Value>) -> Result<Value>,
     ) -> Result<Value> {
-        match owner {
-            AdminOwner::Direct(lock) => {
-                let mut open = self.unlock_owned(self.store()?, lock, password)?;
-                Ok(build()?.execute(&mut open.store)?)
-            }
-            AdminOwner::Running {
-                client, secret_key, ..
-            } => {
-                let password = match password {
-                    Some(p) => p,
-                    None => self.passwords(1, false)?.remove(0),
-                };
-                let request = AdminRequest {
-                    password,
-                    secret_key: self
-                        .read_secret_key(secret_key)?
-                        .map(|k| k.display())
-                        .unwrap_or_default(),
-                    command: build()?,
-                };
-                let mut body = json!(request);
-                let reply = client.owner("POST", "/human/admin", Some(&body));
-                vaultos_core::secret::scrub_json(&mut body);
-                Ok(reply?)
-            }
-        }
+        let mut auth = self.authorize(owner, password)?;
+        operation(&mut |command| auth.send(command))
     }
 
-    fn set_item(&self, item: SetItem, edit: bool) -> Result<()> {
-        let SetItem {
-            project,
-            key,
-            note,
-            provider,
-            extra,
-        } = item;
-        if !extra.is_empty() {
-            return Err(Fail::usage(
-                "The value is read from stdin or a hidden prompt; never pass it as an argument",
+    fn approvals(&self, cmd: ApprovalsCommand) -> Result<()> {
+        let owner = self.admin_owner()?;
+        if matches!(owner, AdminOwner::Direct(_)) {
+            return Err(Fail::new(
+                "Remote approvals require a running, unlocked owner device",
             ));
         }
-        let (password, value) = self.add_input()?;
-        emit(&self.execute(self.admin_owner()?, password, || {
-            let value = match value {
-                Some(v) => v,
-                None => prompt("Value: ")?,
-            };
-            if value.is_empty() {
-                return Err(Fail::usage("No value was received"));
+        let (id, choice) = match cmd {
+            ApprovalsCommand::List => {
+                return emit(&self.with_admin(owner, None, |send| send(Admin::RemoteApprovals))?)
             }
-            Ok(Admin::Set {
-                project,
-                key,
-                value,
-                note,
-                provider,
-                edit,
-            })
+            ApprovalsCommand::Approve { id, choice } => (
+                id,
+                if choice == "1h" {
+                    "hour".to_owned()
+                } else {
+                    choice
+                },
+            ),
+            ApprovalsCommand::Deny { id } => (id, "deny".to_owned()),
+        };
+        emit(&self.with_admin(owner, None, |send| {
+            let reviews = send(Admin::RemoteApprovals)?;
+            let review = reviews
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["id"] == id))
+                .ok_or_else(|| {
+                    Fail::new("No waiting request with that ID. Run vaultos approvals list.")
+                })?;
+            if review["access"] != true && !matches!(choice.as_str(), "once" | "deny") {
+                return Err(Fail::usage("An admin command can only be approved once"));
+            }
+            let question =
+                if review["description"]["command"] == "approve-requests" && choice == "once" {
+                    "Grant all listed access until revoked?".to_owned()
+                } else {
+                    format!("Send this decision ({choice})?")
+                };
+            self.confirm_review(review, &question)?;
+            send(Admin::DecideRemote { id, choice })
         })?)
+    }
+
+    /// Callers must check the explicit selection before a noninteractive review.
+    /// Keep both the interactive question and its answer on the controlling
+    /// terminal, even when a parent redirects stdin, stdout or stderr.
+    fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
+        let details = serde_json::to_string_pretty(details)
+            .map_err(|_| Fail::new("Cannot encode the review"))?;
+        self.confirm_summary(&visible::json(&details), question)
+    }
+
+    fn confirm_summary(&self, details: &str, question: &str) -> Result<()> {
+        let display_error = |_| Fail::new("Cannot display the review");
+        if self.password_stdin {
+            return writeln!(std::io::stderr().lock(), "{details}").map_err(display_error);
+        }
+        let answer = session::choice(&format!("{details}\n{question} [y/N] "))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(Fail::new("Canceled. Nothing changed."));
+        }
+        Ok(())
     }
 
     fn unlock_owned(
@@ -814,8 +962,6 @@ impl Ctx {
         };
         let secret_key = self.secret_key(&store)?;
         store.unlock(&password, secret_key.as_ref())?;
-        // A human unlock: what has been in the Trash for 30 days goes, as in the app.
-        let _ = store.purge_expired_trash(vaultos_core::model::HUMAN);
         Ok(Open {
             store,
             password,
@@ -896,19 +1042,36 @@ impl Ctx {
         let store = self.store()?;
         let password = self.passwords(1, false)?.remove(0);
         let secret_key = self.secret_key(&store)?;
+        emit(&Self::unlock_client(
+            &client,
+            None,
+            &password,
+            secret_key.as_ref(),
+        )?)
+    }
+
+    fn unlock_client(
+        client: &Client,
+        session: Option<&vaultos_core::session::Session>,
+        password: &SecretString,
+        key: Option<&SecretKey>,
+    ) -> Result<Value> {
         let mut body = json!({ "password": password.expose() });
-        if let Some(k) = &secret_key {
+        if let Some(k) = key {
             body["secretKey"] = json!(k.display().expose());
         }
-        let reply = client.owner("POST", "/unlock", Some(&body));
-        if let Some(o) = body.as_object_mut() {
-            for v in o.values_mut() {
-                if let Value::String(s) = v {
-                    zeroize::Zeroize::zeroize(s);
-                }
-            }
-        }
-        emit(&reply?)
+        let reply = match session {
+            Some(current) => client.owner_if_current(
+                current,
+                "POST",
+                "/unlock",
+                Some(&body),
+                Duration::from_secs(30),
+            ),
+            None => client.owner("POST", "/unlock", Some(&body)),
+        };
+        vaultos_core::secret::scrub_json(&mut body);
+        Ok(reply?)
     }
 
     fn owner_route(&self, route: &str) -> Result<()> {
@@ -1028,7 +1191,12 @@ impl Ctx {
         for (name, bytes) in index.into_iter().chain(log) {
             fs_safe::atomic_write(&target.join(name), &bytes)?;
         }
-        say("Encrypted vault, audit log and sync index backed up. Restoring needs the password and Secret Key; agent tokens and machine credentials were not copied.")
+        let skipped = vaultos_sync::activity::backup(dir, target)?;
+        if skipped > 0 {
+            eprintln!("The activity backup is incomplete. Skipped {skipped} damaged or unreadable activity segments.");
+            return say("Encrypted vault, audit log, sync index and available activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.");
+        }
+        say("Encrypted vault, audit log, sync index and received activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.")
     }
 
     fn rotate_password(&self) -> Result<()> {
@@ -1076,132 +1244,6 @@ impl Ctx {
     }
 }
 
-/// An omitted dimension keeps the current grant. Resolve it only under the store lock.
-fn selection(values: &[String], all: bool, none: bool, usage: &str) -> Result<Option<Selection>> {
-    match (all, !values.is_empty() || none) {
-        (true, true) => Err(Fail::usage(usage)),
-        (true, false) => Ok(Some(Selection::All)),
-        (false, true) => Ok(Some(Selection::Only(list(values)))),
-        (false, false) => Ok(None),
-    }
-}
-
-fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
-    match cmd {
-        AgentsCommand::List => ctx.admin(Admin::Agents),
-        AgentsCommand::Enroll(enroll) => enroll_agent(ctx, enroll),
-        AgentsCommand::Grant {
-            name,
-            scopes,
-            access,
-            add_projects,
-            remove_projects,
-            no_projects,
-            no_roots,
-            run_commands,
-            no_run_commands,
-        } => {
-            let scopes = scopes.map(|s| list(&[s]));
-            let projects = if add_projects.is_empty() && remove_projects.is_empty() {
-                selection(
-                    &access.projects,
-                    access.all_projects,
-                    no_projects,
-                    "Use either --all-projects or --projects/--no-projects",
-                )?
-                .map(ProjectChange::Replace)
-            } else {
-                Some(ProjectChange::Edit {
-                    add: add_projects,
-                    remove: remove_projects,
-                })
-            };
-            let roots = selection(
-                &access.roots,
-                access.any_root,
-                no_roots,
-                "Use either --any-root or --roots/--no-roots",
-            )?;
-            let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
-            if projects.is_none() && roots.is_none() && scopes.is_none() && commands.is_none() {
-                return Err(Fail::usage(
-                    "Specify --scopes, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
-                ));
-            }
-            ctx.admin(Admin::Grant {
-                name,
-                scopes,
-                projects,
-                roots,
-                commands,
-            })
-        }
-        AgentsCommand::Revoke { name } => ctx.admin(Admin::Revoke { name }),
-    }
-}
-
-fn enroll_agent(ctx: &Ctx, enroll: Enroll) -> Result<()> {
-    let (request, file) = enroll.prepare(&ctx.data_dir)?;
-    let owner = ctx.admin_owner()?;
-    if let AdminOwner::Running {
-        client,
-        desktop_enrollment: true,
-        ..
-    } = &owner
-    {
-        return vaultos_cli::enroll_live(client, &request, &file);
-    }
-    let reply = ctx.execute(owner, None, || Ok(Admin::Enroll(request)))?;
-    let (token, mut out) = Client::take_enrollment(reply)?;
-    write_token(&file, &token).map_err(unsaved_token)?;
-    let reissued = out
-        .as_object_mut()
-        .and_then(|obj| obj.shift_remove("reissued"))
-        .ok_or_else(|| Fail::new("The enrollment summary is incomplete"))?;
-    out["tokenFile"] = json!(file);
-    out["reissued"] = reissued;
-    emit(&out)
-}
-
-fn pending(ctx: &Ctx, cmd: PendingCommand) -> Result<()> {
-    let usage = "usage: vaultos pending approve PROJECT KEY | --all [--project P]";
-    ctx.admin(match cmd {
-        PendingCommand::List => Admin::Pending,
-        PendingCommand::Approve {
-            all: true, only, ..
-        } => Admin::ApproveAll { project: only },
-        PendingCommand::Approve {
-            project_name: Some(project),
-            key: Some(key),
-            ..
-        } => Admin::Approve { project, key },
-        PendingCommand::Approve { .. } => return Err(Fail::usage(usage)),
-        PendingCommand::Deny { project, key } => Admin::Deny { project, key },
-    })
-}
-
-fn approver(ctx: &Ctx, cmd: ApproverCommand) -> Result<()> {
-    if let ApproverCommand::Set { token_file } = &cmd {
-        prepare_private_file(token_file, "--token-file")?;
-    }
-    let mut open = ctx.open()?;
-    let store = &mut open.store;
-    match cmd {
-        ApproverCommand::Set { token_file } => {
-            // Written after the save, so the file never holds a token the vault does not know.
-            let token = store.issue_approver_token()?;
-            write_token(&token_file, &token).map_err(unsaved_token)?;
-            emit(&json!({ "approverConfigured": true, "tokenFile": token_file }))
-        }
-        ApproverCommand::Clear => {
-            emit(&json!({ "approverConfigured": store.set_approver_hash(None)? }))
-        }
-        ApproverCommand::Status => {
-            emit(&json!({ "approverConfigured": store.approver_configured()? }))
-        }
-    }
-}
-
 fn secret_key(ctx: &Ctx, cmd: SecretKeyCommand) -> Result<()> {
     let mut open = ctx.open()?;
     let Open {
@@ -1245,6 +1287,23 @@ fn secret_key(ctx: &Ctx, cmd: SecretKeyCommand) -> Result<()> {
     }
 }
 
+fn set_auto_sync(store: &mut Store, enabled: bool, interval: Option<u64>) -> Result<Value> {
+    let mut auto = store
+        .settings()?
+        .get("autoSync")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    auto.insert("enabled".into(), json!(enabled));
+    if let Some(i) = interval {
+        auto.insert("intervalSeconds".into(), json!(i));
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("autoSync".into(), Value::Object(auto.clone()));
+    store.update_settings(patch, HUMAN)?;
+    Ok(json!({ "ok": true, "autoSync": auto }))
+}
+
 fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
     let exit = |ok: bool| if ok { Ok(()) } else { Err(Fail::quiet(2)) };
     if let SyncCommand::Now = cmd {
@@ -1253,7 +1312,17 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         return exit(reply["ok"] == json!(true));
     }
     let repo = vaultos_sync::default_repo(&ctx.data_dir)?;
-    let mut open = ctx.open()?;
+    let mut open = if matches!(cmd, SyncCommand::Conflicts { .. } | SyncCommand::Resolve(_)) {
+        // A review, even one that is later canceled, must not clear the Trash.
+        ctx.unlock_owned(ctx.store()?, ctx.own()?, None)?
+    } else if matches!(cmd, SyncCommand::Pair(_)) && ctx.password_stdin {
+        // Leave any subsequent interactive answers for the pairing prompts.
+        let password = pair::password_line()?;
+        ctx.open_with_password(Some(password))?
+    } else {
+        ctx.open()?
+    };
+    let password = (!ctx.password_stdin).then_some(&open.password);
     let store = &mut open.store;
     let engine = vaultos_sync::Sync::new(&ctx.data_dir, &repo);
     match cmd {
@@ -1272,33 +1341,86 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             let _ = engine.fetch();
             emit(&engine.pending(store)?)
         }
-        SyncCommand::Approve { id, code } => {
-            let trusted = engine.approve(store, &id, &code)?;
-            let _ = store.audit("sync_trust", &id, HUMAN);
-            emit(&trusted)
+        SyncCommand::Pair(args) => {
+            let out = pair::run(&engine, store, args, password)?;
+            emit(&out)?;
+            exit(out["delivered"] == true)
         }
-        SyncCommand::Trust { file } => {
+        SyncCommand::Role { id, role } => {
+            if let (Some(password), Role::Owner) = (password, role) {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"promoteDevice": id, "role": role}))?;
+            }
+            let out = engine.set_role(store, &id, role)?;
+            emit(&out)?;
+            exit(out["delivered"] == true)
+        }
+        SyncCommand::Approve { id, code, role } => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"approveDevice": id, "role": role}))?;
+            }
+            let approval = engine.approve_role(store, &id, &code, role)?;
+            emit(&approval)?;
+            exit(approval["delivered"] == true)
+        }
+        SyncCommand::Trust { file, code, role } => {
             let bytes = fs_safe::read_regular(&file, 16 * 1024)?;
             let identity: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Fail::new("The identity file is not JSON"))?;
-            let trusted = engine.trust(store, &identity)?;
-            let detail = format!(
-                "{} ({})",
-                identity["label"].as_str().unwrap_or_default(),
-                trusted["id"].as_str().unwrap_or_default()
-            );
-            let _ = store.audit("sync_trust", &detail, HUMAN);
-            emit(&trusted)
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"trustDevice": identity["id"], "role": role}))?;
+            }
+            let approval = engine.trust(store, &identity, &code, role)?;
+            emit(&approval)?;
+            exit(approval["delivered"] == true)
         }
+        SyncCommand::Scope(ScopeCommand::List) => emit(&engine.scope_list(store)?),
         SyncCommand::Scope(ScopeCommand::Show { project }) => {
             emit(&engine.scope_show(store, &project)?)
         }
         SyncCommand::Scope(ScopeCommand::Set { project, devices }) => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"shareProject": project, "devices": devices}))?;
+            }
             let pushed = engine.scope_set(store, &project, &devices)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
         }
-        SyncCommand::Migrate => {
+        SyncCommand::Migrate {
+            code: Some(code),
+            owners,
+            non_interactive,
+        } => {
+            let noninteractive = non_interactive || ctx.password_stdin;
+            let result = engine.confirm_migration_with_review(store, &code, |review| {
+                if !owners.is_empty() {
+                    if let Err(err) = review.verify_owners(&owners) {
+                        let _ = writeln!(std::io::stderr().lock(), "{}", review.summary());
+                        return Err(err);
+                    }
+                }
+                if noninteractive {
+                    let _ = writeln!(std::io::stderr().lock(), "{}", review.summary());
+                    if owners.is_empty() {
+                        return Err(vaultos_sync::SyncError::new(
+                            "ERROR",
+                            "Nothing confirmed. Supply --owners ID,... naming the reviewed owners.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                ctx.confirm_summary(
+                    review.summary(),
+                    "Accept these migration roles and project counts?",
+                )
+                .map_err(|e| vaultos_sync::SyncError::new("ERROR", e.message))
+            })?;
+            emit(&result)
+        }
+        SyncCommand::Migrate { code: None, .. } => {
             let pushed = engine.migrate(store)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
@@ -1306,9 +1428,18 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         SyncCommand::Devices => emit(&engine.devices(store)?),
         SyncCommand::Untrust { id } => {
             let removed = engine.untrust_remote(store, &id)?;
-            let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
-            let _ = store.audit("sync_untrust", &detail, HUMAN);
-            emit(&removed)
+            emit(&removed)?;
+            exit(removed["removed"] == true && removed["delivered"] == true)
+        }
+        SyncCommand::Dismiss { target } => {
+            let out = engine.dismiss_discard(store, &target)?;
+            emit(&out)?;
+            exit(out["dismissed"].is_string() || out["acknowledged"] == true)
+        }
+        SyncCommand::Cancel => {
+            let out = engine.cancel_control(store)?;
+            emit(&out)?;
+            exit(out["canceled"] == true || out["acknowledged"] == true)
         }
         SyncCommand::Status => {
             let status = engine.status_remote(store)?;
@@ -1322,33 +1453,32 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         }
         SyncCommand::Plan => emit(&engine.pull(store, false, false)?.detail()),
         SyncCommand::Pull => emit(&engine.pull_remote(store, false)?),
+        SyncCommand::Conflicts { json } => conflicts::list(&engine, store, json),
+        SyncCommand::Resolve(args) => conflicts::resolve(&engine, store, args, ctx.password_stdin),
         SyncCommand::AcceptConflicts => emit(&engine.pull_remote(store, true)?),
         SyncCommand::Auto { state, interval } => {
-            let mut auto = store
-                .settings()?
-                .get("autoSync")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            auto.insert("enabled".into(), json!(state == "on"));
-            if let Some(i) = interval {
-                auto.insert("intervalSeconds".into(), json!(i));
-            }
-            let mut patch = serde_json::Map::new();
-            patch.insert("autoSync".into(), Value::Object(auto.clone()));
-            store.update_settings(patch, HUMAN)?;
-            emit(&json!({ "ok": true, "autoSync": auto }))
+            emit(&set_auto_sync(store, state == "on", interval)?)
         }
         SyncCommand::Now => Ok(()),
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
+    cli.remote.validate()?;
+    if cli.remote.remote
+        && (cli.password_stdin || cli.stop_backend || !admin::supports_remote(&cli.command))
+    {
+        return Err(Fail::usage("--remote requires a supported change and a running agent server. Omit --password-stdin and --stop-backend."));
+    }
     let data_dir = vaultos_core::paths::default_data_dir()?;
     let ctx = Ctx {
+        remote: cli.remote,
+        lookup: environments::options(cli.values, &cli.command)?,
         data_dir,
         password_stdin: cli.password_stdin,
         secret_key_file: cli.secret_key_file,
+        follow_key: matches!(&cli.command, Command::Audit(args) if args.follow)
+            .then(std::sync::OnceLock::new),
         stop_backend: cli.stop_backend,
     };
     match cli.command {
@@ -1370,62 +1500,31 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),
         Command::Stop => ctx.stop(),
-        Command::Job(command) => {
-            if ctx.stop_backend {
-                return Err(Fail::usage(
-                    "Jobs require the running owner. Omit --stop-backend",
-                ));
-            }
-            let owner = ctx.admin_owner()?;
-            if matches!(owner, AdminOwner::Direct(_)) {
-                return Err(Fail::new("Jobs require a running VaultOS owner"));
-            }
-            emit(&ctx.execute(owner, None, || Ok(Admin::Job(command.into())))?)
-        }
+        Command::Admin(options) => session::run(&ctx, options),
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
-        Command::Projects => ctx.admin(Admin::Projects),
-        Command::Project(command) => ctx.admin(match command {
-            ProjectCommand::Show { project } => Admin::Project { project },
-            ProjectCommand::Create { name } => Admin::CreateProject { name },
-            ProjectCommand::Rename { project, name } => Admin::RenameProject { project, name },
-            ProjectCommand::Delete { project, yes } => Admin::DeleteProject {
+        Command::Watch(command) => watch::admin(&ctx, command),
+        Command::Audit(args) => audit::run(&ctx, args),
+        Command::Env(command) => command.run(&ctx),
+        Command::Link {
+            project,
+            key,
+            source_project,
+            source_key,
+            replace,
+        } => ctx.admin(Admin::ProjectValues(ProjectValues::Link {
+            project,
+            key,
+            source: source_project,
+            source_key,
+            replace,
+        })),
+        Command::Rename { project, key, name } => {
+            ctx.admin(Admin::ProjectValues(ProjectValues::Rename {
                 project,
-                confirmed: yes,
-            },
-        }),
-        Command::Keys { project } => ctx.admin(Admin::Keys { project }),
-        Command::Show { project, key } => ctx.admin(Admin::Show { project, key }),
-        Command::Add(item) => ctx.set_item(item, false),
-        Command::Edit(item) => ctx.set_item(item, true),
-        Command::Remove { project, key } => ctx.admin(Admin::Remove { project, key }),
-        Command::Import { project, file } => {
-            if !file.is_absolute() {
-                return Err(Fail::usage("Specify an absolute file path"));
-            }
-            let mut open = ctx.open()?;
-            let pairs = vaultos_core::env::read_env_file(&file)?;
-            let (created, keys) = open.store.batch(|s| {
-                let created = s.find_project(&project)?.is_none();
-                if created {
-                    s.create_project(&project, HUMAN)?;
-                }
-                let mut keys = Vec::new();
-                for (key, value) in &pairs {
-                    let fields = Fields {
-                        key: key.clone(),
-                        value: Some(SecretString::new(value.as_str())),
-                        ..Default::default()
-                    };
-                    s.set_item(&project, &fields, HUMAN)?;
-                    keys.push(key.clone());
-                }
-                Ok((created, keys))
-            })?;
-            let _ = open
-                .store
-                .audit("import", &format!("{project}: {} keys", keys.len()), HUMAN);
-            emit(&json!({ "project": project, "keys": keys, "createdProject": created }))
+                key,
+                name,
+            }))
         }
         Command::Inject {
             project,
@@ -1439,11 +1538,17 @@ fn run(cli: Cli) -> Result<()> {
             let format = vaultos_core::env::Format::parse(&format)?;
             let mut open = ctx.open()?;
             let keys = keys.as_deref().map(list);
-            emit(
-                &open
-                    .store
-                    .inject(&project, &file, format, false, keys.as_deref(), HUMAN)?,
-            )
+            emit(&open.store.inject_in(
+                &project,
+                &file,
+                vaultos_core::store::InjectOptions {
+                    format,
+                    merge: false,
+                    keys: keys.as_deref(),
+                    lookup: &ctx.lookup,
+                },
+                HUMAN,
+            )?)
         }
         Command::ImportItems { project, file } => {
             if !file.is_absolute() {
@@ -1495,7 +1600,11 @@ fn run(cli: Cli) -> Result<()> {
                 .and_then(|()| out.flush())
                 .map_err(|_| Fail::new("cannot write to stdout"))
         }
-        Command::Render { template, output } => ctx.render(&template, output.as_deref()),
+        Command::Render {
+            template,
+            output,
+            watch,
+        } => ctx.render(&template, output.as_deref(), watch),
         Command::Scan {
             paths,
             staged,
@@ -1542,13 +1651,12 @@ fn run(cli: Cli) -> Result<()> {
             };
             say(generate(&recipe)?.value.expose())
         }
-        Command::Agents(c) => agents(&ctx, c),
-        Command::Pending(c) => pending(&ctx, c),
-        Command::Approver(c) => approver(&ctx, c),
+        Command::Approvals(c) => ctx.approvals(c),
         Command::SecretKey(c) => secret_key(&ctx, c),
         Command::Sync(c) => sync(&ctx, c),
         Command::Ssh(c) => ssh(&ctx, c),
         Command::Browser(c) => browser(c),
+        command => admin::once(&ctx, command),
     }
 }
 
@@ -1789,17 +1897,29 @@ impl Ctx {
         env: Option<(&str, Option<&[String]>)>,
         purpose: &str,
     ) -> Result<Got> {
+        let mut refs = refs.to_vec();
+        for r in &mut refs {
+            r.apply_lookup(&self.lookup)?;
+        }
+        if env.is_some() {
+            self.lookup.validate()?;
+        }
         let client = self.owner_client();
         if client.live(Duration::from_millis(1500)).is_none() {
             let mut open = self.open()?;
             let values = if refs.is_empty() {
                 Vec::new()
             } else {
-                open.store.resolve_refs(refs, purpose, HUMAN)?
+                let found = open.store.resolve_with_origins(&refs, purpose, HUMAN)?;
+                project_values::report(&found.origins);
+                found.values
             };
             let (env, held) = match env {
                 Some((project, keys)) => {
-                    let e = open.store.env_values(project, keys, purpose, HUMAN)?;
+                    let e =
+                        open.store
+                            .env_values_in(project, keys, &self.lookup, purpose, HUMAN)?;
+                    project_values::report(&e.origins);
                     (e.pairs, e.held_for_approval)
                 }
                 None => (Vec::new(), Vec::new()),
@@ -1814,13 +1934,19 @@ impl Ctx {
             "refs": refs.iter().map(SecretRef::to_uri).collect::<Vec<_>>(),
             "purpose": purpose,
         });
+        if refs.iter().any(|r| !r.lookup.is_normal()) {
+            body["requireProjectValues"] = json!(true);
+        }
         if let Some((project, keys)) = env {
+            project_values::add_selection(&mut body, &self.lookup);
             body["env"] = json!({ "project": project });
             if let Some(k) = keys {
                 body["env"]["keys"] = json!(k);
             }
         }
         let reply = self.ask_owner(&client, body)?;
+        project_values::report_reply(&reply)?;
+        project_values::report_reply(&reply["env"])?;
         let text = |v: &Value| Zeroizing::new(v.as_str().unwrap_or_default().to_owned());
         let values = reply["values"]
             .as_array()
@@ -1980,7 +2106,7 @@ impl Ctx {
         }
     }
 
-    fn render(&self, template: &Path, output: Option<&Path>) -> Result<()> {
+    fn render(&self, template: &Path, output: Option<&Path>, watch: watch::Options) -> Result<()> {
         let template =
             std::path::absolute(template).map_err(|_| Fail::usage("Invalid template path"))?;
         let bytes = Zeroizing::new(fs_safe::read_regular(&template, MAX_TEMPLATE)?);
@@ -1988,6 +2114,11 @@ impl Ctx {
             std::str::from_utf8(&bytes).map_err(|_| Fail::new("The template is not UTF-8 text"))?;
         let found = refs::placeholders(text)?;
         let wanted: Vec<SecretRef> = found.iter().map(|p| p.reference.clone()).collect();
+        if watch.watch {
+            let output = output.ok_or_else(|| Fail::usage("--watch needs an output file"))?;
+            let output = self.render_target(output)?;
+            return watch.run(self, &template, text, &found, output);
+        }
         let values = if wanted.is_empty() {
             Vec::new()
         } else {
@@ -2005,6 +2136,12 @@ impl Ctx {
                 .and_then(|()| out.flush())
                 .map_err(|_| Fail::new("cannot write to stdout"));
         };
+        let output = self.render_target(output)?;
+        fs_safe::atomic_write(&output, rendered.as_bytes())?;
+        emit(&json!({ "output": output, "references": found.len() }))
+    }
+
+    fn render_target(&self, output: &Path) -> Result<PathBuf> {
         let output = std::path::absolute(output).map_err(|_| Fail::usage("Invalid output path"))?;
         let (Some(folder), Some(name)) = (output.parent(), output.file_name()) else {
             return Err(Fail::usage("Invalid output path"));
@@ -2021,9 +2158,7 @@ impl Ctx {
         {
             return Err(Fail::usage("Cannot write over vault data"));
         }
-        let output = folder.join(name);
-        fs_safe::atomic_write(&output, rendered.as_bytes())?;
-        emit(&json!({ "output": output, "references": found.len() }))
+        Ok(folder.join(name))
     }
 
     /// `vaultos run`: references in env files and in this environment, and a project's
@@ -2098,11 +2233,40 @@ impl Ctx {
 
 fn main() -> ExitCode {
     vaultos_core::hardening::harden_process();
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Clap diagnostics can quote an untrusted option or argument. Use
+        // its usual help and layout unless an argument needs escaping.
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().any(|arg| {
+                    matches!(
+                        visible::text(&arg.to_string_lossy()),
+                        std::borrow::Cow::Owned(_)
+                    )
+                }) =>
+        {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                visible::text(&error.to_string())
+            );
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
+    let remote = cli.remote.remote;
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
-            if !f.message.is_empty() {
-                eprintln!("vaultos: {}", f.message);
+            if remote {
+                remote::error(&f);
+            } else if !f.message.is_empty() {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "vaultos: {}",
+                    visible::text(&f.message)
+                );
             }
             ExitCode::from(f.code)
         }

@@ -89,7 +89,37 @@ fn call(client: &Client, name: &str, a: &JsonObject) -> Result<Value, String> {
         }
         body
     };
-    let send = |method: &str, route: &str, body: Option<Map<String, Value>>| {
+    let selection = pick(&[("environment", "environment"), ("strict", "strict")]);
+    if !selection.is_empty()
+        && !matches!(
+            name,
+            "list_projects"
+                | "list_secrets"
+                | "set_secret"
+                | "delete_secret"
+                | "inject_secrets"
+                | "reveal_secret"
+                | "run_with_secrets"
+                | "start_job"
+                | "compare"
+                | "search"
+                | "list_pending"
+                | "import_env"
+        )
+    {
+        return Err("This tool cannot select environments".into());
+    }
+    if name == "set_secret"
+        && ["link", "sourceProject", "sourceKey", "overrides", "shares"]
+            .iter()
+            .any(|k| a.contains_key(*k))
+    {
+        return Err("Only the human can manage links and environments".into());
+    }
+    let send = |method: &str, route: &str, mut body: Option<Map<String, Value>>| {
+        if !selection.is_empty() {
+            body.get_or_insert_default().extend(selection.clone());
+        }
         client
             .request(method, route, body.map(Value::Object).as_ref())
             .map_err(|e| e.message)
@@ -142,6 +172,7 @@ fn call(client: &Client, name: &str, a: &JsonObject) -> Result<Value, String> {
             Some(pick(&[("project", "project"), ("key", "key")])),
         ),
         "whoami" => send("GET", "/whoami", None),
+        "request_status" => send("POST", "/remote/status", Some(pick(&[("id", "id")]))),
         "request_access" => send(
             "POST",
             "/access/request",
@@ -158,13 +189,14 @@ fn call(client: &Client, name: &str, a: &JsonObject) -> Result<Value, String> {
             } else {
                 RunMode::Once
             };
-            let body = pick(&[
+            let mut body = pick(&[
                 ("project", "project"),
                 ("command", "command"),
                 ("cwd", "cwd"),
                 ("keys", "keys"),
                 ("timeout_seconds", "timeout_seconds"),
             ]);
+            body.extend(selection);
             client.run_command(mode, body).map_err(|e| e.message)
         }
         "list_jobs" | "job_status" | "job_output" | "job_stop" => {

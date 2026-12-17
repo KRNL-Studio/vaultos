@@ -319,6 +319,169 @@ fn agents_see_only_what_they_are_granted() {
 }
 
 #[test]
+fn relay_decides_only_the_reviewed_edit_and_declining_restores_the_owner_key() {
+    let f = setup(&["read", "add", "edit:delegated", "inject"]);
+    let mut store = Store::new(&f.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    let agent = store.authenticate_agent(f.token.expose()).unwrap().unwrap();
+    store
+        .delegate("Example App", "HUMAN_KEY", &agent.id, true)
+        .unwrap();
+    let token = store.issue_approver_token().unwrap();
+    drop(store);
+    f.unlock();
+    let session = Session::read(&f.data).unwrap();
+    let relay = |token: &str, with_agent: bool, decision: Option<Value>| {
+        let bearer = format!("Bearer {}", session.token);
+        let mut headers = vec![
+            ("Authorization", bearer.as_str()),
+            ("X-Vault-Approver", token),
+        ];
+        if with_agent {
+            headers.push(("X-Vault-Agent-Token", f.token.expose()));
+        }
+        let (method, path) = if decision.is_some() {
+            ("POST", "/pending/decide")
+        } else {
+            ("GET", "/pending/reviews")
+        };
+        let response = vaultos_client::http::request(
+            &session.socket,
+            method,
+            path,
+            &headers,
+            decision
+                .map(|v| v.to_string())
+                .as_deref()
+                .map(str::as_bytes),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        (
+            response.status,
+            serde_json::from_slice::<Value>(&response.body).unwrap(),
+        )
+    };
+    let list = || {
+        let (status, rows) = relay(token.expose(), false, None);
+        assert_eq!(status, 200);
+        rows
+    };
+    let decide = |id: &Value, approve| {
+        relay(
+            token.expose(),
+            false,
+            Some(json!({"id":id, "approve":approve})),
+        )
+    };
+    let a = f.agent();
+    let edit = |key: &str, value: &str| {
+        let item = a
+            .request(
+                "POST",
+                "/projects/Example%20App/secrets",
+                Some(&json!({"key":key, "value":value})),
+            )
+            .unwrap();
+        assert_eq!(item["injectApproved"], false);
+    };
+    let target = f.work.join(".env");
+    let inject = || {
+        a.request(
+            "POST",
+            "/inject",
+            Some(&json!({
+                "project":"Example App", "target_path": target, "merge":false
+            })),
+        )
+        .unwrap()
+    };
+
+    edit("HUMAN_KEY", "synthetic-first");
+    assert_eq!(
+        refused(f.owner().owner("GET", "/pending/reviews", None)).1,
+        Some(403)
+    );
+    assert_eq!(relay("invalid", false, None).0, 403);
+    assert_eq!(relay(token.expose(), true, None).0, 403);
+    assert!(a.request("GET", "/pending", None).unwrap()[0]
+        .get("id")
+        .is_none());
+    let first = list();
+    let row = &first[0];
+    assert_eq!(row["agent"], "Test Agent");
+    assert_eq!(row["replacesExisting"], true);
+    assert_eq!(row["key"], "HUMAN_KEY");
+    assert_eq!(row["project"], "Example App");
+    assert!(row["updatedAt"].is_string());
+    assert!(row["id"].is_string());
+    assert!(row.as_object().unwrap().keys().all(|name| matches!(
+        name.as_str(),
+        "id" | "project" | "key" | "agent" | "device" | "updatedAt" | "replacesExisting"
+    )));
+    assert!(!first.to_string().contains("synthetic-"));
+    let old = json!({"project":"Example App", "key":"HUMAN_KEY", "approve":true});
+    let (status, error) = relay(token.expose(), false, Some(old));
+    assert_eq!(status, 400);
+    assert!(error["error"].as_str().unwrap().contains("review ID"));
+    assert_eq!(
+        relay(
+            token.expose(),
+            true,
+            Some(json!({"id":row["id"], "approve":true}))
+        )
+        .0,
+        403
+    );
+    assert_eq!(
+        relay(
+            token.expose(),
+            false,
+            Some(json!({
+                "id":row["id"], "key":"OTHER", "approve":true
+            }))
+        )
+        .0,
+        409
+    );
+    edit("HUMAN_KEY", "synthetic-second");
+    for approve in [true, false] {
+        let (status, error) = decide(&row["id"], approve);
+        assert_eq!(status, 409);
+        assert!(error["error"].as_str().unwrap().contains("changed"));
+    }
+    assert_eq!(inject()["heldForApproval"], json!(["HUMAN_KEY"]));
+    let fresh = list();
+    assert_ne!(row["id"], fresh[0]["id"]);
+    let (status, denial) = decide(&fresh[0]["id"], false);
+    assert_eq!(status, 200);
+    assert_eq!(denial["restored"], true);
+    assert_eq!(denial["removed"], false);
+    assert_eq!(inject()["count"], 1);
+    assert!(std::fs::read_to_string(&target).unwrap() == "HUMAN_KEY='synthetic-human-value'\n");
+    assert_eq!(list(), json!([]));
+
+    edit("HUMAN_KEY", "synthetic-confirmed");
+    let current = list();
+    assert_eq!(decide(&current[0]["id"], true).1["injectApproved"], true);
+    assert_eq!(decide(&current[0]["id"], true).0, 409);
+    assert_eq!(inject()["count"], 1);
+    assert!(std::fs::read_to_string(&target).unwrap() == "HUMAN_KEY='synthetic-confirmed'\n");
+    edit("NEW_KEY", "synthetic-new");
+    let (status, denial) = decide(&list()[0]["id"], false);
+    assert_eq!(status, 200);
+    assert_eq!(denial["removed"], true);
+    assert_eq!(denial["restored"], false);
+    assert_eq!(list(), json!([]));
+
+    let mut store = Store::new(&f.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    store.set_approver_hash(None).unwrap();
+    assert_eq!(relay(token.expose(), false, None).0, 403);
+    assert_eq!(decide(&current[0]["id"], true).0, 403);
+}
+
+#[test]
 fn exec_handoff_requires_inject_the_same_process_and_an_unbroken_unlock() {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
@@ -429,6 +592,30 @@ fn browser_requests_and_bad_bodies_are_refused() {
 }
 
 #[test]
+fn admin_import_requires_the_digest_for_these_bytes_and_this_target() {
+    let f = setup(&[]);
+    f.unlock();
+    let owner = f.owner();
+    let import = |contents: &str, expect: &Value| {
+        let body = json!({"password": PW, "command": {"importEnv": {
+            "project": "Example App", "contents": contents, "expect": expect
+        }}});
+        owner.owner("POST", "/human/admin", Some(&body))
+    };
+    let input = "HUMAN_KEY=disposable-value";
+    let preview = import(input, &Value::Null).unwrap();
+    assert_eq!(preview["imported"], false);
+    assert!(!preview.to_string().contains("disposable-value"));
+    let digest = &preview["digest"];
+    assert!(digest.is_string());
+    let changed = import("HUMAN_KEY=disposable-other", digest);
+    assert_eq!(refused(changed).1, Some(409));
+    assert_eq!(import(input, digest).unwrap()["imported"], true);
+    // The same key is still an overwrite, but its revision has changed.
+    assert_eq!(refused(import(input, digest)).1, Some(409));
+}
+
+#[test]
 fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_header() {
     let f = setup(&vaultos_core::agents::ALL_SCOPES);
     let owner = f.owner();
@@ -454,12 +641,19 @@ fn admin_requires_the_unlocked_owner_and_fresh_credentials_without_an_agent_head
     for command in [
         json!("projects"),
         json!("agents"),
+        json!("accessRequests"),
+        json!({"connect":{"name":"worker","projects":["Example App"],"dryRun":false}}),
+        json!({"decideAccess":{"reviews":[],"approve":true}}),
+        json!({"importEnv":{"project":"Example App","contents":"K=test","expect":"wrong"}}),
+        json!({"job":{"action":"list"}}),
         change.clone(),
         json!({"enroll":{"name":"Other"}}),
         json!({"grant":{"name":"Test Agent","projects":"all"}}),
+        json!({"grant":{"name":"Test Agent","projects":{"add":["Example App"],"remove":[]}}}),
         json!({"revoke":{"name":"Test Agent"}}),
         json!({"remove":{"project":"Example App","key":"HUMAN_KEY"}}),
     ] {
+        assert_eq!(refused(post(json!({"command": command}))).1, Some(400));
         let request = json!({"password": PW, "command": command});
         assert_eq!(
             refused(agent.request("POST", route, Some(&request))).1,

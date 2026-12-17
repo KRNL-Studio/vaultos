@@ -36,7 +36,7 @@ fn shown(values: &[String]) -> String {
     }
 }
 
-fn caller(who: &Peer) -> String {
+pub(crate) fn caller(who: &Peer) -> String {
     if let Some(exe) = &who.exe {
         return format!("{:?}", exe.to_string_lossy());
     }
@@ -133,6 +133,7 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
     let snapshot = tokio::task::spawn_blocking(move || {
         let snapshot = s.with_store(|store| {
             api::ready(store)?;
+            s.autosync.sync(store).require_review_owner(store)?;
             Ok((store.lock_count(), prepare(store, &ask, &caller, &pid)))
         });
         (ask, caller, pid, snapshot)
@@ -184,6 +185,9 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
             if let Err(reply) = api::ready(store) {
                 return reply;
             }
+            if let Err(e) = s.autosync.sync(store).require_review_owner(store) {
+                return Reply::from_error(&e);
+            }
             let current = match prepare(store, &ask, &caller, &pid) {
                 Ok(current) if current == approval => current,
                 _ => {
@@ -216,4 +220,27 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
         shared.autosync.poke();
     }
     reply
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_a_lookalike_path_from_an_unverified_process_name() {
+        let peer = Peer {
+            pid: None,
+            exe: Some("/synthetic/untrusted/vaultos".into()),
+        };
+        assert_eq!(caller(&peer), "\"/synthetic/untrusted/vaultos\"");
+        assert_eq!(caller(&Peer::default()), "Executable unavailable");
+        #[cfg(target_os = "linux")]
+        {
+            let hardened = Peer {
+                pid: Some(std::process::id().try_into().expect("pid")),
+                exe: None,
+            };
+            assert!(caller(&hardened).starts_with("Executable unavailable (process name "));
+        }
+    }
 }

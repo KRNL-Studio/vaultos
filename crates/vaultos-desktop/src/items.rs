@@ -2,13 +2,14 @@
 //! versions, Watchtower with its opt-in breach check and leak scan, and importing other
 //! managers' exports.
 
-use crate::app::{blocking, App};
+use crate::app::{blocking, lock, App};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::AppHandle;
 use tauri_plugin_dialog::DialogExt;
+use vaultos_core::env::{read_import, EnvImport, ImportPreview};
 use vaultos_core::generator::{self, Recipe};
 use vaultos_core::import::{self, Format, MAX_IMPORT_BYTES};
 use vaultos_core::model::HUMAN;
@@ -38,16 +39,43 @@ pub async fn restore(app: &Arc<App>, project: String, key: String) -> Reply {
     Ok(json!({ "ok": true, "key": key }))
 }
 
-pub async fn purge(app: &Arc<App>, project: String, key: String) -> Reply {
-    app.gate("delete an item permanently").await?;
-    let key = store(app, move |s| s.purge_item(&project, &key, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
+pub fn check_link_review(current: &[String], reviewed: &[String]) -> Result<(), Error> {
+    if current != reviewed {
+        return Err(Error::Conflict(
+            "The linked keys changed. Review them again before deleting.".into(),
+        ));
+    }
+    Ok(())
 }
 
-pub async fn empty_trash(app: &Arc<App>) -> Reply {
-    app.gate("empty the Trash").await?;
-    let n = store(app, |s| s.empty_trash(HUMAN)).await?;
-    Ok(json!({ "ok": true, "purged": n }))
+pub async fn purge(
+    app: &Arc<App>,
+    target: Option<(String, String)>,
+    reviewed: Vec<String>,
+) -> Reply {
+    let generation = app.generation();
+    app.gate(if target.is_some() {
+        "delete an item permanently"
+    } else {
+        "empty the Trash"
+    })
+    .await?;
+    let me = app.clone();
+    store(app, move |s| {
+        if !me.human_unlocked() || me.generation() != generation {
+            return Err(Error::Locked);
+        }
+        if let Some((project, key)) = target {
+            check_link_review(&s.linked_from(&project, Some(&key), HUMAN)?, &reviewed)?;
+            let key = s.purge_item(&project, &key, HUMAN)?;
+            Ok(json!({ "ok": true, "key": key }))
+        } else {
+            check_link_review(&s.linked_from_trash(HUMAN)?, &reviewed)?;
+            let n = s.empty_trash(HUMAN)?;
+            Ok(json!({ "ok": true, "purged": n }))
+        }
+    })
+    .await
 }
 
 /// A new Ed25519 SSH key for an item's value, with its public key and fingerprint. Nothing
@@ -204,11 +232,6 @@ pub async fn item_history(app: &Arc<App>, project: String, key: String) -> Reply
     to_json(store(app, move |s| s.item_history(&project, &key, HUMAN)).await?)
 }
 
-pub async fn restore_version(app: &Arc<App>, id: String) -> Reply {
-    let key = store(app, move |s| s.restore_version(&id, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
-}
-
 pub async fn watchtower(app: &Arc<App>) -> Reply {
     to_json(store(app, |s| s.watchtower(HUMAN)).await?)
 }
@@ -353,6 +376,93 @@ pub async fn breach_check(app: &Arc<App>) -> Reply {
     })
     .await??;
     Ok(json!({ "ok": true, "breached": found }))
+}
+
+/// Only the main window gets a review id and key names. The parsed file stays
+/// in zeroing fields in the owner until cancellation, lock, or confirmation.
+#[derive(Debug)]
+pub struct PendingImport {
+    id: String,
+    generation: u64,
+    import: EnvImport,
+    preview: ImportPreview,
+}
+
+pub async fn preview_env(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    project: String,
+    environment: Option<String>,
+) -> Reply {
+    let generation = app.generation();
+    // The native picker can stay open while the CLI changes projects. Bind
+    // the review to the project the human actually opened in the window.
+    let target = store(app, move |s| {
+        s.find_project(&project)?
+            .ok_or_else(|| Error::NotFound("Project no longer exists".into()))
+    })
+    .await?;
+    let dialog = handle
+        .dialog()
+        .file()
+        .set_title(if cfg!(target_os = "macos") {
+            "Choose an env file (⌘⇧. shows hidden files)"
+        } else {
+            "Choose an env file (Ctrl+H shows hidden files)"
+        });
+    let picked = blocking(move || dialog.blocking_pick_file()).await?;
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+        return Ok(Value::Null);
+    };
+    let import = blocking(move || EnvImport::parse(&read_import(&path)?))
+        .await?
+        .map_err(|e| e.to_string())?;
+    let (import, preview) = store(app, move |s| {
+        if s.find_project(&target.0)?.as_ref() != Some(&target) {
+            return Err(Error::Conflict("Project changed. Open it again.".into()));
+        }
+        let preview = import.preview_in(s, &target.0, environment.as_deref())?;
+        Ok((import, preview))
+    })
+    .await?;
+    let mut slot = lock(&app.env_import);
+    if !app.human_unlocked() || app.generation() != generation {
+        return Err("Vault is locked".into());
+    }
+    let id = vaultos_core::crypto::random_id();
+    let review = json!({ "id": id, "preview": preview });
+    *slot = Some(PendingImport {
+        id,
+        generation,
+        import,
+        preview,
+    });
+    Ok(review)
+}
+
+pub async fn finish_env(app: &Arc<App>, id: String, confirm: bool) -> Reply {
+    if confirm {
+        app.gate("import the reviewed env keys").await?;
+    }
+    let pending = {
+        let mut slot = lock(&app.env_import);
+        if slot.as_ref().is_none_or(|p| p.id != id) {
+            return Err("This import expired. Choose the file again.".into());
+        }
+        slot.take().ok_or("This import expired")?
+    };
+    if !confirm {
+        return Ok(Value::Null);
+    }
+    let me = app.clone();
+    store(app, move |s| {
+        if !me.human_unlocked() || me.generation() != pending.generation {
+            return Err(Error::Locked);
+        }
+        pending.import.apply(s, &pending.preview)
+    })
+    .await?;
+    Ok(json!({ "ok": true }))
 }
 
 pub async fn import_file(app: &Arc<App>, handle: &AppHandle, project: String) -> Reply {
