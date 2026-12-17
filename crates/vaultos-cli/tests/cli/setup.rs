@@ -593,7 +593,7 @@ fn guided_pairing_in_one_session_respects_the_owners_project_review() {
     tty.until("Enter the pairing code displayed on that device");
     tty.line(&code);
     tty.confirm_change();
-    assert!(tty.output().contains("enableUnattendedUnlock"));
+    assert!(tty.output().contains("Enable unattended unlock"));
     assert!(tty.output().contains("agent-server"));
     tty.until("Has the owner approved");
     assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
@@ -863,7 +863,7 @@ fn enabling_unattended_unlock_requires_an_explicit_terminal_challenge() {
         let mut tty = Pty::start(cmd);
         tty.until("Master password: ");
         tty.line(PW);
-        tty.until("enableUnattendedUnlock");
+        tty.until("Enable unattended unlock");
         if approve {
             tty.confirm_change();
         } else {

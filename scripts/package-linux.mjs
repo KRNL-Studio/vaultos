@@ -60,7 +60,8 @@ const tar = execFileSync("tar", [ "--sort=name", "--format=gnu", "--owner=0", "-
 });
 writeFileSync(archive, gzipSync(tar, { level: 9 }));
 budget(path.basename(folder), folder, 32);
-budget(path.basename(archive), archive, 12);
+// Combined desktop and CLI tools compress to 12.5 MiB.
+budget(path.basename(archive), archive, 13);
 checksum(archive);
 sbom(triple, archive.replace(/\.tar\.gz$/, ".cdx.json"), packages);
 console.log("Built " + archive);

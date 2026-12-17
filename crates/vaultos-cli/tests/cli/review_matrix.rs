@@ -30,10 +30,13 @@ fn conflict(first: &str, next: &str) -> bool {
         "remove" => matches!(next, "show" | "edit" | "remove" | "import"),
         "add" | "edit" | "import" => next == "import",
         "enroll" | "revoke" => matches!(next, "approve" | "deny" | "connect" | "connect preview"),
-        "connect" | "approve" | "deny" => matches!(next, "approve" | "deny"),
-        "pending approve" | "pending decline" => {
-            matches!(next, "pending approve" | "pending decline")
-        }
+        "connect" | "approve" => matches!(next, "approve" | "deny"),
+        "deny" => matches!(next, "approve" | "deny" | "connect" | "connect preview"),
+        "pending approve" => matches!(next, "pending approve" | "pending decline"),
+        "pending decline" => matches!(
+            next,
+            "pending approve" | "pending decline" | "connect" | "connect preview"
+        ),
         _ => false,
     }
 }

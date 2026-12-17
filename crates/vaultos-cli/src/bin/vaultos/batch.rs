@@ -176,15 +176,11 @@ impl Batch {
         } else if tasks.iter().any(|(_, task)| {
             matches!(
                 task,
-                Task::Import(..) | Task::Send(Admin::DecideAccess { .. })
+                Task::Import(..) | Task::Keys(_) | Task::Send(Admin::DecideAccess { .. })
             )
         }) {
-            let text = serde_json::to_string_pretty(&self.plan)
-                .map_err(|_| Fail::new("Cannot display the plan"))?;
-            let answer = session::choice(&format!(
-                "{}\nApply this plan? [y/N] ",
-                visible::json(&text)
-            ))?;
+            let text = confirmation::lines(&json!({"plan": self.plan}));
+            let answer = session::choice(&format!("{text}\nApply this plan? [y/N] "))?;
             if !matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes") {
                 return Err(Fail::new("Canceled. Nothing changed."));
             }
@@ -262,7 +258,7 @@ impl Batch {
         } else {
             writeln!(err, "Admin plan ({} commands)", self.plan.len()).map_err(failed)?;
             for entry in &self.plan {
-                writeln!(err, "  {}", visible::json(&entry.to_string())).map_err(failed)?;
+                writeln!(err, "  {}", confirmation::lines(entry)).map_err(failed)?;
             }
             if let Some(digest) = &self.digest {
                 writeln!(err, "Plan digest {digest}").map_err(failed)?;

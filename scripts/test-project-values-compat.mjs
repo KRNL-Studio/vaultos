@@ -1,4 +1,6 @@
-// Pass an unmodified pre-environments format-4 vaultos binary, then the new one.
+// Use --released with the main release and the candidate to exercise the
+// explicit 3 -> 4 migration. Otherwise pass a pre-environments format-4
+// vaultos binary, then the new one.
 // Optionally pass the original 4.1 preview as a third binary to test its upgrade.
 // No live home, remote, token or credential is used. All subprocess output stays
 // in memory so failures cannot put synthetic vault material in build logs.
@@ -9,8 +11,10 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 
-if (![4, 5].includes(process.argv.length)) throw new Error("Pass old, new and optionally the first project-values preview executables.");
-const [old, current, preview] = process.argv.slice(2).map(p => realpathSync(p));
+const released = process.argv[2] === "--released";
+const paths = process.argv.slice(released ? 3 : 2);
+if (![2, 3].includes(paths.length)) throw new Error("Pass old, new and optionally the first project-values preview executables.");
+const [old, current, preview] = paths.map(p => realpathSync(p));
 const root = mkdtempSync(join(realpathSync(tmpdir()), "vaultos-compat-"));
 function testUpgrade(feature) {
     const folder = join(root, feature);
@@ -39,7 +43,7 @@ function testUpgrade(feature) {
         const invoke = (binary, args, value = "") => run(home, binary, [ "--password-stdin", ...args ], pass + "\n" + value);
         const ok = (binary, args, value) => {
             const result = invoke(binary, args, value);
-            assert(result.status === 0, name + " failed " + args[0] + " during the format check");
+            assert(result.status === 0, name + " failed " + args[0] + (args[0] === "sync" ? " " + args[1] : "") + " during the format check");
             return result.stdout;
         };
         const sync = (bin, ...args) => JSON.parse(ok(bin, [ "sync", ...args ]));
@@ -54,6 +58,60 @@ function testUpgrade(feature) {
     a.ok(old, [ "add", "App", "HOST" ], original);
     a.sync(old, "push");
     const b = device("Second");
+    if (released) {
+        b.sync(old, "approve", a.id, a.code);
+        b.sync(old, "push");
+        a.sync(old, "pending");
+        a.sync(old, "approve", b.id, b.code);
+        a.sync(old, "push");
+        b.sync(old, "pull");
+        const read = [ "read", "-n", "vault://App/HOST" ];
+        assert(b.ok(old, read) === original);
+        // A new client can open the old vault before changing any format.
+        // Until an explicit migration it must refuse both sync directions.
+        assert(b.ok(current, read) === original);
+        for (const action of ["pull", "push"]) {
+            const result = b.invoke(current, ["sync", action]);
+            assert(result.status !== 0 && (result.stderr + result.stdout).includes("migrate"), "expected an explicit format upgrade");
+        }
+        b.ok(old, ["add", "App", "OTHER"], override);
+        b.sync(old, "push");
+        a.sync(old, "pull");
+        assert(a.ok(current, ["read", "-n", "vault://App/OTHER"]) === override);
+        const migration = a.sync(current, "migrate");
+        assert(migration.delivered === true && typeof migration.migrationCode === "string");
+        const snapshot = b.vault();
+        const head = () => run(remote, "git", ["rev-parse", "refs/heads/main"]).stdout;
+        const upgraded = head();
+        assert(upgraded.trim().length >= 40);
+        for (const action of ["pull", "push"]) {
+            const result = b.invoke(old, ["sync", action]);
+            assert(result.status !== 0 && (result.stderr + result.stdout).includes("newer VaultOS"), "old client must refuse " + action);
+            assert(snapshot.equals(b.vault()) && head() === upgraded, "old client changed upgraded state");
+        }
+        b.sync(current, "migrate", "--code", migration.migrationCode, "--owners", a.id);
+        b.sync(current, "pull");
+        b.sync(current, "push");
+        a.sync(current, "pull");
+        a.ok(current, ["env", "create", "App", "prod"]);
+        a.ok(current, ["edit", "App", "HOST", "--env", "prod"], override);
+        a.sync(current, "push");
+        b.sync(current, "pull");
+        assert(b.ok(current, read) === original);
+        assert(b.ok(current, [...read, "--env", "prod"]) === override);
+        const before = b.vault();
+        const refused = b.invoke(old, ["edit", "App", "HOST"], override);
+        assert(refused.status !== 0 && refused.stderr.includes("requiresProjectValuesV1"), "old writer must refuse the upgraded vault");
+        assert(before.equals(b.vault()), "old client changed the vault");
+        b.ok(current, ["edit", "App", "OTHER"], original);
+        b.sync(current, "push");
+        a.sync(current, "pull");
+        assert(a.ok(current, ["read", "-n", "vault://App/OTHER"]) === original);
+        assert(a.sync(current, "status").state === "IN_SYNC");
+        assert(b.sync(current, "status").state === "IN_SYNC");
+        console.log("Released vault and sync format 3 upgraded. Both clients refused incompatible writes. The two upgraded devices exchanged edits.");
+        return;
+    }
     b.sync(old, "pair", a.id, "--code", a.code, "--non-interactive");
     a.sync(old, "pair", b.id, "--code", b.code, "--role", "owner", "--non-interactive");
     b.sync(current, "pull");
@@ -120,9 +178,13 @@ function testUpgrade(feature) {
 }
 
 try {
-    testUpgrade("environment");
-    testUpgrade("link");
-    if (preview) testUpgrade("preview");
+    if (released) {
+        testUpgrade("released");
+    } else {
+        testUpgrade("environment");
+        testUpgrade("link");
+        if (preview) testUpgrade("preview");
+    }
 } finally {
     rmSync(root, { recursive: true, force: true });
 }

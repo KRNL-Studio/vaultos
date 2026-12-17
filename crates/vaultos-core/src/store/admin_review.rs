@@ -29,6 +29,7 @@ impl Store {
             None
         };
         let mut draft = Draft {
+            original: self,
             store: Store {
                 data_dir: self.data_dir.clone(),
                 vault_path: self.vault_path.clone(),
@@ -99,7 +100,8 @@ impl Store {
     }
 }
 
-struct Draft {
+struct Draft<'a> {
+    original: &'a Store,
     store: Store,
     desktop: bool,
     // Fresh random IDs in a draft have no meaning outside it. Refer to
@@ -109,7 +111,7 @@ struct Draft {
     credentials: BTreeMap<String, Agent>,
 }
 
-impl Draft {
+impl Draft<'_> {
     fn id(&self, id: &str) -> Value {
         self.created
             .get(id)
@@ -160,14 +162,20 @@ impl Draft {
         Ok(summary)
     }
 
-    fn bind(&mut self, agent: &Agent) {
-        if !self.created.contains_key(&agent.id) {
-            self.credentials.entry(agent.id.clone()).or_insert_with(|| {
-                let mut original = agent.clone();
-                original.last_seen_at = None;
-                original
-            });
+    fn bind(&mut self, agent: &Agent) -> Result<()> {
+        // Earlier simulated decisions can update a pause timestamp or rotate a
+        // token. Only the original credential is stable between review and apply.
+        if !self.created.contains_key(&agent.id) && !self.credentials.contains_key(&agent.id) {
+            let mut original = self
+                .original
+                .agent_records()?
+                .into_iter()
+                .find(|a| a.id == agent.id)
+                .ok_or_else(|| Error::not_found("Agent not found"))?;
+            original.last_seen_at = None;
+            self.credentials.insert(agent.id.clone(), original);
         }
+        Ok(())
     }
 
     fn execute(&mut self, command: Admin) -> Result<()> {
@@ -348,7 +356,7 @@ impl Draft {
         };
         let before = lookup(&self.store)?;
         if let Some(a) = &before {
-            self.bind(a);
+            self.bind(a)?;
             display["currentGrants"] = self.agent(a)?;
         } else {
             display["currentGrants"] = Value::Null;
@@ -401,7 +409,7 @@ impl Draft {
                 .ok_or_else(|| {
                     Error::invalid("An earlier command invalidates this access request")
                 })?;
-            self.bind(&agent);
+            self.bind(&agent)?;
             changes.push(json!({"currentGrants": self.agent(&agent)?}));
             let Some(request) = pending.iter().find(|r| r.agent_id == original.agent_id) else {
                 if approve

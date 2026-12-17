@@ -5,6 +5,10 @@ use super::{
 };
 use vaultos_core::crypto;
 
+#[path = "review_lines.rs"]
+mod review_lines;
+pub(super) use review_lines::lines;
+
 #[path = "multiplexer.rs"]
 mod multiplexer;
 
@@ -34,9 +38,7 @@ pub(super) enum Confirm<'a> {
 
 impl Confirm<'_> {
     pub(super) fn change(&self, change: &Value) -> Result<()> {
-        let review = serde_json::to_string_pretty(change)
-            .map_err(|_| Fail::new("Cannot encode the access review"))?;
-        let review = visible::json(&review);
+        let review = lines(change);
         let ask = |prompt: &str| {
             let label = format!("Review this access change\n{review}\n{prompt}");
             // Both readers flush typeahead and turn off echo before displaying

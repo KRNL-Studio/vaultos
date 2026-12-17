@@ -542,11 +542,14 @@ fn live_grants_are_additive_and_only_cover_the_reviewed_agents() {
             false
         );
         assert_eq!(env.admin(&["requests"]).json(), json!([]));
+        let paused = connect(&env, &["codex", "--name", "third", "--project", "Other"]);
+        assert_ne!(paused.code, 0);
+        assert!(paused.stderr.contains("Wait a minute"));
         connect(&env, &["claude", "--project", "Example App"]).json();
-        connect(&env, &["codex", "--name", "third", "--project", "Other"]).json();
+        connect(&env, &["codex", "--name", "fourth", "--project", "Other"]).json();
         let args = ["approve", "--all"];
         let check = |review: &str| {
-            assert!(review.contains("claude") && review.contains("third"));
+            assert!(review.contains("claude") && review.contains("fourth"));
             assert!(review.contains("Example App") && review.contains("Other"));
             assert!(review.contains("Approve these 2"));
         };

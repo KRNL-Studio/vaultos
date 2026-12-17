@@ -33,6 +33,8 @@ fn restore() {
         // SAFETY: the descriptor, saved termios and byte slice remain live.
         // These POSIX async-signal-safe calls require no Rust locks or I/O.
         unsafe {
+            // Never leave an interrupted hidden paste queued for the shell.
+            libc::tcflush(fd, libc::TCIFLUSH);
             libc::tcsetattr(fd, libc::TCSANOW, &original.mode);
             libc::write(fd, end.as_ptr().cast(), end.len());
         }
@@ -62,6 +64,7 @@ impl Guard {
         }
         if ORIGINAL.get().is_none() {
             let file = OpenOptions::new()
+                .read(true)
                 .write(true)
                 .custom_flags(libc::O_NONBLOCK)
                 .open("/dev/tty")

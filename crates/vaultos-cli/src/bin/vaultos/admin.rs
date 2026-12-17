@@ -880,11 +880,12 @@ pub(super) fn once(ctx: &Ctx, command: Command) -> Result<()> {
             Plan::Ready(Task::Send(Admin::Grant { .. }) | Task::Approver(_))
         );
     let password = if confirm_at_unlock {
-        let review = serde_json::to_string_pretty(&plan.access_change())
-            .map_err(|_| Fail::new("Cannot encode the access review"))?;
+        let change = plan
+            .access_change()
+            .ok_or_else(|| Fail::new("Missing access review"))?;
+        let review = confirmation::lines(&change);
         Some(session::secret(&format!(
-            "Review this access change\n{}\nMaster password: ",
-            visible::json(&review)
+            "Review this access change\n{review}\nMaster password: "
         ))?)
     } else {
         password

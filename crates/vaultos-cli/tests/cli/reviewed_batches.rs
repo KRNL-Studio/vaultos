@@ -158,13 +158,13 @@ fn interactive_batch_shows_the_resolved_plan_after_unlock_and_asks_only_one_code
     tty.line(PW);
     tty.until("Review this access change");
     for marker in [
-        "\"identity\": \"new\"",
-        "currentGrants",
-        "newGrants",
-        project["id"].as_str().unwrap(),
+        "Agent \"helper\" · new",
+        "Permissions",
+        "Projects · none →",
         "Example App",
-        "newKeys",
-        "overwrittenKeys",
+        project["id"].as_str().unwrap(),
+        "New keys",
+        "Overwrite",
     ] {
         tty.until(marker);
     }

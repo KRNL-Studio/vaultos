@@ -429,7 +429,9 @@ fn access_changes_require_fresh_terminal_confirmation_after_flushing_queued_answ
     tty.send("agents enroll helper --all-projects --scopes read,inject\nyes\n");
     tty.until(" to confirm: ");
     assert!(!token.exists());
-    assert!(tty.output().contains("enrollOrReissue") && tty.output().contains("\"all\""));
+    assert!(
+        tty.output().contains("Agent \"helper\" · new") && tty.output().contains("all projects")
+    );
     // A queued answer must have been discarded, so this one is still read
     // as the response to this specific challenge, not as another command.
     tty.line("incorrect");

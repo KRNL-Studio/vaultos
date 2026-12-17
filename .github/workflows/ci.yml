@@ -59,12 +59,25 @@ jobs:
           tar -xzf /tmp/cargo-deny.tar.gz -C /tmp --strip-components=1
           /tmp/cargo-deny --locked check
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: runner.os == 'Linux'
         with:
           node-version: 22
+      - name: Upgrade a released vault and exchange changes across the sync migration
+        env:
+          RELEASED_MAIN: b4dff7554d3fc4a016d2ce56b9511d6923d4fc89
+        run: |
+          cp target/debug/vaultos "$RUNNER_TEMP/vaultos-current"
+          git fetch --no-tags --depth=1 origin "$RELEASED_MAIN"
+          mkdir "$RUNNER_TEMP/released-main"
+          git archive "$RELEASED_MAIN" | tar -x -C "$RUNNER_TEMP/released-main"
+          cargo build --locked --manifest-path "$RUNNER_TEMP/released-main/Cargo.toml" \
+            --target-dir "$GITHUB_WORKSPACE/target" -p vaultos-cli --bin vaultos
+          node scripts/test-project-values-compat.mjs --released target/debug/vaultos "$RUNNER_TEMP/vaultos-current"
       - name: Package the Linux build
         if: runner.os == 'Linux'
         run: npm run dist:linux
+      - name: Exercise paste, signals and hangup with the release CLI
+        if: runner.os == 'Linux'
+        run: python3 scripts/test-release-terminal.py target/release/vaultos
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'Linux'
         with:
@@ -122,6 +135,8 @@ jobs:
       - run: npm run dist:mac
         env:
           VAULTOS_ARCH: ${{ matrix.arch }}
+      - name: Exercise paste, signals and hangup with the release CLI
+        run: python3 scripts/test-release-terminal.py dist/VaultOS-darwin-arm64/VaultOS.app/Contents/Helpers/vaultos
       - name: Smoke-test the packaged app
         run: node scripts/test-packaged.mjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

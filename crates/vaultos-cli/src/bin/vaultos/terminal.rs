@@ -278,6 +278,12 @@ impl<'a> Input<'a> {
         let mut cr = false;
         loop {
             let b = self.byte()?;
+            if b == 3 {
+                // A broken paste may never send its closing marker. Drain
+                // queued data with echo off before returning the terminal.
+                let _ = self.settle(b);
+                return Err(Fail::quiet(130));
+            }
             if b == PASTE_END[marker] {
                 marker += 1;
                 if marker == PASTE_END.len() {
