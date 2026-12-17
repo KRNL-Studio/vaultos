@@ -87,14 +87,22 @@ fn summary(source: &Source) -> String {
     line
 }
 
-fn line(row: &Row, json: bool) -> Result<()> {
+fn line(row: &Row, devices: &[Source], json: bool) -> Result<()> {
     if json {
         return say(&serde_json::to_string(row).map_err(|_| Fail::new("Cannot encode activity"))?);
     }
+    let duplicate = devices
+        .iter()
+        .any(|d| d.id != row.device_id && d.label == row.device);
+    let id = if duplicate {
+        format!(" ({})", row.device_id)
+    } else {
+        String::new()
+    };
     let removed = if row.removed { ", removed" } else { "" };
     let skew = if row.skew { ", check clock" } else { "" };
     say(&format!(
-        "{}  {}{removed}{skew}  #{}  {}  [{} · {}]",
+        "{}  {}{id}{removed}{skew}  #{}  {}  [{} · {}]",
         row.at,
         row.device,
         row.seq,
@@ -208,11 +216,11 @@ pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
             if args.follow {
                 // A live stream runs forward in each device's sequence.
                 for row in page.entries.iter().rev() {
-                    line(row, args.json)?;
+                    line(row, &page.devices, args.json)?;
                 }
             } else if !args.verify {
                 for row in &page.entries {
-                    line(row, false)?;
+                    line(row, &page.devices, false)?;
                 }
                 if page.entries.is_empty() {
                     say("No matching activity.")?;

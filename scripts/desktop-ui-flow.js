@@ -75,6 +75,8 @@
         await text("You used DEMO_API_KEY in Example App");
         const list = await query(".activity-list");
         assert(list.children.length === 40, "Activity loads one page at a time");
+        assert(list.querySelector("li p span").textContent === "This device", "the row names the recording device");
+        assert(list.querySelector("time").dateTime, "the row exposes its recorded timestamp");
         assert(!document.body.innerText.includes(value), "Activity never shows the secret");
         assert(!JSON.stringify(await window.vault.activity({})).includes(value), "Activity IPC carries no values");
         await click("Load older entries");

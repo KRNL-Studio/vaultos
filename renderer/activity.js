@@ -16,7 +16,7 @@ function renderActivity() {
     const page = el('<div class="scroll stack activity"></div>');
     const title = el('<div class="activity-head"><h1 class="pageh">Activity</h1><button class="iconbtn" type="button">Refresh</button></div>');
     const refresh = title.querySelector("button");
-    const checks = el('<section class="card activity-checks" aria-label="Log verification"><details><summary>Checking activity…</summary><ul></ul></details><label class="toggle"><input disabled type="checkbox" class="switch" role="switch" aria-describedby="activity-sharing-note">Share this device’s activity</label><p id="activity-sharing-note" class="note">Only paired owner devices receive new entries. While paused, entries stay on this device.</p></section>');
+    const checks = el('<section class="card activity-checks" aria-label="Log verification"><details><summary>Checking activity…</summary><ul role="list"></ul></details><label class="toggle"><input disabled type="checkbox" class="switch" role="switch" aria-describedby="activity-sharing-note">Share this device’s activity</label><p id="activity-sharing-note" class="note">Only paired owner devices receive new entries. While paused, entries stay on this device.</p></section>');
     const summary = checks.querySelector("summary");
     const sharing = checks.querySelector("input");
     const form = el('<form class="activity-filter" aria-label="Filter activity" autocomplete="off"></form>');
@@ -42,7 +42,7 @@ function renderActivity() {
     const [apply, clear] = actions.querySelectorAll("button");
     const error = el('<div class="err" role="alert"></div>');
     form.append(actions, error);
-    const timeline = el('<section aria-label="Activity entries"><ol class="card activity-list"></ol><p class="note activity-empty" hidden>No matching activity.</p><button class="btn ghost activity-older" type="button" hidden>Load older entries</button></section>');
+    const timeline = el('<section aria-label="Activity entries"><ol role="list" class="card activity-list"></ol><p class="note activity-empty" hidden>No matching activity.</p><button class="btn ghost activity-older" type="button" hidden>Load older entries</button></section>');
     const list = timeline.querySelector("ol");
     const empty = timeline.querySelector("p");
     const older = timeline.querySelector("button");
@@ -56,6 +56,7 @@ function renderActivity() {
     });
 
     function showDevices(result) {
+        const names = new Map();
         const selected = device.value;
         device.replaceChildren(new Option("All devices", ""));
         const statuses = checks.querySelector("ul");
@@ -70,6 +71,7 @@ function renderActivity() {
         for (const d of result.devices) {
             const name = d.label + (d.removed ? " (removed)" : d.local && d.id !== "local" ? " (this device)" : "");
             const suffix = result.devices.some(other => other.id !== d.id && other.label === d.label) ? " · " + d.id : "";
+            names.set(d.id, name + suffix);
             device.appendChild(new Option(name + suffix, d.id));
             const li = document.createElement("li");
             const heading = document.createElement("strong");
@@ -89,14 +91,15 @@ function renderActivity() {
         }
         device.value = selected;
         sharing.checked = result.sharing;
+        return names;
     }
 
-    function eventRow(entry) {
+    function eventRow(entry, names) {
         const row = el('<li><div class="activity-head"><strong></strong><span class="activity-outcome"></span></div><p class="note"><span></span> · <time></time></p><p class="note activity-code"></p></li>');
         row.querySelector("strong").textContent = entry.description;
         row.dataset.outcome = entry.outcome;
         row.querySelector(".activity-outcome").textContent = entry.outcome[0].toUpperCase() + entry.outcome.slice(1);
-        row.querySelector("p span").textContent = entry.device + (entry.removed ? " (removed)" : "");
+        row.querySelector("p span").textContent = names.get(entry.deviceId);
         const time = row.querySelector("time");
         time.dateTime = entry.at;
         time.title = entry.at;
@@ -125,9 +128,9 @@ function renderActivity() {
             if (append) request.before = next;
             const result = await window.vault.activity(request);
             if (!current()) return;
-            showDevices(result);
+            const names = showDevices(result);
             if (!append) list.replaceChildren();
-            const rows = result.entries.map(eventRow);
+            const rows = result.entries.map(entry => eventRow(entry, names));
             list.append(...rows);
             next = result.next;
             older.hidden = !next;
