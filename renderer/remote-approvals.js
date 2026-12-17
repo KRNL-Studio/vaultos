@@ -28,7 +28,7 @@ const remoteFields = new Map([
 // overlong strings. Also reject them in the page rather than truncate a name.
 function remoteText(value) {
     if (typeof value !== "string" || !value.trim() || [...value].length > 256 ||
-        /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(value)) {
+        /[\p{Cc}\p{Default_Ignorable_Code_Point}\u2800]|[^\S ]/u.test(value)) {
         throw new Error("This request contains invalid text.");
     }
     return JSON.stringify(value);

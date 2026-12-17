@@ -605,7 +605,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             }
             _ => return Reply::error(405, "Method not allowed"),
         };
-        return tokio::task::spawn_blocking(move || human_admin(&shared, request))
+        return tokio::task::spawn_blocking(move || human_admin(&shared, request, pid))
             .await
             .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     }
@@ -711,7 +711,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             request.grants = s.access.live(store.lock_count());
             let Some(reply) = api::owner(store, &request) else {
                 return api::handle_with(store, &request, |store, agent, reply| {
-                    remote::added(&s, store, agent, &request, reply);
+                    remote::added(&s, store, agent, &request, reply, pid);
                 });
             };
             if s.auto_unlock && reply.status == 200
@@ -902,7 +902,11 @@ impl Drop for Confirming<'_> {
 
 /// GET supplies prompt requirements only. POST always verifies fresh credentials
 /// and executes under the same store lock, even if the caller skipped GET.
-fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -> Reply {
+fn human_admin(
+    shared: &Shared,
+    request: Option<vaultos_core::admin::Request>,
+    pid: Option<i32>,
+) -> Reply {
     use vaultos_core::admin::Admin;
     shared
         .with_store(|store| {
@@ -955,7 +959,7 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 .execute_for_owner(store, desktop)
                 .map_err(|e| Reply::from_error(&e))?;
             if connect {
-                remote::connected(shared, store, &result);
+                remote::connected(shared, store, &result, pid);
             }
             if let Some(id) = result["id"].as_str() {
                 revocations.apply(&shared.access, id);

@@ -167,6 +167,18 @@ function remoteRequest(access = true) {
     };
 }
 
+test("remote text rejects the same default-ignorable and blank characters as the signed protocol", () => {
+    const { context } = remotePage();
+    const ranges = JSON.parse(readFileSync(join(__dirname, "remote-untrusted-codepoints.json"), "utf8"));
+    for (const [start, end] of ranges) {
+        for (let point = parseInt(start, 16); point <= parseInt(end, 16); point++) {
+            assert.throws(() => context.remoteText("A" + String.fromCodePoint(point) + "B"), /invalid text/, "U+" + point.toString(16));
+        }
+    }
+    assert.equal(context.remoteText("Build server 東京"), '"Build server 東京"');
+    assert.throws(() => context.remoteText("    "), /invalid text/);
+});
+
 test("the remote review renders untrusted text literally and signs only the chosen request", async () => {
     for (const [index, choice] of [ "once", "hour", "until-revoked", "deny" ].entries()) {
         const { context, actions } = remotePage();

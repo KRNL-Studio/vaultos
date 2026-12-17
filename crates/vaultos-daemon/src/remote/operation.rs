@@ -25,6 +25,7 @@ pub(super) enum Operation {
         agent_id: String,
         project: String,
         keys: Vec<String>,
+        other_callers: Vec<String>,
     },
     Access {
         agent_id: String,
@@ -33,6 +34,68 @@ pub(super) enum Operation {
         minutes: u64,
         reason: String,
     },
+}
+
+/// A retry replaces the same caller's earlier intent even if its secret,
+/// scope or other arguments changed. Never use this for authorization.
+#[derive(PartialEq, Eq)]
+pub(super) enum Target {
+    Key(String, String),
+    Import(String),
+    Project(String),
+    Agent(String),
+    Access(String, String),
+    Pending(Option<String>),
+    Requests(Vec<String>),
+}
+
+impl Operation {
+    pub(super) fn requester(&self) -> Option<&str> {
+        match self {
+            Self::Access { agent_id, .. } | Self::Keys { agent_id, .. } => Some(agent_id),
+            Self::Admin(Admin::DecideAccess { reviews, .. }) if reviews.len() == 1 => {
+                Some(&reviews[0].agent_id)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn target(&self, description: &Description) -> Option<Target> {
+        let name = |fields: &[Field]| {
+            description
+                .details
+                .iter()
+                .find_map(|(field, names)| fields.contains(field).then(|| names.first()).flatten())
+                .map(|s| s.trim().to_lowercase())
+        };
+        let project = || name(&[Field::Projects, Field::CreateProject]);
+        Some(match self {
+            Self::Access { agent_id, .. } => Target::Access(agent_id.clone(), project()?),
+            Self::Admin(cmd) => match cmd {
+                Admin::Set { key, .. } | Admin::Remove { key, .. } | Admin::Approve { key, .. } => {
+                    Target::Key(project()?, key.clone())
+                }
+                Admin::ImportEnv { .. } => Target::Import(project()?),
+                Admin::CreateProject { .. }
+                | Admin::RenameProject { .. }
+                | Admin::DeleteProject { .. } => Target::Project(project()?),
+                Admin::Enroll(_)
+                | Admin::Grant { .. }
+                | Admin::Revoke { .. }
+                | Admin::Connect { .. } => Target::Agent(name(&[Field::Agent])?),
+                Admin::ApproveAll { project: filter } => {
+                    Target::Pending(filter.as_ref().and_then(|_| project()))
+                }
+                Admin::DecideAccess { reviews, .. } => {
+                    let mut ids: Vec<_> = reviews.iter().map(|r| r.id.clone()).collect();
+                    ids.sort();
+                    Target::Requests(ids)
+                }
+                _ => return None,
+            },
+            Self::Keys { .. } => return None, // merged per agent and project before publication
+        })
+    }
 }
 
 fn changed() -> Error {
@@ -484,6 +547,7 @@ impl Operation {
                 agent_id,
                 project,
                 keys,
+                other_callers,
             } => {
                 let agent = agent_by_id(store, agent_id)?;
                 let id = review.project(store, project, false)?.ok_or_else(changed)?;
@@ -498,6 +562,9 @@ impl Operation {
                 }
                 review.agent(agent);
                 review.list(Field::Keys, keys);
+                if !other_callers.is_empty() {
+                    review.list(Field::Caller, other_callers);
+                }
                 review
                     .targets
                     .push(json!(store.approval_targets(&id, Some(keys))?));

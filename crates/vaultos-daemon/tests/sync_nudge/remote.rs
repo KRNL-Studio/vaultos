@@ -911,3 +911,199 @@ fn remote_once_permits_one_job_and_project_revocation_still_stops_it() {
         Some(404)
     );
 }
+
+#[test]
+fn retry_replaces_the_same_callers_target_and_retires_even_an_in_flight_answer() {
+    let pair = Pair::new();
+    let create = |project: &str, value: &str| {
+        json!({"set":{
+            "project":project, "key":"RETRY", "value":value, "edit":false
+        }})
+    };
+    let original = pair.request(create("Project", "synthetic-first"));
+    let previous = pair.transfer().remove(0);
+    assert!(previous["createdAt"].as_u64().is_some_and(|v| v > 0));
+    let caller = previous["description"]["details"]
+        .as_array()
+        .expect("details")
+        .iter()
+        .find(|r| r[0] == "caller")
+        .expect("program")[1][0]
+        .as_str()
+        .expect("caller");
+    assert!(caller.contains("sync_nudge") || caller.starts_with("Executable unavailable"));
+    let retry = pair.request(create("project", "synthetic-correction"));
+    let another = pair.request(create("Other", "synthetic-third"));
+    assert_eq!(pair.collect(&original)["status"], "changed");
+    pair.decide(&previous, "once");
+    assert_eq!(pair.collect(&retry)["status"], "pending");
+    assert_eq!(pair.collect(&another)["status"], "pending");
+    let keys = admin(&pair.server.owner, json!({"keys":{"project":"Project"}}));
+    assert!(!keys.to_string().contains("RETRY"));
+    let waiting = pair.transfer();
+    assert_eq!(waiting.len(), 2);
+    assert!(!waiting.iter().any(|r| r["id"] == previous["id"]));
+    let corrected = waiting
+        .iter()
+        .find(|r| r.to_string().contains("Project"))
+        .expect("corrected");
+    pair.decide(corrected, "once");
+    assert_eq!(pair.collect(&retry)["status"], "approved");
+    assert!(
+        admin(&pair.server.owner, json!({"keys":{"project":"Project"}}))
+            .to_string()
+            .contains("RETRY")
+    );
+}
+
+fn added_key(agent: &Client, project: &str, key: &str) -> Value {
+    let out = agent
+        .request(
+            "POST",
+            &format!("/projects/{project}/secrets"),
+            Some(&json!({"key":key,"value":"synthetic-key-for-approval"})),
+        )
+        .expect("save key");
+    assert_eq!(out["injectApproved"], false);
+    assert_eq!(out["approval"]["status"], "pending");
+    out["approval"]["id"].clone()
+}
+
+fn addition_status(agent: &Client, id: &Value, cancel: bool) -> Value {
+    agent
+        .request(
+            "POST",
+            "/remote/status",
+            Some(&json!({"id":id, "cancel":cancel})),
+        )
+        .expect("private status")
+}
+
+#[test]
+fn key_burst_merges_without_crowding_out_the_owner_or_another_agent() {
+    let pair = Pair::new();
+    let mut ids = vec![added_key(&pair.agent, "Other", "KEY_0")];
+    let before = pair.transfer().remove(0);
+    for i in 1..=9 {
+        ids.push(added_key(&pair.agent, "Other", &format!("KEY_{i}")));
+    }
+    let other = added_key(&pair.other, "Other", "INDEPENDENT");
+    let own = pair.request(json!({"createProject":{"name":"OwnerCommand"}}));
+    let reviews = pair.transfer();
+    assert_eq!(reviews.len(), 3);
+    let batch = reviews
+        .iter()
+        .find(|r| r.to_string().contains("KEY_0"))
+        .expect("batch");
+    assert_ne!(batch["id"], before["id"]);
+    let shown = batch.to_string();
+    for (i, id) in ids.iter().enumerate() {
+        assert!(shown.contains(&format!("KEY_{i}")));
+        assert_eq!(addition_status(&pair.agent, id, false)["status"], "pending");
+        assert_eq!(addition_status(&pair.other, id, true)["status"], "expired");
+    }
+    assert!(!shown.contains("INDEPENDENT"));
+    assert!(!shown.contains("synthetic-key"));
+    assert_eq!(
+        addition_status(&pair.agent, &ids[1], true)["status"],
+        "canceled"
+    );
+    pair.decide(batch, "once");
+    let revised = pair.transfer();
+    let batch = revised
+        .iter()
+        .find(|r| r.to_string().contains("KEY_0"))
+        .expect("requeued");
+    assert!(!batch.to_string().contains("KEY_1"));
+    assert_eq!(
+        addition_status(&pair.agent, &ids[0], false)["status"],
+        "pending"
+    );
+    pair.decide(batch, "once");
+    for (i, id) in ids.iter().enumerate() {
+        let receipt = addition_status(&pair.agent, id, false);
+        if i == 1 {
+            assert_eq!(receipt["status"], "expired");
+        } else {
+            assert_eq!(receipt["status"], "approved");
+            assert_eq!(receipt["result"]["approved"], json!([format!("KEY_{i}")]));
+            assert_eq!(receipt["id"], *id);
+        }
+    }
+    assert_eq!(
+        addition_status(&pair.other, &other, false)["status"],
+        "pending"
+    );
+    let owner = revised
+        .iter()
+        .find(|r| r.to_string().contains("OwnerCommand"))
+        .expect("owner command");
+    pair.decide(owner, "once");
+    assert_eq!(pair.collect(&own)["status"], "approved");
+}
+
+#[test]
+fn agent_capacity_defers_another_project_and_requeues_it_after_a_decision() {
+    let pair = Pair::new();
+    admin(
+        &pair.server.owner,
+        json!({"createProject":{"name":"Third"}}),
+    );
+    admin(
+        &pair.server.owner,
+        json!({"grant":{"name":"Reader","projects":{"add":["Project","Third"],"remove":[]}}}),
+    );
+    let mut ids = Vec::new();
+    for (i, project) in ["Other", "Project", "Third"].iter().enumerate() {
+        ids.push(added_key(&pair.agent, project, &format!("WAIT_{i}")));
+    }
+    let waiting = pair.transfer();
+    assert_eq!(waiting.len(), 2);
+    assert!(!serde_json::to_string(&waiting)
+        .expect("list")
+        .contains("WAIT_2"));
+    assert_eq!(
+        addition_status(&pair.agent, &ids[2], false)["status"],
+        "pending"
+    );
+    pair.decide(&waiting[0], "once");
+    let now = pair.transfer();
+    let third = now
+        .iter()
+        .find(|r| r.to_string().contains("WAIT_2"))
+        .expect("deferred review");
+    pair.decide(third, "once");
+    assert_eq!(
+        addition_status(&pair.agent, &ids[2], false)["status"],
+        "approved"
+    );
+}
+
+#[test]
+fn denied_remote_agent_shares_the_local_cooldown_and_cannot_alert_via_keys() {
+    let pair = Pair::new();
+    let request = pair.access("read");
+    pair.decide(&pair.transfer()[0], "deny");
+    assert_eq!(
+        addition_status(&pair.agent, &request["id"], false)["status"],
+        "denied"
+    );
+    let body = json!({"project":"Project", "scopes":["read"], "reason":"A second synthetic test"});
+    let error = pair
+        .agent
+        .request("POST", "/access/request", Some(&body))
+        .expect_err("declined cooldown");
+    assert_eq!(error.status, Some(429));
+    assert!(error.message.contains("declined"));
+    let key = added_key(&pair.agent, "Other", "SILENT");
+    pair.other
+        .request("POST", "/access/request", Some(&body))
+        .expect("different agent");
+    let waiting = pair.transfer();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].to_string().contains("Other agent"));
+    assert_eq!(
+        addition_status(&pair.agent, &key, false)["status"],
+        "pending"
+    );
+}

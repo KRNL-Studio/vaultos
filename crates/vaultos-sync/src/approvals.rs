@@ -97,9 +97,16 @@ fn displayable(text: &str) -> bool {
     !text.trim().is_empty()
         && text.chars().count() <= 256
         && !text.chars().any(|c| {
+            // Default_Ignorable_Code_Point, the blank braille cell and
+            // non-ASCII spaces can disguise names even between visible
+            // characters. Keep this in sync with the renderer fixture.
             c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                || (c != ' ' && c.is_whitespace())
+                || matches!(c as u32, 0x00ad | 0x034f | 0x061c | 0x115f..=0x1160
+                    | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x200b..=0x200f
+                    | 0x202a..=0x202e | 0x2060..=0x206f | 0x2800 | 0x3164
+                    | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff0..=0xfff8
+                    | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff)
         })
 }
 
@@ -358,6 +365,16 @@ impl Channel {
         })
     }
 
+    /// Preflight for local queues. The signed request always repeats the
+    /// eligibility check against the current history at publication time.
+    pub fn can_review_project(&self, project: &str) -> bool {
+        let tag = scope::project_tag(project);
+        self.auth
+            .devices
+            .values()
+            .any(|d| d.role == Role::Owner && self.auth.scopes.allows(&tag, &d.id))
+    }
+
     /// Project IDs come from the locally resolved operation. An owner must
     /// be a recipient of *every* project in a combined review. Neither the
     /// cleartext names nor the list of project IDs go into the manifest.
@@ -367,7 +384,21 @@ impl Channel {
         digest: String,
         projects: &BTreeSet<String>,
     ) -> Result<Sent> {
-        if self.role() != Role::AgentServer {
+        self.request_at(description, digest, projects, now())
+    }
+
+    /// A delayed batch keeps its earliest creation time. Neither a retry
+    /// nor another addition can extend the original request's lifetime.
+    pub fn request_at(
+        &self,
+        description: Description,
+        digest: String,
+        projects: &BTreeSet<String>,
+        created_at: u64,
+    ) -> Result<Sent> {
+        let at = now();
+        if self.role() != Role::AgentServer || created_at > at || at - created_at >= REQUEST_SECONDS
+        {
             return Err(unavailable());
         }
         let tags: Vec<_> = projects.iter().map(|id| scope::project_tag(id)).collect();
@@ -387,7 +418,6 @@ impl Channel {
         if !description.valid() || !is_hex(&digest, 64) {
             return Err(invalid());
         }
-        let created_at = now();
         let binding = Binding {
             id: hex(&random_array::<32>()),
             server: self.keys.machine_id.clone(),

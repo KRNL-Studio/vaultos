@@ -153,6 +153,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Access {
+    pub(crate) fn decline(&self, agent_id: &str) {
+        lock(&self.declined).insert(agent_id.into(), Instant::now());
+    }
+
+    pub(crate) fn check_declined(&self, agent_id: &str) -> Result<(), Reply> {
+        let mut declined = lock(&self.declined);
+        declined.retain(|_, at| at.elapsed() < DECLINED_PAUSE);
+        if declined.contains_key(agent_id) {
+            return Err(Reply::error(
+                429,
+                "The human declined this agent's last request; wait a minute before asking again",
+            ));
+        }
+        Ok(())
+    }
+
     /// The grants still in force while the vault's lock count is `locks`.
     pub(crate) fn live(&self, locks: u64) -> Vec<Grant> {
         let mut g = lock(&self.grants);
@@ -304,13 +320,8 @@ pub(crate) async fn request(
         Some((id, name)) => (Some(id), name),
         None => (None, ask.project.clone()),
     };
-    if let Some(at) = lock(&shared.access.declined).get(&agent.id) {
-        if at.elapsed() < DECLINED_PAUSE {
-            return Reply::error(
-                429,
-                "The human declined this agent's last request; wait a minute before asking again",
-            );
-        }
+    if let Err(reply) = shared.access.check_declined(&agent.id) {
+        return reply;
     }
     let confirm = lock(&shared.access.confirm).clone();
     let Some(confirm) = confirm else {
@@ -343,7 +354,7 @@ pub(crate) async fn request(
         .ok()
         .flatten();
     if answer != Some(true) {
-        lock(&shared.access.declined).insert(agent.id.clone(), Instant::now());
+        shared.access.decline(&agent.id);
         return not_granted();
     }
     let ttl = Duration::from_secs(ask.minutes * 60);

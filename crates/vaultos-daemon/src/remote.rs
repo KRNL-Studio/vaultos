@@ -1,12 +1,14 @@
 //! Server operations live only in this owner's memory. The store lock
 //! serializes enqueue, cancellation, state recheck, consumption, and use.
 //! Incoming reviews and outgoing decisions have no authority on their own.
+mod keys;
 mod operation;
 
 use crate::api::{self, Reply};
 use crate::human::Peer;
 use crate::server::Shared;
-use operation::Operation;
+use keys::Addition;
+use operation::{Operation, Target};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -27,7 +29,12 @@ use vaultos_sync::{Role, Sync};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const RATE: usize = 12;
-const MAX_RECEIPTS: usize = 64;
+const MAX_RECEIPTS: usize = 128;
+const AGENT_LIMIT: usize = 2;
+const AGENT_RATE: usize = 4;
+// Leave room both in the local queue and in the receiving owner's
+// independent per-server admission budget for the owner's commands.
+const AGENT_SLOTS: usize = MAX_REQUESTS - 2;
 /// Enough room for a 1 MiB .env plus JSON escaping. Descriptions have
 /// their own much smaller limit, enforced independently on both devices.
 pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
@@ -39,7 +46,9 @@ pub(crate) struct Remote(Mutex<State>);
 struct State {
     pending: Vec<Pending>,
     finished: VecDeque<Receipt>,
-    requests: VecDeque<Instant>,
+    requests: VecDeque<(Instant, Option<String>)>,
+    queued: VecDeque<Addition>,
+    retry_keys_at: Option<Instant>,
     reviews: Vec<Review>,
     answers: BTreeMap<String, Answer>,
     admissions: VecDeque<(Instant, String, String)>,
@@ -51,6 +60,8 @@ struct Pending {
     deadline: Instant,
     key: Key32,
     operation: Operation,
+    target: Option<Target>,
+    requester: Option<String>,
     caller: String,
 }
 
@@ -59,8 +70,9 @@ enum Claim {
     Local(SecretString),
     /// Agent requests are also bound to the exact requesting credential.
     Agent(SecretString),
-    /// Several independent key additions may be batched for one agent.
-    Added(SecretString),
+    /// Pollers only know their local IDs. Replacing a signed batch does
+    /// not invalidate another addition's receipt or expose its keys.
+    Keys(Vec<Addition>),
     /// An automatic notification about an already pending key or project.
     Detached,
 }
@@ -71,9 +83,17 @@ impl Claim {
             (Self::Local(secret), Some(ticket), None) => {
                 ct_eq(secret.expose().as_bytes(), ticket.as_bytes())
             }
-            (Self::Agent(hash) | Self::Added(hash), None, Some(token)) => {
+            (Self::Agent(hash), None, Some(token)) => {
                 ct_eq(hash.expose().as_bytes(), token_hash(token).as_bytes())
             }
+            _ => false,
+        }
+    }
+
+    fn same_caller(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(_), Self::Local(_)) | (Self::Detached, Self::Detached) => true,
+            (Self::Agent(a), Self::Agent(b)) => a == b,
             _ => false,
         }
     }
@@ -115,6 +135,12 @@ fn audit(
 
 impl State {
     fn finish(&mut self, id: String, claim: Claim, reply: Reply) {
+        if let Claim::Keys(additions) = claim {
+            for addition in additions {
+                self.finish_addition(addition, &reply);
+            }
+            return;
+        }
         if !matches!(claim, Claim::Detached) {
             if self.finished.len() >= MAX_RECEIPTS {
                 self.finished.pop_front();
@@ -131,14 +157,46 @@ impl State {
     fn prune(&mut self) -> bool {
         let before = self.pending.len();
         let at = now();
-        self.pending
-            .retain(|p| p.sent.expires_at() > at && Instant::now() < p.deadline);
+        self.pending.retain_mut(|p| {
+            let live = p.sent.expires_at() > at && Instant::now() < p.deadline;
+            if !live {
+                if let Claim::Keys(items) = &mut p.claim {
+                    // Only the oldest member necessarily expired.
+                    self.queued.extend(items.drain(..).filter(|a| a.live(at)));
+                }
+            }
+            live
+        });
         self.finished
             .retain(|r| r.at.elapsed() < Duration::from_secs(REQUEST_SECONDS));
-        self.requests.retain(|t| t.elapsed() < MINUTE);
+        self.requests.retain(|(t, _)| t.elapsed() < MINUTE);
+        self.queued.retain(|a| a.live(at));
         self.reviews.retain(|r| r.expires_at > at);
         self.admissions.retain(|(t, _, _)| t.elapsed() < MINUTE);
-        self.pending.len() != before
+        let retry =
+            !self.queued.is_empty() && self.retry_keys_at.is_some_and(|t| Instant::now() >= t);
+        if retry {
+            self.retry_keys_at = None;
+        }
+        self.pending.len() != before || retry
+    }
+
+    fn has_capacity(&self, agent: Option<&str>, replacing: Option<usize>) -> bool {
+        let active = self
+            .pending
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != replacing);
+        if active.clone().count() >= MAX_REQUESTS || self.requests.len() >= RATE {
+            return false;
+        }
+        let Some(agent) = agent else { return true };
+        let agents = active.filter_map(|(_, p)| p.requester.as_deref());
+        let recent = self.requests.iter().filter_map(|(_, id)| id.as_deref());
+        agents.clone().count() < AGENT_SLOTS
+            && agents.filter(|id| *id == agent).count() < AGENT_LIMIT
+            && recent.clone().count() < AGENT_SLOTS
+            && recent.filter(|id| *id == agent).count() < AGENT_RATE
     }
 
     fn receive_reviews(&mut self, channel: &Channel, inbox: Inbox) {
@@ -209,6 +267,9 @@ impl State {
             {
                 status(&id, "expired")
             } else if answer.choice() == Choice::Deny {
+                if let Some(agent) = p.requester.as_deref().or_else(|| p.operation.requester()) {
+                    shared.access.decline(agent);
+                }
                 let _ = audit(store, "remote_denied", &id, answer.owner(), answer.choice());
                 status(&id, "denied")
             } else if let Some(prepared) = p
@@ -248,10 +309,18 @@ impl Remote {
 
     pub(crate) fn review_ids(&self) -> Vec<String> {
         let at = now();
-        self.state()
+        let state = self.state();
+        // Prefer the latest arrival when a wake-up delivers a whole
+        // batch. The server appends retries after outstanding requests.
+        let mut reviews: Vec<_> = state
             .reviews
             .iter()
+            .rev()
             .filter(|review| review.expires_at > at)
+            .collect();
+        reviews.sort_by_key(|r| std::cmp::Reverse(r.created_at));
+        reviews
+            .into_iter()
             .map(|review| review.id.clone())
             .collect()
     }
@@ -283,10 +352,11 @@ impl Remote {
         };
         let mut state = self.state();
         let queued = state.answers.len() + state.pending.len();
-        state.prune();
+        let pruned = state.prune();
         match channel.role() {
             Role::Owner => {
                 state.pending.clear();
+                state.queued.clear();
                 state.receive_reviews(&channel, inbox);
             }
             Role::AgentServer => {
@@ -297,7 +367,7 @@ impl Remote {
         }
         // Only an actual local change schedules a normal follow-up round.
         // A bare or repeated nudge cannot turn a pull into a push.
-        if pull_only && queued > state.answers.len() + state.pending.len() {
+        if pull_only && (pruned || queued > state.answers.len() + state.pending.len()) {
             shared.autosync.approval_changed();
         }
     }
@@ -305,7 +375,7 @@ impl Remote {
     pub(crate) fn packets(
         &self,
         shared: &Shared,
-        store: &Store,
+        store: &mut Store,
         sync: &Sync,
     ) -> Option<Vec<Packet>> {
         if enabled(shared, store).is_err() {
@@ -314,6 +384,9 @@ impl Remote {
         let channel = sync.approval_channel(store).ok()?;
         let mut state = self.state();
         state.prune();
+        if channel.role() == Role::AgentServer {
+            state.issue_keys(store, &channel, &shared.access);
+        }
         let packets = state
             .pending
             .iter()
@@ -337,29 +410,54 @@ impl Remote {
         let channel = channel(shared, store, Role::AgentServer)?;
         let mut state = self.state();
         state.prune();
-        if state.pending.len() >= MAX_REQUESTS || state.requests.len() >= RATE {
-            return Err(Reply::error(
-                429,
-                "Too many remote approval requests. Wait a minute.",
-            ));
+        let requester = match &operation {
+            // Enrollment has no prior token. Group reissues under the
+            // existing agent ID and new names under their normalized name.
+            Operation::Admin(
+                Admin::Enroll(vaultos_core::agents::Enrollment { name, .. })
+                | Admin::Connect { name, .. },
+            ) => Some(
+                store
+                    .enrollment_agent(name)
+                    .map_err(|_| invalid())?
+                    .map_or_else(
+                        || format!("enrollment:{}", name.trim().to_lowercase()),
+                        |a| a.id,
+                    ),
+            ),
+            _ if matches!(claim, Claim::Local(_)) => None,
+            _ => operation.requester().map(str::to_owned),
+        };
+        let agent = requester.as_deref();
+        if let Some(id) = agent {
+            shared.access.check_declined(id)?;
         }
-        if let Claim::Agent(hash) = &claim {
-            if state
-                .pending
-                .iter()
-                .any(|p| matches!(&p.claim, Claim::Agent(h) if h == hash))
-            {
-                return Err(Reply::error(
-                    429,
-                    "This agent already has a request waiting for approval.",
-                ));
-            }
+        let full = || Reply::error(429, "Too many remote approval requests. Wait a minute.");
+        if state.requests.len() >= RATE {
+            return Err(full());
         }
-        state.requests.push_back(Instant::now());
         let key = Key32::random();
-        let prepared = operation
-            .prepare(store, &key, &caller)
-            .map_err(|_| invalid())?;
+        let prepared = operation.prepare(store, &key, &caller).map_err(|_| {
+            if state.has_capacity(agent, None) {
+                state
+                    .requests
+                    .push_back((Instant::now(), agent.map(str::to_owned)));
+            }
+            invalid()
+        })?;
+        let target = operation.target(&prepared.description);
+        let replacing = state.pending.iter().position(|p| {
+            target.is_some()
+                && p.target == target
+                && p.caller == caller
+                && p.claim.same_caller(&claim)
+        });
+        if !state.has_capacity(agent, replacing) {
+            return Err(full());
+        }
+        state
+            .requests
+            .push_back((Instant::now(), agent.map(str::to_owned)));
         let sent = channel
             .request(prepared.description, prepared.digest, &prepared.projects)
             .map_err(|e| {
@@ -374,7 +472,15 @@ impl Remote {
         if let Claim::Local(secret) = &claim {
             response["ticket"] = json!(secret.expose());
         }
+        // Retire the previous binding only once the new review can be sent.
+        if let Some(i) = replacing {
+            let old = state.pending.remove(i);
+            let id = old.sent.id();
+            state.finish(id.into(), old.claim, status(id, "changed"));
+        }
         state.pending.push(Pending {
+            target,
+            requester,
             sent,
             claim,
             deadline: Instant::now() + Duration::from_secs(REQUEST_SECONDS),
@@ -398,6 +504,12 @@ impl Remote {
             |id: &str, claim: &Claim| id == poll.id && claim.matches(poll.ticket.as_deref(), token);
         if let Some(i) = state.finished.iter().position(|r| matches(&r.id, &r.claim)) {
             return state.finished.remove(i).expect("located receipt").reply;
+        }
+        if let Some(reply) = state.poll_addition(&poll, token) {
+            if poll.cancel {
+                shared.autosync.approval_changed();
+            }
+            return reply;
         }
         if let Some(i) = state
             .pending
@@ -589,7 +701,7 @@ pub(crate) fn route(
                         shared,
                         store,
                         Operation::Admin(command),
-                        Peer::of(pid).named(),
+                        crate::enrollment::caller(&Peer::of(pid)),
                         Claim::Local(ticket),
                     )
                 }
@@ -639,7 +751,7 @@ pub(crate) fn access(
                     minutes: ask.minutes,
                     reason: ask.reason,
                 },
-                Peer::of(pid).named(),
+                crate::enrollment::caller(&Peer::of(pid)),
                 claim,
             )
         })
@@ -647,7 +759,7 @@ pub(crate) fn access(
 }
 
 /// Already saved local requests stay pending if sync is off, full, or halted.
-pub(crate) fn connected(shared: &Shared, store: &mut Store, result: &Value) {
+pub(crate) fn connected(shared: &Shared, store: &mut Store, result: &Value, pid: Option<i32>) {
     if let Some(id) = result["requestId"].as_str() {
         let req = Submission::Approve {
             ids: vec![id.into()],
@@ -658,7 +770,7 @@ pub(crate) fn connected(shared: &Shared, store: &mut Store, result: &Value) {
                 shared,
                 store,
                 Operation::Admin(command),
-                "vaultos connect".into(),
+                crate::enrollment::caller(&Peer::of(pid)),
                 Claim::Detached,
             );
         }
@@ -671,6 +783,7 @@ pub(crate) fn added(
     agent: &Agent,
     req: &api::Request,
     reply: &mut Reply,
+    pid: Option<i32>,
 ) {
     if req.method != "POST" || reply.status != 200 || req.agent_token.is_none() {
         return;
@@ -707,22 +820,15 @@ pub(crate) fn added(
         })
         .collect();
     if !keys.is_empty() {
-        let claim = match agent.credential_hash() {
-            Some(hash) if !agent.one_use() => Claim::Added(SecretString::new(hash)),
-            _ => Claim::Detached,
-        };
-        if let Ok(mut request) = shared.remote.submit(
+        if let Ok(approval) = shared.remote.queue_keys(
             shared,
             store,
-            Operation::Keys {
-                agent_id: agent.id.clone(),
-                project,
-                keys,
-            },
-            "Agent-created keys".into(),
-            claim,
+            agent,
+            &project,
+            keys,
+            crate::enrollment::caller(&Peer::of(pid)),
         ) {
-            reply.body["approval"] = request.body.take();
+            reply.body["approval"] = approval;
         } else if crate::autosync::settings(store).0 {
             reply.body["approval"] = json!({"status":"unavailable"});
         }

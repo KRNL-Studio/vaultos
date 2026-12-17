@@ -1,6 +1,7 @@
 //! Approval wait shared by the two CLIs. The capability used to poll an
 //! admin operation stays in this process. Only its public request ID is printed.
 use crate::{emit, Fail, Result};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{IsTerminal, Read, Write};
@@ -30,6 +31,36 @@ pub struct Wait<'a> {
     client: &'a Client,
     tty: Option<File>,
     seconds: u64,
+    signals: Option<DeferredSignals>,
+}
+
+/// Both CLIs are single-threaded. Block only during submission and the
+/// bounded wait, then restore the original mask to deliver the signal
+/// after racing cancellation against the decision under the daemon lock.
+#[derive(Debug)]
+struct DeferredSignals(SigSet);
+
+const INTERRUPTS: [Signal; 3] = [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP];
+
+impl DeferredSignals {
+    fn interrupted(&self) -> bool {
+        let mut pending = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: sigpending initializes this set on success. sigismember
+        // only reads it, with valid signal numbers from the same platform.
+        unsafe {
+            libc::sigpending(pending.as_mut_ptr()) != 0
+                || INTERRUPTS.iter().any(|&signal| {
+                    !self.0.contains(signal)
+                        && libc::sigismember(pending.as_ptr(), signal as libc::c_int) != 0
+                })
+        }
+    }
+}
+
+impl Drop for DeferredSignals {
+    fn drop(&mut self) {
+        let _ = self.0.thread_set_mask();
+    }
 }
 
 fn finished(status: &str, id: &Value, expires: &Value) -> Result<Fail> {
@@ -101,6 +132,7 @@ impl Options {
             Ok(client) => Ok(Some(Wait {
                 client,
                 tty,
+                signals: None,
                 seconds: if self.remote {
                     self.wait.unwrap_or(120)
                 } else {
@@ -121,6 +153,7 @@ fn enter(tty: &mut File) -> Result<bool> {
     // Return. O_NONBLOCK is on our own open file description.
     let mut bytes = Zeroizing::new([0u8; 256]);
     match tty.read(&mut *bytes) {
+        Ok(0) => Err(Fail::new("Approval terminal disconnected")),
         Ok(n) => Ok(bytes[..n].contains(&b'\n')),
         Err(e)
             if matches!(
@@ -137,6 +170,16 @@ fn enter(tty: &mut File) -> Result<bool> {
 }
 
 impl Wait<'_> {
+    /// Arm immediately before sending, including agent add/import which
+    /// return their approval ticket as part of the mutation response.
+    pub fn arm(mut self) -> Result<Self> {
+        let previous = SigSet::from_iter(INTERRUPTS)
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+            .map_err(|_| Fail::new("Cannot prepare to cancel an interrupted approval"))?;
+        self.signals = Some(DeferredSignals(previous));
+        Ok(self)
+    }
+
     /// None is returned only when cancellation won the race with delivery.
     pub fn command(self, command: &Admin, overwrite: Option<&[String]>) -> Result<Option<Value>> {
         let credential = matches!(command, Admin::Enroll(_) | Admin::Connect { .. });
@@ -151,22 +194,24 @@ impl Wait<'_> {
     }
 
     fn submit(self, mut body: Value, credential: bool) -> Result<Option<Value>> {
+        let waiting = self.arm()?;
         let submitted =
-            self.client
+            waiting
+                .client
                 .owner_within("POST", "/remote/request", Some(&body), STATUS_TIMEOUT);
         scrub_json(&mut body);
         // A definitive refusal means no request was queued. A transport
         // error is ambiguous, so never retry it with local credentials.
         let mut request = match submitted {
             Ok(request) => request,
-            Err(e) if self.tty.is_some() && matches!(e.status, Some(400 | 429 | 503)) => {
+            Err(e) if waiting.tty.is_some() && matches!(e.status, Some(400 | 429 | 503)) => {
                 eprintln!("Remote approval unavailable. {}", e.message);
                 return Ok(None);
             }
             Err(e) if e.status == Some(503) => return Err(unavailable(&e.message)),
             Err(e) => return Err(e.into()),
         };
-        let response = self.wait(&request, credential);
+        let response = waiting.wait(&request, credential);
         scrub_json(&mut request);
         response
     }
@@ -195,10 +240,19 @@ impl Wait<'_> {
     }
 
     pub fn access(self, body: &Value) -> Result<Value> {
-        let request =
-            self.client
-                .request_within("POST", "/access/request", Some(body), STATUS_TIMEOUT)?;
-        self.wait(&request, false)?
+        let waiting = self.arm()?;
+        let request = waiting
+            .client
+            .request_within("POST", "/access/request", Some(body), STATUS_TIMEOUT)
+            .map_err(|e| {
+                if e.status == Some(503) {
+                    unavailable(&e.message)
+                } else {
+                    e.into()
+                }
+            })?;
+        waiting
+            .wait(&request, false)?
             .ok_or_else(|| Fail::new("Approval was canceled"))
     }
 
@@ -207,20 +261,27 @@ impl Wait<'_> {
         if request["status"] != "pending" || !id.is_string() {
             return Err(Fail::new("Invalid approval response from the daemon"));
         }
-        if let Some(tty) = &mut self.tty {
+        let prompt_failed = self.tty.as_mut().is_some_and(|tty| {
             writeln!(
                 tty,
                 "Waiting for approval on your Mac. Press Enter to type the password instead."
             )
-            .map_err(|_| Fail::new("Cannot display the approval prompt"))?;
-        }
+            .is_err()
+        });
         let deadline = Instant::now() + Duration::from_secs(self.seconds);
         loop {
-            let fallback = self.tty.as_mut().map(enter).transpose()?.unwrap_or(false);
+            let input = self.tty.as_mut().map(enter).transpose();
+            let interrupted_wait = prompt_failed
+                || input.is_err()
+                || self
+                    .signals
+                    .as_ref()
+                    .is_some_and(DeferredSignals::interrupted);
+            let fallback = !interrupted_wait && matches!(input, Ok(Some(true)));
             let left = deadline.saturating_duration_since(Instant::now());
             // A new credential can only be delivered to this live process.
             // Cancel at timeout to avoid stranding it in a receipt.
-            let cancel = fallback || (credential && left.is_zero());
+            let cancel = interrupted_wait || fallback || (credential && left.is_zero());
             if !cancel && left.is_zero() {
                 let expired = request["expiresAt"]
                     .as_u64()

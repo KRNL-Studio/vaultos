@@ -342,6 +342,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
             }
             let mut body = Value::Object(body);
             let route = format!("/projects/{}/secrets", enc(&project));
+            let wait = wait.map(remote::Wait::arm).transpose()?;
             let r = if wait.is_some() {
                 client.request_within("POST", &route, Some(&body), remote::STATUS_TIMEOUT)
             } else {
@@ -374,6 +375,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
             if create_project {
                 body["createProject"] = json!(true);
             }
+            let wait = wait.map(remote::Wait::arm).transpose()?;
             let result = if wait.is_some() {
                 client.request_within("POST", "/import", Some(&body), remote::STATUS_TIMEOUT)?
             } else {

@@ -286,6 +286,23 @@ fn removed_or_demoted_owner_and_old_history_cannot_decide() {
 }
 
 #[test]
+fn review_text_rejects_the_same_invisible_characters_as_the_renderer() {
+    let ranges: Vec<[String; 2]> = serde_json::from_str(include_str!(
+        "../../../../test/remote-untrusted-codepoints.json"
+    ))
+    .expect("shared Unicode fixture");
+    for [start, end] in ranges {
+        let hex = |s: &str| u32::from_str_radix(s, 16).expect("code point");
+        for point in hex(&start)..=hex(&end) {
+            let c = char::from_u32(point).expect("valid scalar");
+            assert!(!displayable(&format!("A{c}B")), "U+{point:04X}");
+        }
+    }
+    assert!(displayable("Build server 東京"));
+    assert!(!displayable("    "));
+}
+
+#[test]
 fn invalid_times_expiry_and_untrusted_display_limits_fail_closed() {
     let d = Devices::new();
     let (sent, mut checked, review) = d.submit(Command::CreateProject);

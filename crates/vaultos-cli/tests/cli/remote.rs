@@ -42,6 +42,10 @@ fn setup(home: &Env, remote: &Path, label: &str) -> (Store, Sync, Value) {
 }
 
 fn pair() -> (Device, Device) {
+    pair_with_scope(false)
+}
+
+fn pair_with_scope(restricted: bool) -> (Device, Device) {
     let owner = Env::new();
     let server = Env::new();
     let remote = server.root.join("remote.git");
@@ -72,6 +76,23 @@ fn pair() -> (Device, Device) {
     sa.push_remote(&mut a, None).expect("publish");
     sb.pull_remote(&mut b, false).expect("verify");
     b.create_project("Demo", "human").expect("project");
+    if restricted {
+        b.set_item(
+            "Demo",
+            &vaultos_core::Fields {
+                key: "FIXTURE".into(),
+                value: Some(SecretString::new("synthetic-only")),
+                ..Default::default()
+            },
+            "human",
+        )
+        .expect("non-empty project");
+        sb.push_remote(&mut b, None).expect("send project");
+        sa.pull_remote(&mut a, false).expect("receive project");
+        sa.scope_set(&mut a, "Demo", &[ib["id"].as_str().expect("server").into()])
+            .expect("restrict to server");
+        sb.pull_remote(&mut b, false).expect("receive scope");
+    }
     drop((a, b));
     let owner = Device::start(owner);
     let server = Device::start(server);
@@ -200,6 +221,29 @@ fn collect(mut child: Child, code: i32) -> Value {
     );
     assert!(out.stderr.is_empty());
     serde_json::from_str(&text).expect("JSON")
+}
+
+#[test]
+fn no_eligible_project_owner_refuses_remote_approval_immediately() {
+    let (owner, server) = pair_with_scope(true);
+    let refused = collect(
+        server.spawn(
+            false,
+            &["--remote", "add", "Demo", "PRIVATE", "--wait", "60"],
+            VALUE,
+        ),
+        6,
+    );
+    assert_eq!(refused["status"], "unavailable");
+    assert!(refused["message"]
+        .as_str()
+        .is_some_and(|s| s.contains("password")));
+    server.round();
+    owner.round();
+    assert!(owner.handle.remote_ids().is_empty());
+    let keys = server.env.admin(&["keys", "Demo"]).json();
+    assert_eq!(keys.as_array().expect("original fixture").len(), 1);
+    assert_eq!(keys[0]["key"], "FIXTURE");
 }
 
 #[test]
@@ -370,5 +414,63 @@ fn remote_flag_is_explicit_bounded_and_fails_without_an_owner() {
         vec!["--remote", "approvals", "list"],
     ] {
         assert_eq!(env.human(&args, "").code, 2);
+    }
+}
+
+#[test]
+fn remote_cli_interrupt_termination_and_hangup_cancel_the_visible_request() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::os::unix::process::ExitStatusExt;
+
+    let (owner, server) = pair();
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        let mut child = server.spawn(
+            false,
+            &["--remote", "add", "Demo", "RETRY", "--wait", "60"],
+            VALUE,
+        );
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while owner.handle.remote_ids().is_empty() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("interrupted approval never reached the owner");
+            }
+            server.round();
+            owner.round();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let reviews = owner.env.admin(&["approvals", "list"]).json();
+        assert_eq!(reviews.as_array().expect("reviews").len(), 1);
+        let caller = reviews[0]["description"]["details"]
+            .as_array()
+            .expect("details")
+            .iter()
+            .find(|r| r[0] == "caller")
+            .expect("caller")[1][0]
+            .as_str()
+            .expect("name");
+        #[cfg(target_os = "linux")]
+        assert!(
+            caller == "Executable unavailable (process name \"vaultos\")"
+                || caller.ends_with("/vaultos\"")
+        );
+        assert_ne!(caller, "vaultos");
+        kill(Pid::from_raw(child.id().try_into().expect("pid")), signal).expect("signal");
+        let end = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().expect("child").is_none() {
+            if Instant::now() >= end {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("waiting client did not exit after {signal:?}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(child.wait().expect("exit").signal(), Some(signal as i32));
+        server.round();
+        owner.round();
+        assert!(owner.handle.remote_ids().is_empty());
+        assert_eq!(server.env.admin(&["keys", "Demo"]).json(), json!([]));
     }
 }
