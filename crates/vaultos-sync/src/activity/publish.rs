@@ -3,6 +3,13 @@
 use super::*;
 use archive::Archive;
 
+struct Round {
+    current: Option<AuditHead>,
+    refresh: Refresh,
+    manual: bool,
+    git: bool,
+}
+
 struct Edit {
     path: String,
     before: Option<Vec<u8>>,
@@ -31,7 +38,27 @@ impl Head {
     fn next_batches(&mut self, store: &Store, current: &AuditHead) -> Result<Vec<SignedBatch>> {
         let previous = self.local_through();
         match store.activity_batches(&self.group, &self.device, &previous, PER_ROUND) {
-            Ok(batches) => return Ok(batches),
+            Ok(batches) => {
+                // A reset before the first upload still needs a signed
+                // boundary, even though both chains start at genesis.
+                if let Some(first) =
+                    batches
+                        .first()
+                        .and_then(|b| b.batch.events.first())
+                        .filter(|e| {
+                            e.seq == 1
+                                && e.action == vaultos_core::audit::RESET
+                                && self.restarts.is_empty()
+                        })
+                {
+                    self.restarts.push(Restart {
+                        previous: self.through.clone(),
+                        start: previous,
+                        at: first.at.clone(),
+                    });
+                }
+                return Ok(batches);
+            }
             Err(vaultos_core::Error::Audit(_)) => {}
             Err(e) => return Err(e.into()),
         }
@@ -99,13 +126,13 @@ impl Sync {
         keys: &Keys,
         auth: &Authority,
         archive: &Archive,
-        heartbeat_changed: bool,
-        git: bool,
+        round: &Round,
     ) -> Result<(SignedHead, Vec<Edit>)> {
         auth.require_member(keys)?;
         let device = &auth.devices[&keys.machine_id];
         let sharing = store.shares_activity()?;
-        let current = store.activity_head().ok();
+        let current = round.current.clone();
+        let git = round.git;
         let counter = self
             .read_index(keys)?
             .seen_manifests
@@ -113,7 +140,7 @@ impl Sync {
             .map(|s| s.counter);
         let prior = archive.published.as_ref().map(|p| &p.head);
         let old = self
-            .activity_head(auth, device, prior)
+            .activity_head(auth, device, prior, None)
             .map_err(|_| unavailable())?;
         // New installations start at pairing. On upgrade, establish a
         // checkpoint at the first push instead of publishing old history.
@@ -151,13 +178,23 @@ impl Sync {
             if git && !self.git.committed_files(&h.paths()) {
                 return Err(unavailable());
             }
-            if h.sharing == sharing
-                && h.unavailable == blocked
-                && (!sharing
-                    || blocked
-                    || (Some(h.local_through()) == current && h.manifest_counter == counter))
-            {
-                return Ok((previous.clone(), Vec::new()));
+            if h.sharing == sharing && h.unavailable == blocked {
+                // Automatic secret pushes can refresh the heartbeat every
+                // few seconds. Measure the interval from the last encrypted
+                // window, independently of those material changes.
+                let batching = !round.manual
+                    && round.refresh != Refresh::Due
+                    && ms(&h.at)
+                        .is_some_and(|t| (0..HEARTBEAT_REFRESH_MS).contains(&(now_ms() - t)));
+                if blocked
+                    || current.is_none()
+                    || (sharing
+                        && (batching
+                            || (Some(h.local_through()) == current
+                                && h.manifest_counter == counter)))
+                {
+                    return Ok((previous.clone(), Vec::new()));
+                }
             }
         }
         if !real_dir(&self.dir(DIR))? {
@@ -172,15 +209,22 @@ impl Sync {
             }
         }
         let mut edits = Vec::new();
-        if let Some(current) = current
-            .filter(|head| sharing && (h.local_through() != *head || h.manifest_counter != counter))
+        if let Some(current) =
+            current.filter(|head| h.local_through() != *head || h.manifest_counter != counter)
         {
             let batches = h.next_batches(store, &current)?;
             // Access decisions are logged just *after* Git confirms delivery.
             // Don't turn a push immediately following that receipt into a
             // second commit. The next heartbeat or other event carries it.
             if let Some(previous) = &old {
-                if !heartbeat_changed
+                if !sharing
+                    && !h.sharing
+                    && batches.is_empty()
+                    && h.restarts == previous.head.restarts
+                {
+                    return Ok((previous.clone(), Vec::new()));
+                }
+                if round.refresh == Refresh::Idle
                     && h.restarts == previous.head.restarts
                     && h.manifest_counter == counter
                     && h.sharing == sharing
@@ -243,9 +287,14 @@ impl Sync {
                     authority: auth.head().into(),
                 };
                 let path = part.path(&device.id);
-                if regular_file(&self.rel(&path), true, MAX_CIPHER)?.is_some() {
-                    // Never adopt a stray file in this checkout.
-                    return Err(unavailable());
+                // With folder sync a crash can leave the next ciphertext
+                // without a checkpoint. Never adopt it or touch a peer's
+                // files. Regenerate only the next unclaimed slot.
+                if self.rel(&path).symlink_metadata().is_ok() {
+                    if git {
+                        return Err(unavailable());
+                    }
+                    self.quarantine_activity(&BTreeSet::from([self.rel(&path)]))?;
                 }
                 edits.push(Edit {
                     path,
@@ -303,30 +352,64 @@ impl Sync {
             before,
             after: Some(bytes),
         });
+        // Install the checkpoint before pruning. A folder reader can
+        // always finish the old window until the new one is complete.
+        edits.sort_by_key(|edit| edit.after.is_none());
         Ok((signed, edits))
     }
 
-    /// Commit *only* paths just produced above. If Git ignores or transforms
-    /// one of them, restore the optional edits and retry the heartbeat alone.
+    /// Commit only paths just generated. If Git ignores or transforms
+    /// one of them, restore the optional edits and report failure in the
+    /// independently signed heartbeat.
     fn share_activity(
         &self,
         store: &Store,
         keys: &Keys,
-        beat: Option<(&str, &str)>,
-        heartbeat_changed: bool,
+        round: &Round,
+        wrote: &mut Wrote,
     ) -> Result<Option<git::Commit>> {
         let auth = self.authority(keys)?;
-        // A detached control checkout must still honor the live device's
-        // published pin. Its provisional head isn't accepted until delivery.
-        let mut archive = Archive::load(store.data_dir(), keys)?;
-        let (signed, edits) = self.prepare_activity(
-            store,
-            keys,
-            &auth,
-            &archive,
-            heartbeat_changed,
-            beat.is_some(),
-        )?;
+        let live = self.data_dir == store.data_dir();
+        let mut archive = if live {
+            self.activity_archive(keys, true)?
+        } else {
+            // A detached control checkout must honor the live pin without
+            // accepting its provisional publication before delivery.
+            Archive::load(store.data_dir(), keys)?
+        };
+        let prepare = || self.prepare_activity(store, keys, &auth, &archive, round);
+        let (signed, edits) = match prepare() {
+            Ok(prepared) => prepared,
+            Err(_) if round.git && live => {
+                self.restore_published(keys, &auth, &archive)?;
+                wrote.activity_warning =
+                    Some("Recovered the previous signed activity window".into());
+                prepare()?
+            }
+            Err(e) => return Err(e),
+        };
+        let h = &signed.head;
+        let failed = h.unavailable || wrote.activity_warning.is_some();
+        let report = Progress {
+            revision: h.revision,
+            latest: round
+                .current
+                .as_ref()
+                .or(store.activity_head().ok().as_ref())
+                .map_or_else(|| h.local_through().seq, |head| head.seq),
+            failed,
+        };
+        // A control receipt written after delivery waits for the next
+        // heartbeat. A retry must be able to clear a previous failure.
+        if round.refresh != Refresh::Idle
+            || !edits.is_empty()
+            || failed
+            || self
+                .read_progress(&auth.devices[&keys.machine_id])
+                .is_none_or(|(p, _, _)| p.failed || p.revision != report.revision)
+        {
+            self.sign_progress(keys, &report)?;
+        }
         let mut commit = None;
         if !edits.is_empty() {
             let mut paths = Vec::new();
@@ -335,9 +418,13 @@ impl Sync {
                     paths.push(edit.path.clone());
                     edit.apply(self, edit.after.as_deref())?;
                 }
-                if let Some((heartbeat, message)) = beat {
-                    paths.push(heartbeat.into());
-                    let c = self.git.commit_paths(&paths, message, &[]);
+                if round.git {
+                    paths.push(format!("peers/{}.json", keys.machine_id));
+                    let c = self.git.commit_paths(
+                        &paths,
+                        &format!("heartbeat: {}", keys.machine_id),
+                        &[],
+                    );
                     if !c.ok {
                         return Err(unavailable());
                     }
@@ -349,45 +436,88 @@ impl Sync {
                 for edit in edits.iter().take(paths.len()).rev() {
                     let _ = edit.apply(self, edit.before.as_deref());
                 }
-                if beat.is_some() {
+                if round.git {
                     self.recover_activity(keys);
                 }
                 return Err(unavailable());
             }
-            if beat.is_some() && !self.git.committed_files(&signed.head.paths()) {
+            if round.git && !self.git.committed_files(&signed.head.paths()) {
                 return Err(unavailable());
             }
         }
-        if self.data_dir == store.data_dir() && archive.published.as_ref() != Some(&signed) {
+        if live
+            && (archive.published.as_ref() != Some(&signed)
+                || (round.git && archive.published_commit.is_none()))
+        {
             archive.published = Some(signed);
+            archive.published_commit = if round.git { self.git.head() } else { None };
             archive.save(self, keys)?;
         }
         Ok(commit)
+    }
+
+    fn publish_activity(
+        &self,
+        store: &Store,
+        keys: &Keys,
+        refresh: Refresh,
+        manual: bool,
+        wrote: &mut Wrote,
+    ) -> Option<git::Commit> {
+        let round = Round {
+            current: store.checked_activity_head().ok(),
+            refresh,
+            manual,
+            git: self.git.is_repo(),
+        };
+        match self.share_activity(store, keys, &round, wrote) {
+            Ok(commit) => commit,
+            Err(_) => {
+                wrote.activity_warning = Some(unavailable().message);
+                let pin = Archive::load(store.data_dir(), keys)
+                    .ok()
+                    .and_then(|a| a.published);
+                let report = Progress {
+                    revision: pin.as_ref().map_or(0, |p| p.head.revision),
+                    latest: round
+                        .current
+                        .or_else(|| store.activity_head().ok())
+                        .map_or_else(
+                            || pin.as_ref().map_or(0, |p| p.head.local_through().seq),
+                            |h| h.seq,
+                        ),
+                    failed: true,
+                };
+                let _ = self.sign_progress(keys, &report);
+                None
+            }
+        }
     }
 
     pub(crate) fn activity_heartbeat(
         &self,
         store: &Store,
         keys: &Keys,
-        refreshed: bool,
+        refresh: Refresh,
         manual: bool,
         wrote: &mut Wrote,
     ) -> git::Commit {
         let path = format!("peers/{}.json", keys.machine_id);
         let message = format!("heartbeat: {}", keys.machine_id);
-        if refreshed || manual {
-            match self.share_activity(store, keys, Some((&path, &message)), refreshed) {
-                Ok(Some(c)) => return c,
-                Ok(None) => {}
-                Err(_) => wrote.activity_warning = Some(unavailable().message),
+        if refresh != Refresh::Idle || manual {
+            if let Some(commit) = self.publish_activity(store, keys, refresh, manual, wrote) {
+                return commit;
             }
         }
         self.git.commit_paths(&[path], &message, &[])
     }
 
     pub(crate) fn local_activity(&self, store: &Store, keys: &Keys, wrote: &mut Wrote) {
-        if self.share_activity(store, keys, None, true).is_err() {
-            wrote.activity_warning = Some(unavailable().message);
+        match self.refresh_heartbeat(store) {
+            Ok(refresh) => {
+                self.publish_activity(store, keys, refresh, true, wrote);
+            }
+            Err(_) => wrote.activity_warning = Some(unavailable().message),
         }
     }
 }

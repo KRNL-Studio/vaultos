@@ -586,6 +586,18 @@ impl GitRepo {
         self.git(&args).ok
     }
 
+    /// Recover exact (binary) ciphertexts from the commit recorded in
+    /// the device's private receipt. Never resolve a path supplied by Git.
+    pub(super) fn restore_activity(&self, commit: &str, paths: &[String]) -> bool {
+        if !(super::is_hex(commit, 40) || super::is_hex(commit, 64)) || paths.is_empty() {
+            return false;
+        }
+        let source = format!("--source={commit}");
+        let mut args = vec!["restore", "--worktree", &source, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.git(&args).ok
+    }
+
     /// Check the bytes *in the commit*, independently of Git's index,
     /// ignored paths, filters and the worktree's cached timestamps.
     pub(super) fn committed_files(&self, paths: &[String]) -> bool {

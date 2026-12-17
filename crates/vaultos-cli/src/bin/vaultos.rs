@@ -1191,7 +1191,11 @@ impl Ctx {
         for (name, bytes) in index.into_iter().chain(log) {
             fs_safe::atomic_write(&target.join(name), &bytes)?;
         }
-        vaultos_sync::activity::backup(dir, target)?;
+        let skipped = vaultos_sync::activity::backup(dir, target)?;
+        if skipped > 0 {
+            eprintln!("The activity backup is incomplete. Skipped {skipped} damaged or unreadable activity segments.");
+            return say("Encrypted vault, audit log, sync index and available activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.");
+        }
         say("Encrypted vault, audit log, sync index and received activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.")
     }
 

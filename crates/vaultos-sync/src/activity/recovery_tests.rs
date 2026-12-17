@@ -144,7 +144,7 @@ fn interrupted_partial_checkpoint_is_set_aside_without_adopting_stray_files() {
         .expect("lookup")
         .is_some());
     assert!(owner.page(&Query::default()).verified);
-    assert_eq!(fs::read(stray).expect("stray"), b"leave alone");
+    assert!(!stray.exists());
     assert!(!owner.sync.dir("audit").join("other-file").exists());
     let backup = fs::read_dir(server.store.data_dir())
         .expect("backups")
@@ -155,6 +155,10 @@ fn interrupted_partial_checkpoint_is_set_aside_without_adopting_stray_files() {
                 .starts_with("activity-interrupted-")
         })
         .expect("set aside");
+    assert_eq!(
+        fs::read(backup.path().join("other-file")).expect("stray preserved"),
+        b"leave alone"
+    );
     assert_eq!(
         fs::read(backup.path().join(header.file_name().expect("name"))).expect("preserved"),
         b"incomplete"

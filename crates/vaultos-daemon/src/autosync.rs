@@ -179,6 +179,17 @@ pub(crate) fn settings(store: &Store) -> (bool, u64) {
 }
 
 impl AutoSync {
+    pub(crate) fn acknowledge_restart(
+        &self,
+        store: &Store,
+        device: &str,
+        entry: u64,
+    ) -> vaultos_core::Result<Value> {
+        Sync::new(store.data_dir(), &self.repo)
+            .acknowledge_restart(store, device, entry)
+            .map_err(|e| vaultos_core::Error::Invalid(e.message))
+    }
+
     pub(crate) fn activity(
         &self,
         store: &Store,

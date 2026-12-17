@@ -1,7 +1,7 @@
 //! One human-facing, paged view for the desktop and CLI. Device clocks
 //! decide only which device goes next, never the order within a device.
 use super::*;
-use archive::{Archive, Receipt};
+use archive::Receipt;
 use std::collections::VecDeque;
 use vaultos_core::activity::{Event, Filter, Outcome, Query};
 
@@ -179,9 +179,6 @@ impl Stream {
         self.source.sharing = Some(receipt.signed.head.sharing);
         self.source.excluded = receipt.excluded;
         self.source.gaps = receipt.coverage();
-        for restart in &receipt.restarts {
-            self.problem(restart.problem());
-        }
         let h = &receipt.signed.head;
         if !receipt.parts.is_empty() && !real_dir(&sync.data_dir.join(CACHE_DIR)).unwrap_or(false) {
             self.problem(Problem::new(h.origin.seq + 1, "Missing activity archive"));
@@ -249,15 +246,24 @@ impl Sync {
         }
         let mut streams = vec![local];
         let checkpoint = if let Some(k) = keys.filter(|k| k.anchor.is_some()) {
-            match self.remote_activity(k, &filter, limit, &mut streams) {
-                Ok(published) => published,
+            // Autosync can replace several checkout files while the
+            // store is unlocked for readers. Never verify a mixed snapshot
+            // or wait here while holding the store needed by that pull.
+            match self.try_hold() {
                 Err(_) => {
-                    streams[0].problem(Problem::new(
-                        1,
-                        "Cannot verify the paired devices or read the private activity archive",
-                    ));
+                    streams[0].source.awaiting = true;
                     None
                 }
+                Ok(_guard) => match self.remote_activity(k, &filter, limit, &mut streams) {
+                    Ok(published) => published,
+                    Err(_) => {
+                        streams[0].problem(Problem::new(
+                            1,
+                            "Cannot verify the paired devices or read the private activity archive",
+                        ));
+                        None
+                    }
+                },
             }
         } else {
             None
@@ -269,11 +275,6 @@ impl Sync {
                     h.origin.seq + 1,
                     "The shared audit identity does not match this vault",
                 ));
-            }
-        }
-        if let Some(h) = &checkpoint {
-            for r in &h.restarts {
-                local.problem(r.problem());
             }
         }
         let local_anchor = checkpoint.as_ref().map(Head::local_through);
@@ -329,7 +330,10 @@ impl Sync {
         let verified = devices
             .iter()
             .all(|s| s.problem.is_none() && s.sharing.is_some() && !s.awaiting);
-        let complete = verified && devices.iter().all(|s| s.gaps.is_empty());
+        let complete = verified
+            && devices
+                .iter()
+                .all(|s| s.gaps.is_empty() && (s.removed || s.sharing != Some(false)));
         Ok(Page {
             verified,
             complete,
@@ -351,37 +355,52 @@ impl Sync {
         let index = self.read_index(keys)?;
         auth.verify_pin(keys, &index)?;
         auth.require_member(keys)?;
-        let archive = Archive::load(&self.data_dir, keys)?;
+        let archive = self.activity_archive(keys, false)?;
         let local = &mut streams[0];
+        if archive.lost {
+            local.problem(archive::missing_archive());
+        }
         let current = self.activity_head(
             &auth,
             &auth.devices[&keys.machine_id],
             archive.published.as_ref().map(|s| &s.head),
+            None,
         );
         let checkpoint = match current {
             Err(problem) => {
                 local.problem(problem);
-                archive.published.map(|s| s.head)
+                archive.published.as_ref().map(|s| s.head.clone())
             }
             Ok(Some(s)) if self.git.is_repo() && !self.git.committed_files(&s.head.paths()) => {
                 local.problem(Problem::new(
                     s.head.through.seq.max(1),
                     "Activity checkpoint is not committed",
                 ));
-                archive.published.map(|s| s.head)
+                archive.published.as_ref().map(|s| s.head.clone())
             }
             Ok(Some(s)) => Some(s.head),
             Ok(None) => None,
         };
+        let owner = auth.require_owner(&keys.machine_id).is_ok();
         if let Some(h) = &checkpoint {
+            for mut p in archive.restart_problems(&keys.machine_id, &h.restarts) {
+                p.restart = owner;
+                local.problem(p);
+            }
             for p in self.check_parts(h) {
                 local.problem(p);
             }
-            if let Some(p) = h.stalled(index.seen_manifests.get(&keys.machine_id)) {
+            let status = self.progress(
+                &auth.devices[&keys.machine_id],
+                Some(h),
+                index.seen_manifests.get(&keys.machine_id),
+                &archive,
+            );
+            if let Some(p) = status.problem {
                 local.problem(p);
             }
         }
-        if auth.require_owner(&keys.machine_id).is_err() {
+        if !owner {
             return Ok(checkpoint);
         }
         for device in auth
@@ -398,7 +417,12 @@ impl Sync {
             let previous = receipt.map(|r| &r.signed.head);
             let reported = archive.problems.get(&device.id);
             if !removed {
-                let current = self.activity_head(&auth, device, previous);
+                let current = self.activity_head(
+                    &auth,
+                    device,
+                    previous,
+                    receipt.and_then(|r| r.observed_authority.as_deref()),
+                );
                 let live = match &current {
                     Err(p) => {
                         stream.problem(p.clone());
@@ -410,25 +434,22 @@ impl Sync {
                     for p in self.check_parts(h) {
                         stream.problem(p);
                     }
-                    if let Some(p) =
-                        progress_problem(Some(h), index.seen_manifests.get(&device.id), reported)
-                    {
-                        stream.problem(p);
-                    }
                     if Some(h) != previous {
                         for p in reported.into_iter().flatten() {
                             stream.problem(p.clone());
                         }
                         stream.source.awaiting = stream.source.problems.is_empty();
                     }
-                } else if stream.source.problems.is_empty() {
-                    if let Some(p) =
-                        progress_problem(None, index.seen_manifests.get(&device.id), reported)
-                    {
+                } else {
+                    stream.source.awaiting = true;
+                }
+                if stream.source.problems.is_empty() {
+                    let status =
+                        self.progress(device, live, index.seen_manifests.get(&device.id), &archive);
+                    if let Some(p) = status.problem {
                         stream.problem(p);
-                    } else {
-                        stream.source.awaiting = true;
                     }
+                    stream.source.awaiting |= status.pending;
                 }
             } else {
                 for p in reported.into_iter().flatten() {
@@ -439,6 +460,9 @@ impl Sync {
                 if !r.signed.verify(device, auth.root()) {
                     stream.problem(Problem::new(1, "Invalid archived device signature"));
                 } else {
+                    for p in archive.restart_problems(&device.id, &r.restarts) {
+                        stream.problem(p);
+                    }
                     stream.load(self, keys, r, filter, limit);
                 }
             }

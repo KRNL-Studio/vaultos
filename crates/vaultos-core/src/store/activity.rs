@@ -112,6 +112,23 @@ impl Store {
         Ok(open.audit_head.clone().unwrap_or_else(genesis))
     }
 
+    /// A heartbeat may be sent long after unlock. Recheck the file
+    /// against the last authenticated in-memory head even on idle rounds.
+    pub fn checked_activity_head(&self) -> Result<AuditHead> {
+        let open = self.open()?;
+        let current = self.activity_head()?;
+        let _lock = audit::lock(&self.data_dir)?;
+        let report = audit::scan(
+            &self.data_dir,
+            &open.keys.vault_id,
+            &open.keys.audit_public,
+            (current.seq > 0).then_some(&current),
+            Signatures::AfterAnchor,
+            |_, _| {},
+        )?;
+        Ok(report.head.unwrap_or_else(genesis))
+    }
+
     /// Check all signatures, links and the current anchor. A damaged suffix
     /// is reported separately from the authenticated events preceding it.
     pub fn visit_activity(&self, visit: impl FnMut(Event, &AuditHead)) -> Result<Option<Problem>> {
@@ -166,40 +183,50 @@ impl Store {
         }))
     }
 
-    // A pause boundary belongs to one local v4 chain. A signed reset
-    // starts another at entry one, so a previous sequence must not suppress
-    // new activity. Replay only authenticated sharing changes on that chain.
-    fn sharing_floor(&self, after: u64) -> Result<u64> {
+    // A pause may begin and end between pushes. Replay the signed
+    // boundaries, preserving queued events *before* each pause. No event
+    // from the private interval, including the pause itself, is projected.
+    fn private_intervals(&self, after: u64) -> Result<Vec<std::ops::Range<u64>>> {
+        let sharing = self.shares_activity()?;
         let floor = self
             .settings()?
             .get("activityAfter")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if floor <= after {
-            return Ok(after);
+        if sharing && floor <= after {
+            return Ok(Vec::new());
         }
-        let mut restarted = false;
-        let mut resume = 0;
-        let mut paused = false;
+        let mut paused = None;
+        let mut intervals = Vec::new();
+        let mut reset = false;
         let problem = self.visit_activity(|event, _| {
             if event.seq == 1 {
-                restarted = event.action == audit::RESET;
+                reset = event.action == audit::RESET;
             }
             match event.action.as_str() {
-                "pause_activity" => paused = true,
+                "pause_activity" => {
+                    paused.get_or_insert(event.seq);
+                }
                 "share_activity" => {
-                    paused = false;
-                    resume = event.seq - 1;
+                    // The log may have been reset while sharing was off.
+                    intervals.push(paused.take().unwrap_or(1)..event.seq);
                 }
                 _ => {}
             }
         })?;
-        if problem.is_some() || paused {
+        if problem.is_some() || (sharing && paused.is_some()) {
             return Err(Error::Audit(
                 "Cannot verify the activity sharing boundary".into(),
             ));
         }
-        Ok(if restarted { resume.max(after) } else { floor })
+        if !sharing {
+            intervals.push(paused.unwrap_or(1)..u64::MAX);
+        } else if !reset && intervals.last().is_none_or(|r| r.end <= floor) {
+            // Earlier clients stored a floor even if the marker is absent.
+            intervals.clear();
+            intervals.push(1..floor.saturating_add(1));
+        }
+        Ok(intervals)
     }
 
     /// Sign only projections of verified entries. No caller-supplied event,
@@ -212,7 +239,8 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<SignedBatch>> {
         let open = self.open()?;
-        let floor = self.sharing_floor(after.seq)?;
+        let private = self.private_intervals(after.seq)?;
+        let mut intervals = private.iter().peekable();
         let current = self.activity_head()?;
         let mut found = current == *after;
         let mut previous = after.clone();
@@ -226,10 +254,15 @@ impl Store {
             if full {
                 return;
             }
-            if head.seq > floor {
+            while intervals.peek().is_some_and(|r| r.end <= head.seq) {
+                intervals.next();
+            }
+            if !intervals.peek().is_some_and(|r| r.contains(&head.seq)) {
                 let size = serde_json::to_vec(&event).map_or(MAX_BATCH_BYTES, |v| v.len() + 1);
                 if batches.last().is_none_or(|b| {
-                    b.events.len() >= MAX_BATCH_ROWS || bytes + size > MAX_BATCH_BYTES - 1024
+                    b.last.seq + 1 != head.seq
+                        || b.events.len() >= MAX_BATCH_ROWS
+                        || bytes + size > MAX_BATCH_BYTES - 1024
                 }) {
                     if batches.len() >= limit {
                         full = true;
@@ -253,11 +286,7 @@ impl Store {
             }
             previous = head.clone();
         })?;
-        if !found
-            || problem.is_some()
-            || previous.seq < floor
-            || (after.seq == 0 && *after != genesis())
-        {
+        if !found || problem.is_some() || (after.seq == 0 && *after != genesis()) {
             return Err(Error::Audit(
                 "the local log does not continue the shared chain".into(),
             ));

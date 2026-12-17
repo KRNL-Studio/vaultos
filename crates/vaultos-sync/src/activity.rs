@@ -6,7 +6,10 @@ use vaultos_core::activity::{Batch, Problem, SignedBatch, MAX_BATCH_BYTES, MAX_B
 use vaultos_core::format::AuditHead;
 
 mod archive;
+mod progress;
 mod publish;
+use progress::Progress;
+pub(super) use progress::Refresh;
 mod recovery;
 mod timeline;
 pub use timeline::{read, Page, Row, Source};
@@ -69,6 +72,7 @@ impl Restart {
             self.previous.seq + 1,
             "The device restarted its activity log. Earlier receipts are preserved",
         );
+        problem.restart = true;
         problem.at = Some(self.at.clone());
         problem
     }
@@ -163,39 +167,6 @@ impl SignedHead {
                 &self.signature,
             )
     }
-}
-
-/// A single manifest can arrive before first publication. Repeated data
-/// pushes with no checkpoint at all are different from an idle device.
-fn missing_report(seen: Option<&Seen>) -> Option<Problem> {
-    let seen = seen.filter(|s| s.counter > 1)?;
-    let mut p = Problem::new(
-        1,
-        "Secrets synced without an activity checkpoint. Check this device",
-    );
-    p.at = ms(&seen.at).map(|_| seen.at.clone());
-    Some(p)
-}
-
-// A later secret push cannot move the start of a continuing failure.
-// The sealed receipt is cleared on the first successful activity update.
-fn progress_problem(
-    head: Option<&Head>,
-    seen: Option<&Seen>,
-    prior: Option<&Vec<Problem>>,
-) -> Option<Problem> {
-    let mut problem = match head {
-        Some(h) => h.stalled(seen),
-        None => missing_report(seen),
-    }?;
-    if let Some(first) = prior
-        .into_iter()
-        .flatten()
-        .find(|p| p.from == problem.from && p.message == problem.message && p.at.is_some())
-    {
-        problem.at.clone_from(&first.at);
-    }
-    Some(problem)
 }
 
 impl Head {
@@ -435,10 +406,11 @@ fn real_dir(dir: &Path) -> Result<bool> {
 /// A locked backup can copy the sealed receipt file and the immutable age
 /// ciphertexts without opening a vault. Read the index first, publish it
 /// last. Never traverse links or copy unrelated files from the cache.
-pub fn backup(dir: &Path, target: &Path) -> Result<()> {
+pub fn backup(dir: &Path, target: &Path) -> Result<usize> {
+    let mut skipped = 0;
     let file = dir.join(STATE_FILE);
     if regular_file(&file, true, MAX_VAULT_BYTES)?.is_none() {
-        return Ok(());
+        return Ok(0);
     }
     let state = read_regular(&file, MAX_VAULT_BYTES)?;
     let cache = dir.join(CACHE_DIR);
@@ -456,15 +428,19 @@ pub fn backup(dir: &Path, target: &Path) -> Result<()> {
             else {
                 continue;
             };
-            let bytes = read_regular(&item.path(), MAX_CIPHER)?;
+            let Ok(bytes) = read_regular(&item.path(), MAX_CIPHER) else {
+                skipped += 1;
+                continue;
+            };
             if !bytes.starts_with(b"age-encryption.org/v1\n") || sha256_hex(&bytes) != hash {
-                return Err(failure());
+                skipped += 1;
+                continue;
             }
             atomic_write(&dest.join(name), &bytes)?;
         }
     }
     atomic_write(&target.join(STATE_FILE), &state)?;
-    Ok(())
+    Ok(skipped)
 }
 
 impl Sync {
@@ -473,6 +449,7 @@ impl Sync {
         auth: &Authority,
         device: &Device,
         old: Option<&Head>,
+        observed_authority: Option<&str>,
     ) -> std::result::Result<Option<SignedHead>, Problem> {
         let from = old.map_or(1, |h| h.through.seq + 1);
         let invalid = || Problem::new(from, "Invalid signed activity checkpoint");
@@ -498,20 +475,46 @@ impl Sync {
         signed.head.check_order(old)?;
         // Ranges dated before the writer joined, or moved back to an older
         // audience, must not masquerade as legitimate pre-admission history.
-        let mut position = old
-            .and_then(|h| h.parts.last())
-            .and_then(|p| auth.activity_position(&device.id, &p.authority))
+        // Once this owner has accepted a window under a newer device
+        // list, never allow an unseen range to select an older audience.
+        // Expiring a previously received range is still legitimate.
+        let mut position = observed_authority
+            .or_else(|| {
+                old.and_then(|h| h.parts.last())
+                    .map(|p| p.authority.as_str())
+            })
+            .and_then(|epoch| auth.activity_position(&device.id, epoch))
             .unwrap_or_default();
-        for part in &signed.head.parts {
-            if old.is_some_and(|h| part.last <= h.through.seq) {
-                continue;
-            }
+        let mut advance = |first, authority: &str| {
             position = auth
-                .activity_position(&device.id, &part.authority)
+                .activity_position(&device.id, authority)
                 .filter(|epoch| *epoch >= position)
                 .ok_or_else(|| {
-                    Problem::new(part.first, "Invalid or stale activity membership history")
+                    Problem::new(first, "Invalid or stale activity membership history")
                 })?;
+            Ok::<_, Problem>(())
+        };
+        if let Some(expiry) = &signed.head.expired {
+            if old.is_none_or(|h| expiry.through > h.through.seq) {
+                advance(from, &expiry.authority)?;
+            } else if old.is_some_and(|h| {
+                h.expired
+                    .as_ref()
+                    .is_some_and(|e| expiry.through <= e.through && expiry != e)
+                    || h.parts.iter().any(|part| {
+                        part.last == expiry.through && part.authority != expiry.authority
+                    })
+            }) {
+                return Err(Problem::new(
+                    from,
+                    "Changed activity expiry membership history",
+                ));
+            }
+        }
+        for part in &signed.head.parts {
+            if old.is_none_or(|h| part.last > h.through.seq) {
+                advance(part.first, &part.authority)?;
+            }
         }
         Ok(Some(signed))
     }

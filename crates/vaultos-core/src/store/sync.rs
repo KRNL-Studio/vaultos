@@ -326,6 +326,17 @@ impl Store {
         })
     }
 
+    /// A verified secret merge is independent of the local activity
+    /// file. If even quarantine fails, preserve the vault's old anchor
+    /// and the warning. Normal audit writes must still retry the reset.
+    fn commit_sync(&mut self, next: State) -> Result<()> {
+        if self.reset_audit_if_needed().is_err() {
+            let open = self.open.as_mut().ok_or(Error::Locked)?;
+            open.audit_head.clone_from(&open.saved_anchor);
+        }
+        self.save_anchored(next)
+    }
+
     /// Applies a merge in one save. A record whose project or key name is already taken by a
     /// different project or record is refused, and then nothing changes. Returns the projects
     /// removed, as (id, name).
@@ -373,7 +384,7 @@ impl Store {
                 }
             }
         }
-        self.mutate(|k, st| {
+        self.mutate_with(Self::commit_sync, |k, st| {
             let now = now_iso();
             if let Some(excluded) = &changes.excluded_link_projects {
                 st.meta.excluded_link_projects.clone_from(excluded);

@@ -43,6 +43,9 @@ pub(super) struct Args {
     /// Check every signature, link and receipt. Exit 2 for integrity failures, 3 for incomplete coverage
     #[arg(long)]
     verify: bool,
+    /// Acknowledge a signed log restart at this entry on --device ID
+    #[arg(long, value_name = "ENTRY", requires = "device", conflicts_with_all = ["sharing", "verify", "follow", "since", "until", "agent", "project", "key", "action", "outcome", "limit"])]
+    acknowledge_restart: Option<u64>,
     /// Turn sharing from this device on or off. Paused entries stay local
     #[arg(long, value_parser = ["on", "off"], conflicts_with_all = ["follow", "verify", "since", "until", "agent", "project", "key", "action", "outcome", "device", "limit"])]
     sharing: Option<String>,
@@ -65,13 +68,16 @@ fn summary(source: &Source) -> String {
             "verification problem from entry {}{when}. {}",
             p.from, p.message
         ));
+        if p.restart {
+            status.push(format!("After checking this restart, run vaultos audit --device {} --acknowledge-restart {}", source.id, p.from));
+        }
     }
     if status.is_empty() {
         status.push(if source.awaiting && source.sharing.is_some() {
-            "waiting for a verified activity pull".into()
+            "waiting for the rest of this device’s activity".into()
         } else if source.sharing.is_none() {
             "no activity checkpoint received yet".into()
-        } else if !source.gaps.is_empty() {
+        } else if !source.gaps.is_empty() || (source.sharing == Some(false) && !source.removed) {
             "available entries verified, history incomplete".into()
         } else {
             format!("verified through entry {}", source.through)
@@ -87,7 +93,7 @@ fn summary(source: &Source) -> String {
         line.push_str(" · sharing paused");
     }
     if source.skew {
-        line.push_str(" · clock difference or delayed delivery");
+        line.push_str(" · check clock");
     }
     if source.excluded > 0 {
         line.push_str(&format!(
@@ -178,6 +184,17 @@ fn stamp(ctx: &Ctx) -> Vec<Option<(u64, std::time::SystemTime)>> {
 }
 
 pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
+    if let Some(entry) = args.acknowledge_restart {
+        let device = args.device.ok_or_else(|| Fail::usage("Use --device ID"))?;
+        let result = ctx
+            .authorize(ctx.admin_owner()?, None)?
+            .send(Admin::AcknowledgeRestart { device, entry })?;
+        return if args.json {
+            emit(&result)
+        } else {
+            say(&format!("Acknowledged the restart at entry {entry}."))
+        };
+    }
     if let Some(mode) = args.sharing {
         let result = ctx
             .authorize(ctx.admin_owner()?, None)?

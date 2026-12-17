@@ -243,6 +243,7 @@ impl Draft<'_> {
             | Admin::ImportEnv { .. }
             | Admin::ProjectValues(_)
             | Admin::Activity(_)
+            | Admin::AcknowledgeRestart { .. }
             | Admin::ShareActivity { .. }
             | Admin::Watch(_)
             | Admin::RemoteApprovals

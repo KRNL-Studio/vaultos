@@ -218,6 +218,11 @@ impl Authorized {
                 if let Admin::Activity(query) = command {
                     return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
                 }
+                if let Admin::AcknowledgeRestart { device, entry } = command {
+                    let repo = vaultos_sync::default_repo(open.store.data_dir())?;
+                    return Ok(vaultos_sync::Sync::new(open.store.data_dir(), &repo)
+                        .acknowledge_restart(&open.store, &device, entry)?);
+                }
                 if command.decides_review() {
                     vaultos_sync::approvals::require_review_owner(&open.store)?;
                 }

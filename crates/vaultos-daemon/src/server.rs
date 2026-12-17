@@ -1007,6 +1007,13 @@ fn human_admin(
                 return remote::owner(shared, store, Some((&id, choice))).map(Reply::ok);
             }
             let connect = matches!(command, Admin::Connect { dry_run: false, .. });
+            if let Admin::AcknowledgeRestart { device, entry } = command {
+                let result = shared
+                    .autosync
+                    .acknowledge_restart(store, &device, entry)
+                    .map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(result));
+            }
             if let Admin::Activity(query) = command {
                 let page = shared
                     .autosync
