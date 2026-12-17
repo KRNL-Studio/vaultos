@@ -42,29 +42,122 @@ fn add_request(server: &Peer) -> Sent {
                 details: vec![(Field::NewKeys, vec!["NAME_ONLY".into()])],
             },
             "a".repeat(64),
+            &Default::default(),
         )
         .expect("request")
+}
+
+fn trio(home: &Path) -> (Peer, Peer, Peer) {
+    let (mut owner, mut server) = pair(home);
+    let mut backup = Peer::new(home, "Backup");
+    backup.request(&owner);
+    owner.pull();
+    owner
+        .sync
+        .approve_role(&mut owner.store, &backup.id, &backup.code, Role::Owner)
+        .expect("admit second owner");
+    owner.push();
+    backup.pull();
+    backup.push();
+    server.pull();
+    server.push();
+    owner.pull();
+
+    (owner, server, backup)
+}
+
+#[test]
+fn restricted_reviews_and_answers_are_sealed_only_to_eligible_owners() {
+    let root = tempfile::tempdir().expect("home");
+    let (mut owner, mut server, mut backup) = trio(root.path());
+    let (id, _) = owner
+        .store
+        .create_project("Restricted", "human")
+        .expect("project");
+    let (private, _) = owner
+        .store
+        .create_project("Server only", "human")
+        .expect("private");
+    owner.push();
+    for (name, devices) in [
+        ("Restricted", vec![owner.id.clone(), server.id.clone()]),
+        ("Server only", vec![server.id.clone()]),
+    ] {
+        let change = owner
+            .sync
+            .scope_set(&mut owner.store, name, &devices)
+            .expect("restrict");
+        assert_eq!(change["delivered"], true);
+    }
+    server.pull();
+    server.push();
+    let channel = server
+        .sync
+        .approval_channel(&server.store)
+        .expect("channel");
+    let submit = |projects| {
+        channel.request(
+            Description {
+                command: Command::Add,
+                details: vec![
+                    (Field::Projects, vec!["Restricted".into()]),
+                    (Field::NewKeys, vec!["NAME_ONLY".into()]),
+                ],
+            },
+            "d".repeat(64),
+            &projects,
+        )
+    };
+    assert_eq!(
+        submit([id.clone(), private].into())
+            .expect_err("no common owner")
+            .code,
+        "NO_REVIEWER"
+    );
+    let sent = submit([id].into()).expect("one eligible owner");
+    send(&server, std::slice::from_ref(sent.packet()));
+    let review = inbox(&mut owner)
+        .expect("delivery")
+        .reviews
+        .pop()
+        .expect("review");
+    assert!(inbox(&mut backup).expect("excluded").reviews.is_empty());
+    let excluded = backup.sync.keys(&backup.store).expect("excluded keys");
+    let cannot_decrypt = |sender: &Peer| {
+        let keys = sender.sync.keys(&sender.store).expect("sender");
+        let manifest = tests::manifest(&sender.sync, &keys);
+        let bytes = crate::unb64(
+            manifest["approvals"][0].as_str().expect("packet"),
+            "approval",
+        )
+        .expect("wire");
+        assert!(age::decrypt(&excluded.age, &bytes).is_err());
+    };
+    cannot_decrypt(&server);
+    assert!(backup
+        .sync
+        .approval_channel(&backup.store)
+        .expect("owner")
+        .decide(&review, Choice::Once)
+        .is_err());
+    let answer = owner
+        .sync
+        .approval_channel(&owner.store)
+        .expect("owner")
+        .decide(&review, Choice::Once)
+        .expect("sign");
+    send(&owner, std::slice::from_ref(answer.packet()));
+    cannot_decrypt(&owner);
+    assert!(inbox(&mut backup).expect("excluded").answers.is_empty());
+    let delivered = inbox(&mut server).expect("return");
+    assert!(matches!(&delivered.answers[..], [a] if sent.accepts(a)));
 }
 
 #[test]
 fn signing_as_an_owner_is_insufficient_after_demotion_or_removal() {
     for remove in [false, true] {
         let root = tempfile::tempdir().expect("home");
-        let (mut owner, mut server) = pair(root.path());
-        let mut backup = Peer::new(root.path(), "Backup");
-        backup.request(&owner);
-        owner.pull();
-        owner
-            .sync
-            .approve_role(&mut owner.store, &backup.id, &backup.code, Role::Owner)
-            .expect("admit second owner");
-        owner.push();
-        backup.pull();
-        backup.push();
-        server.pull();
-        server.push();
-        owner.pull();
-
+        let (mut owner, mut server, mut backup) = trio(root.path());
         let sent = add_request(&server);
         send(&server, std::slice::from_ref(sent.packet()));
         let review = inbox(&mut backup)

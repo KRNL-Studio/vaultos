@@ -7,6 +7,7 @@ use crate::access::{Access, Revocations};
 use crate::server::try_encode;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use vaultos_core::admin::{Admin, ProjectChange};
 use vaultos_core::agents::{AccessReview, Agent, DurationGrant, EnrollmentPlan};
@@ -58,8 +59,20 @@ fn projects(store: &Store, ids: &[String]) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Produced under the store lock, immediately before comparing the signed
+/// digest. Apply this exact resolution without a second filesystem lookup
+/// of the command's original aliases.
+pub(super) struct Prepared {
+    pub description: Description,
+    pub digest: String,
+    pub projects: BTreeSet<String>,
+    pub plan: Option<EnrollmentPlan>,
+}
+
 #[derive(Default)]
 struct Preview {
+    projects: BTreeSet<String>,
+    plan: Option<EnrollmentPlan>,
     fields: Vec<(Field, Vec<String>)>,
     // These inputs never form part of the display or the sync message.
     targets: Vec<Value>,
@@ -89,6 +102,7 @@ impl Preview {
         self.targets.push(json!(found));
         match found {
             Some((id, name)) => {
+                self.projects.insert(id.clone());
                 self.field(Field::Projects, &name);
                 Ok(Some(id))
             }
@@ -100,14 +114,34 @@ impl Preview {
         }
     }
 
-    fn enrollment(&mut self, store: &Store, plan: &EnrollmentPlan) -> Result<()> {
-        if let Some(existing) = store.find_agent(&plan.name)? {
-            self.agent(existing);
+    fn include_grants(&mut self, store: &Store, agent: &Agent) -> Result<()> {
+        if agent.all_projects {
+            self.projects
+                .extend(store.list_projects()?.into_iter().map(|p| p.id));
+        } else {
+            self.projects.extend(agent.projects.iter().cloned());
+        }
+        self.projects.extend(
+            agent
+                .project_access(store)
+                .into_iter()
+                .map(|g| g.project_id),
+        );
+        Ok(())
+    }
+
+    fn enrollment(&mut self, store: &Store, plan: EnrollmentPlan) -> Result<()> {
+        if let Some(existing) = plan.existing() {
+            self.include_grants(store, existing)?;
+            self.agent(existing.clone());
         } else {
             self.field(Field::Agent, &plan.name);
         }
+        self.projects.extend(plan.projects.iter().cloned());
         self.targets.push(json!(plan.projects));
         if plan.wildcards.all_projects {
+            self.projects
+                .extend(store.list_projects()?.into_iter().map(|p| p.id));
             self.field(Field::AllProjects, "Including future projects");
         } else {
             self.list(Field::Projects, &projects(store, &plan.projects)?);
@@ -119,6 +153,7 @@ impl Preview {
             self.list(Field::Folders, &plan.roots);
         }
         self.list(Field::AllowedCommands, &plan.run_commands);
+        self.plan = Some(plan);
         Ok(())
     }
 
@@ -145,6 +180,8 @@ impl Preview {
         if !review.enrollment && agent.credential_hash().is_none() {
             return Err(changed());
         }
+        self.projects
+            .extend(review.projects.iter().map(|p| p.id.clone()));
         self.agent(agent);
         if review.enrollment {
             self.field(Field::Metadata, "Activate a new credential");
@@ -263,7 +300,11 @@ impl Preview {
             Admin::RenameProject { project, name } => {
                 self.project(store, project, false)?;
                 self.field(Field::RenameTo, name.trim());
-                self.targets.push(json!(store.find_project(name.trim())?));
+                let destination = store.find_project(name.trim())?;
+                if let Some((id, _)) = &destination {
+                    self.projects.insert(id.clone());
+                }
+                self.targets.push(json!(destination));
                 Command::RenameProject
             }
             Admin::DeleteProject {
@@ -278,8 +319,9 @@ impl Preview {
             }
             Admin::Enroll(ask) => {
                 let plan = store.prepare_enrollment(ask)?;
-                self.enrollment(store, &plan)?;
-                if plan.reissued() {
+                let reissued = plan.reissued();
+                self.enrollment(store, plan)?;
+                if reissued {
                     Command::Reissue
                 } else {
                     Command::Enroll
@@ -291,10 +333,11 @@ impl Preview {
                 ..
             } => {
                 let plan = command.grant_plan(store)?;
-                self.enrollment(store, &plan)?;
+                self.enrollment(store, plan)?;
                 if let Some(ProjectChange::Edit { remove, .. }) = change {
                     let ids = store.grant_project_ids(remove)?;
                     if !ids.is_empty() {
+                        self.projects.extend(ids.iter().cloned());
                         self.list(Field::RemoveProjects, &projects(store, &ids)?);
                         self.targets.push(json!(ids));
                     }
@@ -309,6 +352,7 @@ impl Preview {
             }
             Admin::Revoke { name } => {
                 let a = store.find_agent(name)?.ok_or_else(changed)?;
+                self.include_grants(store, &a)?;
                 if a.all_projects {
                     self.field(Field::AllProjects, "All present and future projects");
                 } else {
@@ -387,11 +431,19 @@ impl Preview {
                     serde_json::from_value(preview["pending"].clone()).map_err(|_| changed())?;
                 let scopes: Vec<String> =
                     serde_json::from_value(preview["scopes"].clone()).map_err(|_| changed())?;
+                if preview["deletedProjectIds"]
+                    .as_array()
+                    .is_some_and(|ids| !ids.is_empty())
+                {
+                    return Err(changed());
+                }
                 for p in &pending {
-                    self.targets.push(json!(store.find_project(p)?));
+                    let target = store.find_project(p)?.ok_or_else(changed)?;
+                    self.projects.insert(target.0.clone());
+                    self.targets.push(json!(target));
                 }
                 let name = preview["name"].as_str().ok_or_else(changed)?;
-                if let Some(a) = store.find_agent(name)? {
+                if let Some(a) = store.enrollment_agent(name)? {
                     if a.one_use() {
                         return Err(changed());
                     }
@@ -424,12 +476,7 @@ impl Preview {
 }
 
 impl Operation {
-    pub(super) fn prepare(
-        &self,
-        store: &mut Store,
-        key: &Key32,
-        caller: &str,
-    ) -> Result<(Description, String)> {
+    pub(super) fn prepare(&self, store: &mut Store, key: &Key32, caller: &str) -> Result<Prepared> {
         let mut review = Preview::default();
         let command = match self {
             Self::Admin(command) => review.admin(store, command)?,
@@ -467,6 +514,9 @@ impl Operation {
                 if agent.credential_hash().is_none() || agent.one_use() {
                     return Err(changed());
                 }
+                review.agent(agent.clone());
+                review.project(store, project, true)?;
+                review.list(Field::Scopes, scopes);
                 if scopes.iter().any(|s| s == "run") {
                     review.list(Field::AllowedCommands, &agent.run_commands);
                 }
@@ -480,9 +530,6 @@ impl Operation {
                         review.list(Field::Folders, &agent.roots);
                     }
                 }
-                review.agent(agent);
-                review.project(store, project, true)?;
-                review.list(Field::Scopes, scopes);
                 review.field(Field::RequestedMinutes, &minutes.to_string());
                 review.field(Field::Reason, reason);
                 Command::RequestAccess
@@ -494,13 +541,23 @@ impl Operation {
             details: review.fields,
         };
         let input = try_encode(self).map_err(|_| changed())?;
-        let target = try_encode(&(store.vault_id()?, &description, &review.targets))
-            .map_err(|_| changed())?;
+        let target = try_encode(&(
+            store.vault_id()?,
+            &description,
+            &review.projects,
+            &review.targets,
+        ))
+        .map_err(|_| changed())?;
         let digest = hex(&hmac_sha256_parts(
             key,
             &[b"vaultos/remote-operation/1\0", &input, b"\0", &target],
         ));
-        Ok((description, digest))
+        Ok(Prepared {
+            description,
+            digest,
+            projects: review.projects,
+            plan: review.plan,
+        })
     }
 
     pub(super) fn apply(
@@ -508,6 +565,7 @@ impl Operation {
         store: &mut Store,
         access: &Access,
         answer: &Answer,
+        plan: Option<EnrollmentPlan>,
     ) -> Result<Value> {
         let choice = answer.choice();
         let issued = answer.decided_at();
@@ -588,17 +646,11 @@ impl Operation {
                 Self::Admin(command) => {
                     let enroll = matches!(command, Admin::Enroll(_));
                     let revocations = Revocations::for_command(&command, s)?;
-                    let grant = matches!(command, Admin::Grant { .. })
-                        .then(|| command.grant_plan(s))
-                        .transpose()?;
-                    let mut out = command.execute(s)?;
-                    if let Some(plan) = grant {
-                        if out["roots"] != json!(plan.roots)
-                            || out["projects"] != json!(plan.projects)
-                        {
-                            return Err(changed());
-                        }
-                    }
+                    let mut out = if enroll || matches!(command, Admin::Grant { .. }) {
+                        command.apply_agent_plan(s, &plan.ok_or_else(changed)?)?
+                    } else {
+                        command.execute(s)?
+                    };
                     if enroll && choice != Choice::UntilRevoked {
                         let id = out["id"].as_str().ok_or_else(changed)?;
                         s.limit_enrollment(id, issued, choice == Choice::Once)?;
@@ -667,6 +719,114 @@ mod tests {
     use vaultos_core::{Fields, KdfParams, SecretString};
 
     #[test]
+    fn an_existing_id_never_names_a_new_agent_or_connection() {
+        let root = tempfile::tempdir().expect("root");
+        let mut store = Store::new(root.path()).expect("store");
+        store
+            .create(
+                &SecretString::new("synthetic-test-pass"),
+                None,
+                KdfParams::FLOOR,
+            )
+            .expect("vault");
+        let reader = store
+            .enrol_agent("Reader", None, &[], &[], Default::default())
+            .expect("reader");
+        for name in [&reader.id, &reader.id.to_uppercase()] {
+            for input in [
+                json!({"enroll":{"name":name,"scopes":["reveal"]}}),
+                json!({"connect":{"name":name,"projects":[],"dryRun":false}}),
+            ] {
+                let command = serde_json::from_value(input).expect("wire command");
+                assert!(Operation::Admin(command)
+                    .prepare(&mut store, &Key32::random(), "test")
+                    .is_err());
+            }
+            assert!(store
+                .enrol_agent(name, None, &[], &[], Default::default())
+                .is_err());
+        }
+        let command = serde_json::from_value(json!({"enroll":{"name":"reader","scopes":["read"]}}))
+            .expect("reissue");
+        let review = Operation::Admin(command)
+            .prepare(&mut store, &Key32::random(), "test")
+            .expect("plan");
+        assert_eq!(review.description.command, Command::Reissue);
+        assert!(review
+            .description
+            .details
+            .contains(&(Field::Agent, vec!["Reader".into()])));
+        assert!(review
+            .description
+            .details
+            .contains(&(Field::AgentId, vec![reader.id])));
+        assert_eq!(store.list_agents().expect("unchanged").len(), 1);
+    }
+
+    #[test]
+    fn enrollment_and_grant_use_the_exact_reviewed_folders_even_if_aliases_change() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().expect("root");
+        let mut store = Store::new(&root.path().join("data")).expect("store");
+        store
+            .create(
+                &SecretString::new("synthetic-test-pass"),
+                None,
+                KdfParams::FLOOR,
+            )
+            .expect("vault");
+        let safe = root.path().join("safe");
+        let wide = root.path().join("wide");
+        let alias = root.path().join("link");
+        std::fs::create_dir(&safe).expect("safe");
+        std::fs::create_dir(&wide).expect("wide");
+        let reviewed = safe.canonicalize().expect("canonical");
+        for kind in ["enroll", "grant", "enroll"] {
+            symlink(&safe, &alias).expect("alias");
+            let command = serde_json::from_value(json!({
+                (kind): {"name":"Reader","roots":{"only":[alias]},"scopes":["inject"]}
+            }))
+            .expect("command");
+            let operation = Operation::Admin(command);
+            let key = Key32::random();
+            let preview = operation
+                .prepare(&mut store, &key, "test")
+                .expect("preview");
+            assert!(preview.description.details.contains(&(
+                Field::Folders,
+                vec![reviewed.to_string_lossy().into_owned()]
+            )));
+            let checked = operation
+                .prepare(&mut store, &key, "test")
+                .expect("recheck");
+            assert_eq!(preview.digest, checked.digest);
+            std::fs::remove_file(&alias).expect("remove alias");
+            symlink(&wide, &alias).expect("redirect");
+            // A change before verification invalidates the decision. A change
+            // after it cannot redirect the already resolved grant.
+            assert_ne!(
+                operation
+                    .prepare(&mut store, &key, "test")
+                    .expect("changed")
+                    .digest,
+                preview.digest
+            );
+            let Operation::Admin(command) = operation else {
+                unreachable!()
+            };
+            let result = command
+                .apply_agent_plan(&mut store, &checked.plan.expect("plan"))
+                .expect("save");
+            assert_eq!(result["roots"], json!([reviewed]));
+            assert_eq!(
+                store.list_agents().expect("stored")[0].roots,
+                vec![reviewed.to_string_lossy()]
+            );
+            std::fs::remove_file(&alias).expect("cleanup");
+        }
+    }
+
+    #[test]
     fn local_digest_binds_both_value_and_target_without_disclosing_either() {
         let root = tempfile::tempdir().expect("root");
         let mut store = Store::new(root.path()).expect("store");
@@ -707,9 +867,13 @@ mod tests {
         };
         let key = Key32::random();
         let prepare = |s: &mut Store| bind(s, &key, "synthetic-new", "synthetic-note");
-        let (display, digest) = prepare(&mut store);
+        let Prepared {
+            description: display,
+            digest,
+            ..
+        } = prepare(&mut store);
         assert!(!json!(display).to_string().contains("synthetic"));
-        for (other, different) in [
+        for other in [
             bind(&mut store, &key, "synthetic-changed", "synthetic-note"),
             bind(&mut store, &key, "synthetic-new", "synthetic-changed"),
             bind(
@@ -719,16 +883,16 @@ mod tests {
                 "synthetic-note",
             ),
         ] {
-            assert_eq!(display, other);
-            assert_ne!(digest, different);
+            assert_eq!(display, other.description);
+            assert_ne!(digest, other.digest);
         }
         set(&mut store, "UNRELATED", "synthetic-unrelated");
-        assert_eq!(prepare(&mut store).1, digest);
+        assert_eq!(prepare(&mut store).digest, digest);
         set(&mut store, "KEY", "synthetic-different");
-        assert_ne!(prepare(&mut store).1, digest);
+        assert_ne!(prepare(&mut store).digest, digest);
         set(&mut store, "KEY", "synthetic-existing");
         assert_ne!(
-            prepare(&mut store).1,
+            prepare(&mut store).digest,
             digest,
             "rewriting an old value still changes the record"
         );

@@ -171,8 +171,33 @@ pub struct EnrollmentPlan {
 }
 
 impl EnrollmentPlan {
+    /// Revalidation of a canonical path may refuse a changed folder, but
+    /// must never substitute a different folder, project or permission.
+    pub(crate) fn check_saved(&self, saved: &Summary) -> Result<()> {
+        if self.existing.as_ref().is_some_and(|a| a.id != saved.id)
+            || self.name != saved.name
+            || self.projects != saved.projects
+            || self.roots != saved.roots
+            || self.scopes != saved.scopes
+            || self.run_commands != saved.run_commands
+            || self.wildcards.all_projects != saved.all_projects
+            || self.wildcards.any_root != saved.any_root
+        {
+            return Err(Error::Conflict(
+                "Agent permissions changed. Review the request again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn reissued(&self) -> bool {
         self.existing.is_some()
+    }
+
+    /// The identity resolved by name while preparing this plan. A second
+    /// lookup accepting IDs could display a different agent.
+    pub fn existing(&self) -> Option<&Agent> {
+        self.existing.as_ref()
     }
 }
 
@@ -338,13 +363,20 @@ impl Store {
         Ok((ids, folders))
     }
 
+    /// Enrollment and connection take a name, never an agent selector.
+    pub fn enrollment_agent(&self, name: &str) -> Result<Option<Agent>> {
+        validate::text(name, "agent name", 100, false)?;
+        let all = self.agent_records()?;
+        let name = name.trim().to_lowercase();
+        if all.iter().any(|a| a.id.eq_ignore_ascii_case(&name)) {
+            return Err(Error::invalid("An agent name cannot be another agent's ID"));
+        }
+        Ok(all.into_iter().find(|a| a.name.to_lowercase() == name))
+    }
+
     pub fn prepare_enrollment(&self, request: &Enrollment) -> Result<EnrollmentPlan> {
         let name = request.name.trim();
-        validate::text(&request.name, "agent name", 100, false)?;
-        let mut existing = self
-            .agent_records()?
-            .into_iter()
-            .find(|a| a.name.to_lowercase() == name.to_lowercase());
+        let mut existing = self.enrollment_agent(&request.name)?;
         if let Some(agent) = &mut existing {
             // Activity during review does not change what the human is authorizing.
             agent.last_seen_at = None;
@@ -436,12 +468,7 @@ impl Store {
                 .into_iter()
                 .find(|agent| agent.id == issue.id)
                 .ok_or_else(not_found)?;
-            // A folder could have been redirected since the grants were reviewed.
-            if summary.projects != plan.projects || summary.roots != plan.roots {
-                return Err(Error::Conflict(
-                    "Enrollment grants changed; request enrollment again".into(),
-                ));
-            }
+            plan.check_saved(&summary)?;
             let action = if plan.reissued() {
                 "reissue_agent"
             } else {
@@ -464,15 +491,13 @@ impl Store {
         roots: &[String],
         wildcards: Wildcards,
     ) -> Result<Issued> {
-        validate::text(name, "agent name", 100, false)?;
-        let (projects, roots) = self.validate_access(projects, roots)?;
-        let mut all = self.agent_records()?;
-        let lower = name.to_lowercase();
-        if all.iter().any(|a| a.name.to_lowercase() == lower) {
+        if self.enrollment_agent(name)?.is_some() {
             return Err(Error::Conflict(format!(
                 "an agent named \"{name}\" is already enrolled"
             )));
         }
+        let (projects, roots) = self.validate_access(projects, roots)?;
+        let mut all = self.agent_records()?;
         let scopes = match scopes {
             Some(s) => check_scopes(s)?,
             None => DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),

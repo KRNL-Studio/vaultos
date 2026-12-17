@@ -1,6 +1,6 @@
 //! The human CLI's operations, shared by the offline owner and the authenticated
 //! /human/admin handler. No caller-supplied actor, token path or arbitrary store calls.
-use crate::agents::{AccessReview, Enrollment, Selection, Summary, Wildcards};
+use crate::agents::{AccessReview, Enrollment, EnrollmentPlan, Selection, Summary};
 use crate::model::HUMAN;
 use crate::{Error, Fields, Result, SecretString, Store};
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,8 @@ impl ProjectChange {
         all: bool,
     ) -> Result<(Vec<String>, bool)> {
         match self {
-            Self::Replace(selection) => Ok(select(Some(selection), current, all)),
+            Self::Replace(Selection::All) => Ok((Vec::new(), true)),
+            Self::Replace(Selection::Only(values)) => Ok((values, false)),
             Self::Edit { add, remove } => {
                 if all {
                     return Err(Error::invalid(
@@ -191,7 +192,7 @@ pub enum Admin {
 impl Admin {
     /// Resolve exactly the same project edits and folder paths a grant
     /// would save. The owner rechecks these while applying a remote decision.
-    pub fn grant_plan(&self, store: &Store) -> Result<crate::agents::EnrollmentPlan> {
+    pub fn grant_plan(&self, store: &Store) -> Result<EnrollmentPlan> {
         let Self::Grant {
             name,
             scopes,
@@ -224,6 +225,59 @@ impl Admin {
             plan.run_commands = crate::agents::check_commands(commands)?;
         }
         Ok(plan)
+    }
+
+    /// Apply the canonical IDs and folders in the plan checked under the
+    /// store lock. Never resolve the caller's original folder aliases here.
+    pub fn apply_agent_plan(&self, store: &mut Store, plan: &EnrollmentPlan) -> Result<Value> {
+        match self {
+            Self::Enroll(_) => {
+                let (issued, summary) = store.issue_enrollment(plan, VIA)?;
+                let mut out = json!(summary);
+                out["reissued"] = json!(plan.reissued());
+                out["token"] = json!(issued.token.expose());
+                Ok(out)
+            }
+            Self::Grant {
+                scopes,
+                projects,
+                roots,
+                commands,
+                ..
+            } => {
+                let a = plan.existing().ok_or_else(agent_missing)?;
+                store.batch(|s| {
+                    if projects.is_some() || roots.is_some() {
+                        if a.scoped(None, None) {
+                            match projects {
+                                Some(ProjectChange::Edit { remove, .. }) => {
+                                    for id in s.grant_project_ids(remove)? {
+                                        s.revoke_scoped(&a.id, Some(&id))?;
+                                    }
+                                }
+                                Some(ProjectChange::Replace(_)) => s.revoke_scoped(&a.id, None)?,
+                                None => {}
+                            }
+                        }
+                        s.set_agent_access(&a.id, &plan.projects, &plan.roots, plan.wildcards)?;
+                    }
+                    if scopes.is_some() {
+                        s.set_agent_scopes(&a.id, &plan.scopes)?;
+                    }
+                    if commands.is_some() {
+                        s.set_agent_run_commands(&a.id, &plan.run_commands)?;
+                    }
+                    let updated = summary(s, &a.id)?;
+                    plan.check_saved(&updated)?;
+                    s.audit("grant_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
+                    let names = s.grant_project_names(&updated.projects, updated.all_projects)?;
+                    let mut out = json!(updated);
+                    out["projectNames"] = json!(names);
+                    Ok(out)
+                })
+            }
+            _ => Err(Error::invalid("Expected an agent enrollment or grant")),
+        }
     }
 
     pub fn changes_store(&self) -> bool {
@@ -367,70 +421,18 @@ impl Admin {
                 json!({ "approved": approve, "requests": reviews })
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
-            Self::Enroll(request) => {
+            Self::Enroll(ref request) => {
                 if desktop {
                     return Err(Error::forbidden(
                         "Request enrollment through desktop approval",
                     ));
                 }
-                let plan = store.prepare_enrollment(&request)?;
-                let (issued, summary) = store.issue_enrollment(&plan, VIA)?;
-                let mut out = json!(summary);
-                out["reissued"] = json!(plan.reissued());
-                out["token"] = json!(issued.token.expose());
-                out
+                let plan = store.prepare_enrollment(request)?;
+                self.apply_agent_plan(store, &plan)?
             }
-            Self::Grant {
-                name,
-                scopes,
-                projects,
-                roots,
-                commands,
-            } => {
-                let a = store.find_agent(&name)?.ok_or_else(agent_missing)?;
-                let scoped = a.scoped(None, None);
-                store.batch(|s| {
-                    if projects.is_some() || roots.is_some() {
-                        if scoped {
-                            match &projects {
-                                Some(ProjectChange::Edit { remove, .. }) => {
-                                    for id in s.grant_project_ids(remove)? {
-                                        s.revoke_scoped(&a.id, Some(&id))?;
-                                    }
-                                }
-                                Some(ProjectChange::Replace(_)) => s.revoke_scoped(&a.id, None)?,
-                                None => {}
-                            }
-                        }
-                        let (projects, all_projects) = match projects {
-                            Some(change) => change.apply(s, a.projects, a.all_projects)?,
-                            None => (a.projects, a.all_projects),
-                        };
-                        let (roots, any_root) = select(roots, a.roots, a.any_root);
-                        s.set_agent_access(
-                            &a.id,
-                            &projects,
-                            &roots,
-                            Wildcards {
-                                all_projects,
-                                any_root,
-                            },
-                        )?;
-                    }
-                    if let Some(scopes) = scopes {
-                        s.set_agent_scopes(&a.id, &scopes)?;
-                    }
-                    if let Some(commands) = commands {
-                        s.set_agent_run_commands(&a.id, &commands)?;
-                    }
-                    Ok(())
-                })?;
-                store.audit("grant_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
-                let updated = summary(store, &a.id)?;
-                let names = store.grant_project_names(&updated.projects, updated.all_projects)?;
-                let mut out = json!(updated);
-                out["projectNames"] = json!(names);
-                out
+            Self::Grant { .. } => {
+                let plan = self.grant_plan(store)?;
+                self.apply_agent_plan(store, &plan)?
             }
             Self::Revoke { name } => {
                 let a = store.find_agent(&name)?.ok_or_else(agent_missing)?;
@@ -445,14 +447,6 @@ impl Admin {
             }
             Self::Deny { project, key } => json!(store.deny_pending(&project, &key, VIA)?),
         })
-    }
-}
-
-fn select(change: Option<Selection>, current: Vec<String>, all: bool) -> (Vec<String>, bool) {
-    match change {
-        Some(Selection::All) => (Vec::new(), true),
-        Some(Selection::Only(values)) => (values, false),
-        None => (current, all),
     }
 }
 

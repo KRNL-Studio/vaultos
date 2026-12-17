@@ -211,14 +211,12 @@ impl State {
             } else if answer.choice() == Choice::Deny {
                 let _ = audit(store, "remote_denied", &id, answer.owner(), answer.choice());
                 status(&id, "denied")
-            } else if !p
+            } else if let Some(prepared) = p
                 .operation
                 .prepare(store, &p.key, &p.caller)
-                .is_ok_and(|(_, digest)| p.sent.matches(&digest))
-                || !answer.live()
+                .ok()
+                .filter(|prepared| p.sent.matches(&prepared.digest) && answer.live())
             {
-                status(&id, "changed")
-            } else {
                 match audit(
                     store,
                     "remote_approved",
@@ -226,13 +224,17 @@ impl State {
                     answer.owner(),
                     answer.choice(),
                 )
-                .and_then(|()| p.operation.apply(store, &shared.access, answer))
-                {
+                .and_then(|()| {
+                    p.operation
+                        .apply(store, &shared.access, answer, prepared.plan)
+                }) {
                     Ok(result) => Reply::ok(
                         json!({"id": id, "status": "approved", "choice": answer.choice(), "result": result}),
                     ),
                     Err(_) => status(&id, "failed"),
                 }
+            } else {
+                status(&id, "changed")
             };
             self.finish(id, p.claim, reply);
         }
@@ -355,12 +357,18 @@ impl Remote {
         }
         state.requests.push_back(Instant::now());
         let key = Key32::random();
-        let (description, digest) = operation
+        let prepared = operation
             .prepare(store, &key, &caller)
             .map_err(|_| invalid())?;
         let sent = channel
-            .request(description, digest)
-            .map_err(|_| invalid())?;
+            .request(prepared.description, prepared.digest, &prepared.projects)
+            .map_err(|e| {
+                if e.code == "NO_REVIEWER" {
+                    unavailable(&e.message)
+                } else {
+                    invalid()
+                }
+            })?;
         let mut response =
             json!({"status":"pending", "id": sent.id(), "expiresAt": sent.expires_at()});
         if let Claim::Local(secret) = &claim {

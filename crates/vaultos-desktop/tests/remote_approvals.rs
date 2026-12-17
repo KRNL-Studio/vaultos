@@ -88,6 +88,7 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
                 ],
             },
             "1".repeat(64),
+            &Default::default(),
         )
         .expect("access");
     let command = channel
@@ -100,6 +101,7 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
                 ],
             },
             "2".repeat(64),
+            &Default::default(),
         )
         .expect("edit");
     let staged = server

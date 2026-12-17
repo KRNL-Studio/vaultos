@@ -68,7 +68,7 @@ impl Devices {
     fn submit(&self, command: Command) -> (Sent, Checked, Review) {
         let sent = self
             .server
-            .request(description(command), "a".repeat(64))
+            .request(description(command), "a".repeat(64), &BTreeSet::new())
             .expect("request");
         let mut checked = Checked {
             authority: Some(copy(&self.owner.auth)),
@@ -123,7 +123,7 @@ fn only_current_owners_read_requests_and_only_the_bound_server_can_redeem() {
     }
     assert!(d
         .owner
-        .request(description(Command::Edit), "a".repeat(64))
+        .request(description(Command::Edit), "a".repeat(64), &BTreeSet::new())
         .is_err());
     assert_eq!(checked.inbox(&d.backup.keys).reviews.len(), 1);
     assert_ne!(review.id, sent.id());
@@ -156,7 +156,7 @@ fn no_orphan_reordered_redirected_or_substituted_vote() {
     assert!(d.accepted(&checked, &sent));
     let newer = d
         .server
-        .request(description(Command::Edit), "a".repeat(64))
+        .request(description(Command::Edit), "a".repeat(64), &BTreeSet::new())
         .expect("another request");
     assert!(!d.accepted(&checked, &newer));
     assert!(!sent.matches(&"b".repeat(64)));
@@ -199,7 +199,7 @@ fn no_orphan_reordered_redirected_or_substituted_vote() {
         }
         let packet = d
             .owner
-            .seal(DECISION, json!(vote), Some(server))
+            .seal(DECISION, json!(vote), &vote.binding.owners, Some(server))
             .expect("signed");
         d.publish(&mut checked, &packet);
         assert!(!d.accepted(&checked, &sent), "mutation {mutate}");
@@ -211,7 +211,12 @@ fn no_orphan_reordered_redirected_or_substituted_vote() {
         (&d.owner, REQUEST),
     ] {
         let forged = signer
-            .seal(domain, json!(answer.vote), Some(server))
+            .seal(
+                domain,
+                json!(answer.vote),
+                &answer.vote.binding.owners,
+                Some(server),
+            )
             .expect("signed");
         d.publish(&mut checked, &forged);
         assert!(!d.accepted(&checked, &sent));
@@ -298,7 +303,10 @@ fn invalid_times_expiry_and_untrusted_display_limits_fail_closed() {
         binding,
         description: description(Command::CreateProject),
     };
-    let expired = d.server.seal(REQUEST, json!(req), None).expect("signed");
+    let expired = d
+        .server
+        .seal(REQUEST, json!(req), &req.binding.owners, None)
+        .expect("signed");
     let batch = checked
         .batches
         .get_mut(&d.server.keys.machine_id)
@@ -319,7 +327,10 @@ fn invalid_times_expiry_and_untrusted_display_limits_fail_closed() {
     oversized
         .details
         .push((Field::NewKeys, vec!["k".repeat(255); 33]));
-    assert!(d.server.request(oversized, "a".repeat(64)).is_err());
+    assert!(d
+        .server
+        .request(oversized, "a".repeat(64), &BTreeSet::new())
+        .is_err());
     let too_many = vec![sent.packet.clone(); MAX_REQUESTS + 1];
     assert!(checked.outgoing(&d.server.keys, &too_many).is_err());
     checked

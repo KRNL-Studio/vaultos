@@ -123,6 +123,8 @@ struct Binding {
     group: String,
     history: String,
     digest: String,
+    // The intersection of eligible owners, authenticated in both directions.
+    owners: BTreeSet<String>,
     created_at: u64,
     expires_at: u64,
 }
@@ -135,6 +137,8 @@ impl Binding {
                 .devices
                 .get(&self.server)
                 .is_some_and(|d| d.role == Role::AgentServer)
+            && !self.owners.is_empty()
+            && self.owners.iter().all(|id| auth.require_owner(id).is_ok())
             && is_hex(&self.id, 64)
             && is_hex(&self.digest, 64)
             && self.created_at <= at
@@ -178,6 +182,7 @@ impl Sent {
 
     pub fn accepts(&self, answer: &Answer) -> bool {
         answer.vote.binding == self.binding
+            && self.binding.owners.contains(answer.owner())
             && answer.vote.review == self.packet.hash()
             && self.command.allows(answer.choice())
             && answer.live()
@@ -193,6 +198,7 @@ pub struct Review {
     pub server: String,
     pub device: String,
     pub description: Description,
+    pub created_at: u64,
     pub expires_at: u64,
     pub access: bool,
     #[serde(skip)]
@@ -316,12 +322,20 @@ impl Channel {
         packet.by == self.keys.machine_id && packet.history == self.auth.head()
     }
 
-    fn seal(&self, context: &[u8], body: Value, server: Option<&str>) -> Result<Packet> {
+    fn seal(
+        &self,
+        context: &[u8],
+        body: Value,
+        owners: &BTreeSet<String>,
+        server: Option<&str>,
+    ) -> Result<Packet> {
         let recipients = self
             .auth
             .devices
             .values()
-            .filter(|d| d.role == Role::Owner || Some(d.id.as_str()) == server)
+            .filter(|d| {
+                (d.role == Role::Owner && owners.contains(&d.id)) || Some(d.id.as_str()) == server
+            })
             .map(|d| {
                 d.age_public_key
                     .parse::<age::x25519::Recipient>()
@@ -344,11 +358,31 @@ impl Channel {
         })
     }
 
-    pub fn request(&self, description: Description, digest: String) -> Result<Sent> {
-        if self.role() != Role::AgentServer
-            || !self.auth.devices.values().any(|d| d.role == Role::Owner)
-        {
+    /// Project IDs come from the locally resolved operation. An owner must
+    /// be a recipient of *every* project in a combined review. Neither the
+    /// cleartext names nor the list of project IDs go into the manifest.
+    pub fn request(
+        &self,
+        description: Description,
+        digest: String,
+        projects: &BTreeSet<String>,
+    ) -> Result<Sent> {
+        if self.role() != Role::AgentServer {
             return Err(unavailable());
+        }
+        let tags: Vec<_> = projects.iter().map(|id| scope::project_tag(id)).collect();
+        let owners: BTreeSet<_> = self
+            .auth
+            .devices
+            .values()
+            .filter(|d| {
+                d.role == Role::Owner && tags.iter().all(|tag| self.auth.scopes.allows(tag, &d.id))
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        if owners.is_empty() {
+            return Err(SyncError::new("NO_REVIEWER",
+                "No paired owner has access to all selected projects. Use the password on this device."));
         }
         if !description.valid() || !is_hex(&digest, 64) {
             return Err(invalid());
@@ -360,6 +394,7 @@ impl Channel {
             group: self.auth.root().into(),
             history: self.auth.head().into(),
             digest,
+            owners,
             created_at,
             expires_at: created_at + REQUEST_SECONDS,
         };
@@ -370,6 +405,7 @@ impl Channel {
                 binding: binding.clone(),
                 description
             }),
+            &binding.owners,
             None,
         )?;
         Ok(Sent {
@@ -383,6 +419,7 @@ impl Channel {
         self.auth.require_owner(&self.keys.machine_id)?;
         let decided_at = now();
         if !review.binding.valid(&self.auth, decided_at)
+            || !review.binding.owners.contains(&self.keys.machine_id)
             || !review.description.command.allows(choice)
         {
             return Err(invalid());
@@ -396,7 +433,12 @@ impl Channel {
             decided_at,
             expires_at: review.binding.expires_at.min(decided_at + DECISION_SECONDS),
         };
-        let packet = self.seal(DECISION, json!(vote), Some(&vote.binding.server))?;
+        let packet = self.seal(
+            DECISION,
+            json!(vote),
+            &vote.binding.owners,
+            Some(&vote.binding.server),
+        )?;
         Ok(Answer { vote, packet })
     }
 }
@@ -504,6 +546,7 @@ impl Checked {
                         };
                         if request.binding.server != sender.id
                             || !request.binding.valid(auth, at)
+                            || !request.binding.owners.contains(&keys.machine_id)
                             || !request.description.valid()
                             || !displayable(&sender.label)
                         {
@@ -517,6 +560,7 @@ impl Checked {
                             id,
                             server: sender.id.clone(),
                             device: sender.label.clone(),
+                            created_at: request.binding.created_at,
                             expires_at: request.binding.expires_at,
                             binding: request.binding,
                             access: request.description.command.access(),
@@ -541,6 +585,8 @@ impl Checked {
                         // Never honor a vote on its own or after the request is removed.
                         if (!owner && server != &keys.machine_id)
                             || vote.owner != sender.id
+                            || !vote.binding.owners.contains(&sender.id)
+                            || (owner && !vote.binding.owners.contains(&keys.machine_id))
                             || !vote.binding.valid(auth, at)
                             || vote.observed == 0
                             || batch
