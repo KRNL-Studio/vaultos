@@ -538,7 +538,11 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             .await
             .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     }
-    let agent_token = header(&req, "x-vault-agent-token");
+    // Even an empty or non-text agent header excludes owner and relay routes.
+    let agent_token = req
+        .headers()
+        .get("x-vault-agent-token")
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
     if method == "POST" && target == "/shutdown" {
         if agent_token.is_some() {
             return Reply::error(403, "Agents cannot stop the daemon");

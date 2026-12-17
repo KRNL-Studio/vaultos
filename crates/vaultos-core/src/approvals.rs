@@ -1,5 +1,5 @@
-//! Decisions on agent-created keys that wait for approval before injection, and the optional
-//! approval relay, ported from `approvals.js`. Every decision is the human's and is audited.
+//! Optional approval relay. It can list pending key metadata and send a
+//! human decision for one exact version. The store owns the approval policy.
 
 use crate::agents::{new_token, token_hash};
 use crate::crypto::ct_eq;
@@ -7,7 +7,6 @@ use crate::error::{Error, Result};
 use crate::model::HUMAN;
 use crate::secret::SecretString;
 use crate::store::Store;
-use crate::validate;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -24,15 +23,22 @@ pub struct Decision {
     pub denied: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub removed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Only what the relay needs to show the owner. No item or project IDs,
+/// agent grants, record contents, or other kinds of access request.
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Approved {
+pub struct RelayReview {
+    pub id: String,
     pub project: String,
     pub key: String,
-    pub owner: String,
-    pub owner_name: Option<String>,
+    pub agent: Option<String>,
+    pub updated_at: String,
+    pub device: Option<String>,
+    pub replaces_existing: bool,
 }
 
 fn is_hash(s: &str) -> bool {
@@ -40,89 +46,6 @@ fn is_hash(s: &str) -> bool {
 }
 
 impl Store {
-    /// The project and key names of an item that is waiting for approval.
-    fn pending_item(&self, project: &str, key: &str) -> Result<(String, String)> {
-        validate::text(project, "project", 256, false)?;
-        validate::text(key, "key name", 256, false)?;
-        let (_, pname) = self
-            .find_project(project)?
-            .ok_or_else(|| Error::not_found("project not found"))?;
-        let item = self
-            .find_item(&pname, key)?
-            .ok_or_else(|| Error::not_found("secret not found"))?;
-        if item.inject_approved {
-            return Err(Error::Conflict(format!(
-                "\"{}\" is not awaiting approval",
-                item.key
-            )));
-        }
-        Ok((pname, item.key))
-    }
-
-    pub fn approve_pending(&mut self, project: &str, key: &str, via: &str) -> Result<Decision> {
-        let (p, k) = self.pending_item(project, key)?;
-        // One batch: if the audit entry cannot be written, the decision is not saved either.
-        self.batch(|s| {
-            s.approve_inject(&p, &k, true)?;
-            s.audit("approve_inject", &format!("{p}/{k} via {via}"), HUMAN)
-        })?;
-        Ok(Decision {
-            project: p,
-            key: k,
-            inject_approved: Some(true),
-            denied: None,
-            removed: None,
-        })
-    }
-
-    /// Denying removes the key: it was never approved for use.
-    pub fn deny_pending(&mut self, project: &str, key: &str, via: &str) -> Result<Decision> {
-        let (p, k) = self.pending_item(project, key)?;
-        self.batch(|s| {
-            s.delete_item(&p, &k, HUMAN)?;
-            s.audit("deny_inject", &format!("{p}/{k} via {via}"), HUMAN)
-        })?;
-        Ok(Decision {
-            project: p,
-            key: k,
-            inject_approved: None,
-            denied: Some(true),
-            removed: Some(true),
-        })
-    }
-
-    pub fn approve_all_pending(
-        &mut self,
-        via: &str,
-        project: Option<&str>,
-    ) -> Result<Vec<Approved>> {
-        let wanted = match project {
-            Some(p) => Some(
-                self.find_project(p)?
-                    .ok_or_else(|| Error::not_found("project not found"))?
-                    .1,
-            ),
-            None => None,
-        };
-        let pending = self.pending_approvals()?;
-        self.batch(|s| {
-            let mut out = Vec::new();
-            for item in pending {
-                if wanted.as_ref().is_some_and(|w| *w != item.project) {
-                    continue;
-                }
-                let d = s.approve_pending(&item.project, &item.key, via)?;
-                out.push(Approved {
-                    project: d.project,
-                    key: d.key,
-                    owner: item.owner,
-                    owner_name: item.owner_name,
-                });
-            }
-            Ok(out)
-        })
-    }
-
     pub fn approver_configured(&self) -> Result<bool> {
         Ok(self
             .settings()?
@@ -173,26 +96,59 @@ impl Store {
         Ok(ct_eq(token_hash(presented).as_bytes(), stored.as_bytes()))
     }
 
-    /// A decision sent by the configured approval relay.
-    pub fn relay_decision(
-        &mut self,
-        presented: &str,
-        project: &str,
-        key: &str,
-        approve: bool,
-    ) -> Result<Decision> {
+    fn require_approver(&self, presented: &str) -> Result<()> {
         if !self.approver_configured()? {
             return Err(Error::forbidden("The approval relay is not configured"));
         }
         if !self.verify_approver(presented)? {
             return Err(Error::forbidden(
-                "Only the configured approval relay can decide pending keys",
+                "Only the configured approval relay can review pending keys",
             ));
         }
-        if approve {
-            self.approve_pending(project, key, "approval relay")
-        } else {
-            self.deny_pending(project, key, "approval relay")
-        }
+        Ok(())
+    }
+
+    pub fn relay_reviews(&self, presented: &str) -> Result<Vec<RelayReview>> {
+        self.require_approver(presented)?;
+        Ok(self
+            .pending_reviews()?
+            .into_iter()
+            .map(|r| RelayReview {
+                id: r.id,
+                project: r.project,
+                key: r.key,
+                agent: r.agent,
+                updated_at: r.updated_at,
+                device: r.device,
+                replaces_existing: r.replaces_existing,
+            })
+            .collect())
+    }
+
+    pub fn relay_decision(&mut self, presented: &str, id: &str, approve: bool) -> Result<Decision> {
+        // A concurrent token revocation must invalidate this operation. The
+        // batch prevents a reload between authorization and the decision.
+        self.reload_if_changed()?;
+        self.batch(|s| {
+            s.require_approver(presented)?;
+            if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::invalid(
+                    "A review ID is required. Update the relay to use the id from GET /pending/reviews.",
+                ));
+            }
+            let result = s.decide_pending(&[id.to_owned()], approve, "approval relay")?;
+            let row = result.decided.into_iter().next().ok_or_else(|| {
+                Error::Conflict("This key changed or is no longer waiting. Review it again.".into())
+            })?;
+            let restored = !result.restored.is_empty();
+            Ok(Decision {
+                project: row.project,
+                key: row.key,
+                inject_approved: approve.then_some(true),
+                denied: (!approve).then_some(true),
+                removed: (!approve).then_some(!restored),
+                restored: (!approve).then_some(restored),
+            })
+        })
     }
 }

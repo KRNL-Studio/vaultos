@@ -275,8 +275,14 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
     if let Err(r) = ready(store) {
         return r;
     }
-    let relay = req.method == "POST" && req.target == "/pending/decide";
+    let relay = matches!(
+        (req.method.as_str(), req.target.as_str()),
+        ("POST", "/pending/decide") | ("GET", "/pending/reviews")
+    );
     let agent = if relay {
+        if req.agent_token.is_some() {
+            return Reply::error(403, "Agents cannot use the approval relay");
+        }
         None
     } else {
         match agent_of(store, req) {
@@ -289,7 +295,7 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
         Err(r) => return r,
     };
     let result = match &agent {
-        None => relay_decision(store, req.approver.as_deref().unwrap_or(""), &body),
+        None => relay_request(store, req, &body),
         Some(a) => route(store, a, req, &body, &req.grants),
     };
     match result {
@@ -298,23 +304,28 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
     }
 }
 
-fn relay_decision(store: &mut Store, presented: &str, body: &Map<String, Value>) -> Result<Value> {
-    if !store.approver_configured()? {
-        return Err(deny("The approval relay is not configured"));
-    }
-    if !store.verify_approver(presented)? {
-        return Err(deny(
-            "Only the configured approval relay can decide pending keys",
-        ));
+fn relay_request(store: &mut Store, req: &Request, body: &Map<String, Value>) -> Result<Value> {
+    let presented = req.approver.as_deref().unwrap_or("");
+    if req.method == "GET" {
+        return to_json(&store.relay_reviews(presented)?);
     }
     let Some(approve) = body.get("approve").and_then(Value::as_bool) else {
-        return Err(invalid(
-            "project, key and approve (true/false) are required",
-        ));
+        return Err(invalid("A review ID and approve (true/false) are required"));
     };
-    let project = text(body, "project", "project")?;
-    let key = text(body, "key", "key name")?;
-    to_json(&store.relay_decision(presented, project, key, approve)?)
+    let id = body.get("id").and_then(Value::as_str).unwrap_or("");
+    // If an upgraded relay still sends display labels, refuse a mismatch.
+    // A name is never a fallback selector for an old or missing review ID.
+    if !id.is_empty() && (body.contains_key("project") || body.contains_key("key")) {
+        let matches = store.relay_reviews(presented)?.into_iter().any(|r| {
+            r.id == id
+                && body.get("project").is_none_or(|p| p == &r.project)
+                && body.get("key").is_none_or(|k| k == &r.key)
+        });
+        if !matches {
+            return Err(Error::Conflict("This key changed. Review it again.".into()));
+        }
+    }
+    to_json(&store.relay_decision(presented, id, approve)?)
 }
 
 /// One request, as `api.js` `route` handles it. A just-in-time grant adds its scopes on

@@ -431,7 +431,27 @@ vaultos approve --all                         # check the displayed projects and
 
 ## Approval relay
 
-An external approver (for example a phone-notification daemon you run) can relay your approve/deny decisions with `POST /pending/decide` and body `{"project","key","approve":true|false}`. It needs the session token from `daemon.json` and an `X-Vault-Approver` secret whose SHA-256 is stored in the vault by `vaultos approver set --token-file PATH`; agent tokens are not accepted. The relay is off until configured, decides only keys that are awaiting approval, and denial removes the agent-created record. `approver clear` turns it off. The relay must connect as the vault's user: the socket refuses every other account, root included, so a relay that runs as root has to drop to that user for each request.
+An external approver, such as a notification service you run, can relay
+your decisions on pending keys. It is off by default. Use
+`vaultos approver set --token-file PATH` to create its private token file.
+The vault stores the token's SHA-256 hash. `vaultos approver clear` revokes
+it. Connect to the local socket as the vault's user, even if the service
+starts as root. Both calls require the bearer session token from
+`daemon.json` and the relay secret in `X-Vault-Approver`. Requests with an
+agent token are refused.
+
+1. Call `GET /pending/reviews` when preparing the prompt. Each row has an
+   `id`, project and key names, agent and device when known, `updatedAt`
+   and `replacesExisting`. There are no values or access requests.
+2. Send the ID from **that prompt** to `POST /pending/decide`, for example
+   `{"id":"<review ID>","approve":true}`. Use `false` to decline. A relay
+   that sends only the project and key must be updated. Missing IDs return
+   HTTP 400. A changed or already decided item returns HTTP 409. Show a
+   fresh prompt before sending a new decision.
+
+Declining an edit restores the previous approved value when the local
+history links it to this edit (`restored: true`). A new item or one with
+no recoverable approved predecessor goes to the Trash (`removed: true`).
 
 ## Background access
 
