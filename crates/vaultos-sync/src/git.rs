@@ -1,5 +1,8 @@
 //! The Git commands sync runs, each with a timeout, no prompts, no hooks and literal paths.
 
+#[cfg(unix)]
+mod locks;
+
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,10 +14,12 @@ use vaultos_core::crypto::sha256_hex;
 
 const LOCAL: Duration = Duration::from_secs(60);
 const NETWORK: Duration = Duration::from_secs(60);
-const GIT_ENV: [(&str, &str); 3] = [
+const GIT_ENV: [(&str, &str); 4] = [
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_ASKPASS", "/bin/true"),
     ("SSH_ASKPASS", "/bin/true"),
+    // A read-only status must not leave an index lock if the process dies.
+    ("GIT_OPTIONAL_LOCKS", "0"),
 ];
 
 /// A Git command's outcome: its trimmed output, or the first lines of its error.
@@ -198,11 +203,14 @@ fn run_capture(
     ])
     .arg(repo)
     .args(args)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
     .envs(GIT_ENV)
     .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    cmd.stdin(Stdio::null());
+    capture(cmd, timeout, binary)
+}
+
+fn capture(mut cmd: Command, timeout: Duration, binary: Option<&mut Vec<u8>>) -> Out {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let fail = |error: String| Out {
         ok: false,
         out: String::new(),
@@ -457,6 +465,11 @@ impl GitRepo {
         r.ok && r.out == url.trim()
     }
 
+    pub(super) fn recover_commit(&self) -> Result<(), String> {
+        #[cfg(unix)]
+        locks::recover(&self.dir.join(".git"), &self.dir)?;
+        Ok(())
+    }
     pub fn branch(&self) -> Option<String> {
         if let Some(b) = self.branch.get() {
             return Some(b.clone());
@@ -568,6 +581,9 @@ impl GitRepo {
     pub(super) fn restore_generated(&self, paths: &[String]) -> bool {
         if paths.is_empty() {
             return true;
+        }
+        if self.recover_commit().is_err() {
+            return false;
         }
         let files: Vec<_> = paths.iter().map(String::as_str).collect();
         let mut args = vec!["reset", "--quiet", "--"];
@@ -801,6 +817,11 @@ impl GitRepo {
                 base.join(raw)
             };
             if normalize_path(&candidate) == expected {
+                #[cfg(unix)]
+                locks::recover(&entry_path, path)?;
+                if path.join(".git").is_file() && self.remove_detached(path).is_ok() {
+                    continue;
+                }
                 std::fs::remove_dir_all(&entry_path)
                     .map_err(|e| format!("Cannot unregister stale sync worktree: {e}"))?;
             }
@@ -822,7 +843,7 @@ impl GitRepo {
         }
     }
 
-    pub(super) fn remove_detached(&self, path: &Path) -> Result<(), String> {
+    fn remove_detached(&self, path: &Path) -> Result<(), String> {
         check_staging_checkout(path)?;
         let dir = path.to_str().ok_or("Invalid staging path")?;
         let result = self.git(&["worktree", "remove", "--force", "--force", "--", dir]);
@@ -864,6 +885,7 @@ impl GitRepo {
     }
 
     pub(super) fn fast_forward(&self, commit: &str) -> Result<(), String> {
+        self.recover_commit()?;
         let result = self.git(&["merge", "--quiet", "--ff-only", commit]);
         if result.ok {
             Ok(())
@@ -875,6 +897,7 @@ impl GitRepo {
     /// Reset a clean checkout back to a previously verified ancestor commit
     /// when the remote withdraws an unverified fast-forwarded commit.
     pub(super) fn reset_hard(&self, commit: &str) -> Result<(), String> {
+        self.recover_commit()?;
         let result = self.git(&["reset", "--quiet", "--hard", commit]);
         if result.ok {
             Ok(())
@@ -931,21 +954,42 @@ impl GitRepo {
             sha: None,
             error,
         };
-        let pre = self.git(&["diff", "--cached", "--name-only"]);
+        if let Err(error) = self.recover_commit() {
+            return fail_plain(error);
+        }
+        let pre = self.git(&["diff", "--cached", "--no-renames", "--name-status", "-z"]);
         if !pre.ok {
             return fail_plain(pre.error);
         }
-        let unrelated: Vec<&str> = pre
-            .out
-            .lines()
-            .filter(|f| {
-                !f.is_empty()
-                    && !all
-                        .iter()
-                        .any(|p| f == p || f.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
-            })
-            .take(3)
-            .collect();
+        // With renames disabled Git gives a status and one literal path per change.
+        // An interrupted add may already have removed a path from the index. Adding
+        // that missing path again fails with "pathspec did not match any files".
+        let mut deleted = BTreeSet::new();
+        let mut unrelated = Vec::new();
+        let mut fields = pre.out.split_terminator('\0');
+        while let Some(status) = fields.next() {
+            let Some(f) = fields.next() else {
+                return fail_plain("Incomplete list of staged files".into());
+            };
+            if !all
+                .iter()
+                .any(|p| f == *p || f.strip_prefix(p).is_some_and(|r| r.starts_with('/')))
+            {
+                unrelated.push(f);
+                if unrelated.len() == 3 {
+                    break;
+                }
+            }
+            if status == "D"
+                && self
+                    .dir
+                    .join(f)
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                deleted.insert(f);
+            }
+        }
         if !unrelated.is_empty() {
             return fail_plain(format!(
                 "Unrelated staged files; refusing to commit: {}",
@@ -962,10 +1006,17 @@ impl GitRepo {
         };
         if !paths.is_empty() {
             let mut args = vec!["add", "--"];
-            args.extend(paths.iter().map(String::as_str));
-            let r = self.git(&args);
-            if !r.ok {
-                return fail(r.error);
+            args.extend(
+                paths
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !deleted.contains(p)),
+            );
+            if args.len() > 2 {
+                let r = self.git(&args);
+                if !r.ok {
+                    return fail(r.error);
+                }
             }
             match self.converted(paths) {
                 Ok(c) if c.is_empty() => {}
@@ -1042,6 +1093,9 @@ impl GitRepo {
     }
 
     fn rebase_on_remote(&self) -> Remote {
+        if let Err(error) = self.recover_commit() {
+            return Remote::fail("COMMIT_FAILED", error);
+        }
         let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
             return Remote::fail("GIT_HISTORY_DIVERGED", "no branch or remote");
         };
@@ -1152,6 +1206,9 @@ impl GitRepo {
     /// Brings the checkout up to the already-fetched remote tracking branch:
     /// fast-forward, or rebase this device's own commits on top.
     pub fn merge_fetched(&self) -> Remote {
+        if let Err(error) = self.recover_commit() {
+            return Remote::fail("COMMIT_FAILED", error);
+        }
         let div = match self.divergence() {
             Ok(d) => d,
             Err(e) => return Remote::fail("GIT_HISTORY_DIVERGED", e),
@@ -1198,6 +1255,37 @@ impl GitRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_add_respects_recreated_files_and_unrelated_staged_deletions() {
+        let root = tempfile::tempdir().expect("checkout");
+        let git = GitRepo::new(root.path());
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "Test"],
+        ] {
+            assert!(git.git(args).ok);
+        }
+        let paths = ["one".to_owned(), "two".to_owned()];
+        for name in &paths {
+            std::fs::write(root.path().join(name), b"before").expect("fixture");
+        }
+        assert!(git.commit_paths(&paths, "initial", &[]).committed);
+        assert!(git.git(&["rm", "--", "one", "two"]).ok);
+        std::fs::write(root.path().join("one"), b"new").expect("recreated");
+        assert!(!git.commit_paths(&paths[..1], "refuse unrelated", &[]).ok);
+        assert!(git.tracked_paths(&["."]).expect("index").is_empty());
+        assert!(git.commit_paths(&paths, "resume", &[]).committed);
+        assert!(git.git(&["show", "HEAD:one"]).out == "new");
+        assert!(!git.git(&["show", "HEAD:two"]).ok);
+        assert!(git.git(&["rm", "--", "one"]).ok);
+        assert!(
+            git.commit_paths(&paths[..1], "last deletion", &[])
+                .committed
+        );
+        assert!(git.changed_paths().expect("clean").is_empty());
+    }
 
     #[test]
     fn errors_never_carry_url_credentials() {

@@ -406,7 +406,8 @@ If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
 After an [interrupted push](SYNC.md#an-interrupted-push), keep the private
 sync files and checkout together. The human can reopen conflict review
-to resume recovery and decide any concurrent edits.
+to resume recovery and decide any concurrent edits. If Git is still
+working, let it finish before retrying. Leave its lock files in place.
 An agent token cannot initiate a round or change sync settings.
 
 See [environments and linked keys](PROJECT-VALUES.md) for `--env`, `--strict`,

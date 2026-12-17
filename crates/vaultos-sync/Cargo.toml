@@ -20,8 +20,8 @@ vaultos-core = { path = "../vaultos-core" }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-# Read local interface addresses without running a shell or talking to a daemon.
-nix = { version = "0.32", features = ["net"] }
+# Read local interface addresses and serialize recovery of abandoned Git locks.
+nix = { version = "0.32", features = ["fs", "net"] }
 
 [dev-dependencies]
 tempfile = "3"

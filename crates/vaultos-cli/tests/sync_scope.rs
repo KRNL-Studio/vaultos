@@ -1,4 +1,7 @@
 //! Real CLI, independent synthetic vaults, homes and checkouts, one local bare remote.
+#[cfg(unix)]
+#[path = "sync_scope/git_interrupt.rs"]
+mod git_interrupt;
 #[path = "support/terminal.rs"]
 mod terminal;
 

@@ -541,7 +541,9 @@ the sync state and flags. The reason for a halt is in `vaultos status`.
 After an interrupted push, preserve the checkout and the entire private data
 directory, including `sync-push.journal`, `sync-push/` and `sync-index.json`.
 The human can retry the command or open conflict review to resume recovery.
-Never delete a key or reset the checkout to clear a sync error.
+If Git may still be updating the checkout, wait for it to finish and have
+the human retry `vaultos sync push`. Never remove Git locks, delete a key
+or reset the checkout to clear a sync error.
 
 For requested uninstall, disable background access or Lock, have the human turn
 off Open at login if it is on, quit the identified preview from its menu bar item

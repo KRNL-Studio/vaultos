@@ -632,6 +632,14 @@ the conflicts](#review-conflicts) before pushing. An invalid journal gives
 no permission to repair files. If verification fails, preserve the files
 and investigate the integrity error.
 
+If Git stopped while staging files or making the commit, retry
+`vaultos sync push`. VaultOS recognizes deletions that Git already staged
+and keeps a commit that Git finished. It checks for a writer before clearing
+an abandoned index or branch lock. If Git may still be working, let it
+finish and retry. Git can update this checkout from another directory,
+so a long-running Git command elsewhere can also delay recovery. Leave
+Git's lock files in place and avoid resetting the checkout.
+
 For rotations, VaultOS stages encrypted bytes under `sync-rotation/` in
 the private data directory. An authenticated transition binds the old
 digests, replacement manifest, history and marker.
