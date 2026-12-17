@@ -48,7 +48,9 @@ impl App {
         if let Some(pw) = password {
             let r = self.confirm_password(Some(pw)).await;
             if r["ok"] != true {
-                return Err(r["error"].as_str().unwrap_or("Wrong password").into());
+                // The prefix keeps the password prompt open for another try.
+                let error = r["error"].as_str().unwrap_or("Wrong password");
+                return Err(format!("{NEED_PASSWORD}: {error}"));
             }
         } else if !self.prompt(reason, false).await? {
             return Err(format!(

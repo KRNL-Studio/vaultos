@@ -124,6 +124,7 @@
         await text("Helper");
         await click("Select all");
         await click("Deny");
+        await confirmBatch(); // Every access decision needs fresh proof, like the key decisions above.
         await text("You’re all caught up.");
         assert((await window.vault.accessRequests()).length === 0, "access request handled separately");
 
@@ -384,7 +385,12 @@
         const { id } = await window.vault.enrolAgent("UI build agent", [ "read" ], [ project.id ], [], {});
         const agent = async () => (await window.vault.agents()).find(a => a.id === id);
         await click("Agents");
-        await click("Environments…");
+        // The review flow enrolled other agents, so use this agent's own button.
+        const openGrants = async () => {
+            const card = await until(() => [ ...document.querySelectorAll(".secret.card") ].find(c => shown(c) && c.querySelector(".key").textContent === "UI build agent"), "the agent's card");
+            [ ...card.querySelectorAll("button") ].find(b => named(b, "Environments…", true)).click();
+        };
+        await openGrants();
         const checks = () => [ ...document.querySelectorAll(".environment-box input.chk") ];
         await until(() => checks().length === 3, "agent environment choices");
         assert(checks()[0].checked && checks().slice(1).every(c => !c.checked), "agent begins with normal access alone");
@@ -395,7 +401,7 @@
         await until(() => !document.querySelector(".modal"), "grant saved");
         const grant = (await agent()).environmentGrants[project.id];
         assert(!grant.normal && grant.environments.prod && !grant.environments.dev, "only prod granted");
-        await click("Environments…");
+        await openGrants();
         await until(() => checks().length === 3, "reopened environment choices");
         assert(!checks()[0].checked && checks().filter(c => c.checked).length === 1, "grant survives reloading");
         await click("Cancel");
