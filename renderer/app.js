@@ -1989,6 +1989,11 @@ const SYNC_STATES = {
         tone: "warn",
         say: "A signed access change is waiting for delivery. Press Push."
     },
+    CONTROL_DISCARDED: {
+        label: "Access change discarded",
+        tone: "bad",
+        say: "Review current access and retry the change, or dismiss the notice."
+    },
     PAIRING_REQUIRED: {
         label: "Pairing required",
         tone: "warn",
@@ -2074,6 +2079,7 @@ async function renderSync() {
     $app.appendChild(scroll);
     const devices_ = panel(scroll, "Devices");
     devices_.classList.add("stack");
+    let refreshStatus = async () => {};
     const guide = async () => {
         let me = null, identityError = "";
         try {
@@ -2096,6 +2102,7 @@ async function renderSync() {
                 announce(err.textContent);
                 button.disabled = false;
                 button.textContent = text;
+                await refreshStatus();
                 return;
             }
             if (revision === renderVersion) await guide();
@@ -2191,7 +2198,7 @@ async function renderSync() {
                 select.onchange = () => { change.disabled = select.value === d.role; };
                 change.onclick = () => busy(change, "Saving…", async () => {
                     const result = await human("syncRole", d.id, select.value);
-                    if (!result.delivered) throw new Error(result.error || "Role change pending. Retry Push under Manual tools.");
+                    if (!result.delivered) throw new Error(result.pending ? `Role change pending delivery: ${result.error || "retry Push under Manual tools."}` : (result.error || "Role change was not delivered."));
                     announce("Role updated.");
                 });
                 row.append(select, change);
@@ -2205,26 +2212,47 @@ async function renderSync() {
             await window.vault.syncPull(false);
             const result = await window.vault.syncPush();
             if (!result.delivered) throw new Error(result.error || "Could not deliver the push. Check remote status under Manual tools.");
-            announce("Synced.");
+            announce(result.discardedChanges?.length ? "Records synced. Review discarded access changes." : "Synced.");
         });
         const check = el('<button class="btn ghost">Look for new devices</button>');
         check.onclick = () => busy(check, "Looking…", async () => {});
         const row = el('<div class="btnrow"></div>');
         row.appendChild(now);
         row.appendChild(check);
-        for (const n of [ row, state, err ]) devices_.appendChild(n);
-        window.vault.syncStatus().then(st => {
+        const notices = el('<div class="stack" role="alert"></div>');
+        for (const n of [ row, state, notices, err ]) devices_.appendChild(n);
+        refreshStatus = async supplied => {
+            let st;
+            try {
+                st = supplied || await window.vault.syncStatus();
+            } catch (e) {
+                state.textContent = cleanError(e);
+                return;
+            }
             const words = {
                 IN_SYNC: "This device is up to date for its projects.",
                 CONTROL_PENDING: "An access change is waiting for delivery. Choose Sync now.",
+                CONTROL_DISCARDED: "Review discarded access changes below.",
                 ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
                 PAIRING_REQUIRED: "Pairing still needs approval.",
                 CONFLICTS_PENDING: "Two devices changed the same record. Review it under Manual tools."
             };
             state.textContent = words[st.state] || `State: ${String(st.state || "unknown").toLowerCase().replaceAll("_", " ")}`;
-        }).catch(e => {
-            state.textContent = cleanError(e);
-        });
+            notices.replaceChildren();
+            for (const change of st.discardedChanges || []) {
+                const target = change.id || change.tag;
+                const device = known.find(d => d.id === target) || waiting.find(d => d.id === target);
+                const name = device ? device.label + " (" + target + ")" : target;
+                const action = { remove: "Device removal", trust: "Device approval", role: "Role change", scope: "Project access change" }[change.kind] || "Access change";
+                const warning = el('<div class="warn-note risk"><p></p></div>');
+                warning.querySelector("p").textContent = action + " for " + name + " was discarded. Review access and retry the change. Dismissing only clears the notice.";
+                const dismiss = el('<button class="btn ghost sm">Dismiss notice</button>');
+                dismiss.onclick = () => busy(dismiss, "Dismissing…", () => human("syncDismiss", target));
+                warning.appendChild(dismiss);
+                notices.appendChild(warning);
+            }
+        };
+        await refreshStatus();
     };
     await guide();
     if (revision !== renderVersion) return;
@@ -2233,10 +2261,18 @@ async function renderSync() {
         try {
             const result = await fn();
             if (revision === renderVersion) output.textContent = JSON.stringify(result, null, 2);
-            announce("Done; the result is below.");
+            if (result?.discarded || result?.discardedChanges?.length) {
+                announce("An access change was discarded. Review access and retry the change.");
+            } else if (result?.pending || result?.delivered === false) {
+                announce("Delivery pending. Check remote status and retry Push.");
+            } else {
+                announce("Done. The result is below.");
+            }
+            if (revision === renderVersion) await refreshStatus(result?.state ? result : null);
         } catch (e) {
             if (revision === renderVersion) output.textContent = e.message;
             announce(e.message);
+            if (revision === renderVersion) await refreshStatus();
         }
     };
     const label = el('<input placeholder="Machine label (public in sync repository)" />');

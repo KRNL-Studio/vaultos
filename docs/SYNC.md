@@ -198,10 +198,12 @@ Rotate the actual credentials after narrowing access.
    from that trusted computer, then `vaultos sync pull` and `vaultos sync push`.
    A code from the remote alone is insufficient. Each peer checks the legacy
    device identities and the original controller of every pinned project,
-   even when a project has a newer epoch. Before accepting the code it shows
+   even when a project has a newer epoch. After verifying the code it shows
    the proposed owners, agent servers and counts of open and restricted
-   projects on standard error. Investigate any unexpected roles before
-   resuming sync.
+   projects and requires an explicit terminal confirmation (`y`) before
+   pinning the group. In non-interactive use (`--non-interactive` or
+   `--password-stdin`), supply `--owners ID,...` naming the exact reviewed
+   owners. Investigate any unexpected roles before confirming or resuming sync.
 4. Check `vaultos sync devices`, `vaultos sync scope list` and
    `vaultos sync status`. An owner can promote another trusted computer with
    `vaultos sync role DEVICE_ID owner`. Resume autosync when ready.
@@ -283,6 +285,12 @@ waits in automatic rounds leave the vault available to agents.
 
 ## Remove a device
 
+If you are removing a compromised server or device, **revoke its Git access at
+the repository host first** (for example, remove its SSH key, deploy key or
+token). VaultOS delivers signed access changes only against the latest remote
+commit, so a compromised server that pushes continuously can repeatedly win the
+push race and keep a removal from being delivered.
+
 On a remaining owner, take the departing device off every explicit list and
 finish any pending transfer that needs it. If it wrote the last copy of a
 project this owner cannot read, have a current recipient pull and push first.
@@ -291,8 +299,9 @@ Use `vaultos sync devices` and
 `vaultos sync untrust DEVICE_ID`, or **Settings → Sync → Remove a device**.
 The signed removal retires its counter, drops its identity, heartbeat and
 manifest from the current checkout, and refreshes all-devices ciphertext.
-Check the push receipt. If offline, complete delivery before relying on the
-removal. Keep at least one owner. A device cannot remove itself.
+Unless Git confirms delivery, `untrust` reports `removed: false` and
+`pending: true` and exits 2; complete delivery with `vaultos sync push` before
+relying on the removal. Keep at least one owner. A device cannot remove itself.
 
 Other enrolled devices stop until a human confirms the signed removal with
 the same command locally. An agent server may confirm, never initiate, a
@@ -357,10 +366,14 @@ changes since enrollment. See the [cryptographic specification](audit/CRYPTO.md#
 
 Finish the initial push and any outstanding Git commits before changing
 access. If a peer pushes first, VaultOS discards the unpublished access
-change and reports `REMOTE_CHANGED`. Run `vaultos sync pull`, review the
-current devices and projects, then repeat the change. Any restrictions
-already delivered during pairing remain in force. A normal sync can
-continue. Keep `sync-index.json` intact so rollback detection still works.
+change, records `sync_discard` in the audit log, and reports `REMOTE_CHANGED`.
+Discarded changes remain visible as `CONTROL_DISCARDED` in `sync status`,
+autosync and the desktop app across later regular sync rounds until you retry
+and deliver the change or acknowledge it with `vaultos sync dismiss TARGET`.
+Run `vaultos sync pull`, review the current devices and projects, then repeat
+the change. Any restrictions already delivered during pairing remain in force.
+A normal sync can continue. Keep `sync-index.json` intact so rollback detection
+still works.
 
 A manual push refuses a stale checkout. Pull first. Git refuses automatic
 rebases across changes to the format, device history or recipients. Preserve
@@ -389,6 +402,8 @@ checkout under `sync-control-*/`. The live branch, history pin, counters and
 merge state advance only after Git confirms the exact commit reached the
 remote. If a push stops or its response is lost, keep the private data
 directory, index and Git checkout together. Run `vaultos sync push` to
-finish a `CONTROL_PENDING` change. VaultOS checks for a previous delivery
-before retrying. If interrupted during migration, retry `sync migrate`.
+finish a `CONTROL_PENDING` change, or `vaultos sync cancel` to abandon an
+undelivered pending change. VaultOS checks for a previous delivery before
+retrying or canceling and clears any stale staging worktree it created. If
+interrupted during migration, retry `sync migrate`.
 Finish outstanding access changes and rotations before a portable backup.

@@ -19,8 +19,11 @@
 - With autosync enabled, verified pushes notify peers over Tailscale on UDP port 41739. The default polling interval is now 30 seconds.
 - [Upgrade every client before moving sync formats 2 or 3 to format 4](docs/SYNC.md#upgrade-from-sync-format-2-or-3). Run `vaultos sync migrate` on one trusted computer and confirm its code on each peer. Existing controllers become owners. With no controllers, only the migrating computer becomes an owner. All remaining devices start as agent servers.
 - The per-project device lists introduced in sync format 3 carry over to format 4. Use `vaultos sync scope show PROJECT` and `vaultos sync scope set PROJECT --devices Mac,VPS` to review and restrict private projects before pairing.
-- Owners recheck pairing requests after review. Pairing, approvals, removals, role changes and project restrictions stay pending until Git confirms delivery. After a competing push, pull and repeat the change without resetting the checkout or losing rollback protection.
-- Migration confirmation checks the original controller of each pinned format 3 project and displays the proposed owners, agent servers and project counts before accepting the code.
+- Owners recheck pairing requests after review. Pairing, approvals, removals, role changes and project restrictions stay pending until Git confirms delivery, report `pending: true` (`removed: false` for removals) and exit nonzero in the CLI until delivered, and write completion audit entries only on delivery.
+- A pull that observes newer remote state permanently retires any superseded pending access change before pinning the newer state, and delivery independently refuses any staged index that does not cover all live history, scope and manifest pins.
+- Discarded access changes are audited (`sync_discard`) and stay visible as `CONTROL_DISCARDED` in `sync status`, autosync and the desktop app across subsequent successful sync rounds until retried or dismissed (`vaultos sync dismiss`).
+- Interrupted detached Git worktree steps for pending access changes now unregister only VaultOS's own stale staging worktree before retrying, and `vaultos sync cancel` abandons an undelivered pending access change.
+- Migration confirmation checks the original controller of each pinned format 3 project, displays the proposed owners, agent servers and project counts, and requires explicit terminal confirmation (`y`) or `--owners ID,...` in non-interactive use before pinning the group.
 - A nudge-triggered pull updates received counts while preserving any undelivered push warning and the time of the last full sync.
 - Idle devices still poll every 30 seconds by default. They commit a signed heartbeat only when its contents change or 15 minutes have elapsed.
 
