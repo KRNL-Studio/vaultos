@@ -97,17 +97,31 @@ extract `vaultos-headless-<version>-linux-<arch>.tar.gz` and run its
 `./install.sh`. Tools default to `~/.local/bin` (`--prefix` for another absolute
 binary directory). Use the installed absolute `vaultos-mcp` path. The user
 units are initially inactive. Keep the same absolute test data override for
-the installer and clients. The human initializes a new vault before starting
-the owner and can enroll agents after unlocking it.
+the installer and clients.
 
-Optional [encrypted sync](operations.md#optional-sync-and-removal) is a
-separate human decision. For a new server, the human uses a separate vault
-and `vaultos sync pair` to verify an existing owner. The owner compares the
-server's code, chooses **agent server** and reviews open projects before
-approving it. Every new project goes to every device by default. Restrict
-private projects before sharing data. Never grant a server owner status or
-turn on autosync as part of MCP setup. For a running Linux unit, see the
-[service instructions](https://github.com/KRNL-Studio/vaultos/blob/main/docs/LINUX-SERVER.md#sync-with-a-running-service).
+Have the human run `vaultos server setup --dry-run` and then
+`vaultos server setup` as the service user. Setup checks systemd, linger,
+Git and the Tailscale address, creates or reuses the vault, starts and
+unlocks the user service, offers installed tools and checks health. An
+existing vault needs one password entry and any Secret Key. Creating one
+also needs confirmation. On interruption have the human rerun the command.
+Only consent to stopping a running service after checking supervised jobs.
+
+For requested [encrypted sync](operations.md#optional-sync-and-removal)
+use an existing owner's private Git group. The human compares the owner's
+code on the server, then compares the server code on the owner, chooses
+**agent server** and restricts private projects before approving. Every new
+project goes to every device by default. Use `--no-sync` to skip pairing.
+Leave auto-sync, unattended unlock and linger to the human. The service
+user and host administrators can recover an unattended password. Linger
+keeps all of the user's enabled services running after logout. Tool setup
+does not authorize these choices or grant project access.
+
+For expressly authorized automation, see the [noninteractive flags](https://github.com/KRNL-Studio/vaultos/blob/main/docs/LINUX-SERVER.md#noninteractive-setup).
+Use `--non-interactive --password-stdin` only with a trusted local password
+box piping directly to VaultOS. Never handle the password in the agent.
+A pending request prints the server code and exits 2. Resume after owner
+approval. Keep existing credentials and require review before config changes.
 
 The tools from the desktop package can also run independently. Keep
 `vaultosd` next to `vaultos` or on `PATH`. For manual startup with a new vault,
@@ -129,18 +143,13 @@ every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
 key, to a new 0600 file. The human can manage projects, keys, agents (including
 enrollment and grants) and pending approvals through an unlocked `vaultosd`.
-Each command requires the master password and any Secret Key. With no owner,
+Use `vaultos admin` for several commands with one password and any Secret Key. With no owner,
 the CLI opens the vault itself. Password rotation still needs exclusive access.
 For a manually started daemon, use `--stop-backend` for that operation, then
 `vaultos start` and `vaultos unlock` again. No agent client starts the daemon.
 A manual `vaultos start` logs to `vaultosd.log` in the data directory.
 
-For a requested systemd service, use `./install.sh --enable-service` in place
-of `vaultos start`. Use `--enable-linger` only if requested for operation without
-a login. The owner starts locked by default. On Linux with user-scoped systemd
-credentials, the human can explicitly opt in to startup unlock on a stopped,
-password-only vault with `vaultos server auto-unlock enable`. Then reload the
-user manager and start the service. After setup, `vaultos status --check` exits
+After setup, `vaultos status --check` exits
 5 for an unlocked owner with sync off and no failure. A halt or sync error
 exits 6 even with automatic sync off. Leave sync off unless the human opts in.
 For password rotation, stop the unit and have the human run `vaultos rotate-password`

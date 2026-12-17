@@ -268,8 +268,10 @@ do not put real passwords into chat, tool arguments, or shell pipelines.
 With an unlocked headless owner, the human can use `projects`, `project`,
 `keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
 `approve`, `deny`, `pending` and `job` without stopping service.
-Each command requires the master password and any Secret Key, which only the
-human supplies. Never use these commands to grant your own access or approve
+Have the human run `vaultos admin` for multiple commands with one hidden
+password prompt and any required Secret Key. The prompt has no history.
+`exit`, Ctrl-D, a lock or ten idle minutes end the session. Other processes
+cannot reuse it. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
 the password with `rotate-password` still require exclusive access. With the
 Linux user unit stopped, `vaultos rotate-password` refreshes that vault's
@@ -279,6 +281,22 @@ while replacing the files, so an interrupted command may have completed.
 If interrupted, have the human verify the current password and follow the
 [server recovery steps](../../../docs/LINUX-SERVER.md#lock-rotate-or-remove)
 before restarting.
+
+### Owner-reviewed admin batches
+
+For an explicitly requested batch, prepare a value-free file of commands,
+one per line. Preview it with `vaultos admin --batch PLAN --dry-run`. Show
+the human the whole plan before they authorize it. Use
+`vaultos admin --batch PLAN --password-stdin --json` only with a trusted
+password box that pipes directly to VaultOS without sending its input to the
+agent. Supply a Secret Key by private file if required. Never put values in
+the plan. For `add` or `edit`, specify `--value-stdin` and have the same
+trusted input source supply one additional hidden line per item in order.
+
+Use explicit access request IDs and exact import reviews. No bulk approvals.
+The JSON report lists attempted lines. Execution stops on the first error,
+and earlier successes remain. Review results before retrying. For full
+details see the [batch guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/AGENTS.md#one-shot-admin-batches).
 
 ### Human imports
 

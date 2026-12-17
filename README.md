@@ -109,12 +109,14 @@ sha256sum -c "$pkg.tar.gz.sha256"
 tar -xzf "$pkg.tar.gz"
 cd "$pkg"
 ./install.sh
+"$HOME/.local/bin/vaultos" server setup
 ```
 
 The installer writes tools to `~/.local/bin` and installs a systemd user unit
-that runs `vaultosd`. Follow the [server guide](docs/LINUX-SERVER.md) to create
-a vault, enroll agents, start at boot, and optionally configure encrypted
-startup credentials and a five-minute health timer. The service starts locked
+that runs `vaultosd`. [Server setup](docs/LINUX-SERVER.md) creates or reuses
+a vault, pairs it as an agent server and offers to connect installed coding
+tools. Use [`vaultos admin`](docs/AGENTS.md#one-password-for-an-admin-session)
+for multiple changes with one password prompt. The service starts locked
 by default. **Without a TPM, host root and the hosting provider can unlock an
 unattended vault.** Keep only agent-project secrets there. See the
 [threat model](SECURITY.md#linux-server-unlock).

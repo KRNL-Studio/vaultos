@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `vaultos admin` prompts once for a history-free admin session that ends on exit, lock or ten idle minutes. `--batch FILE --password-stdin` previews the plan, checks noninteractive reviews and reports each attempted command as JSON. Supply item values on separate stdin lines with `--value-stdin`.
+- The headless Linux installer now points to `vaultos server setup`. It can resume vault and service setup, verify agent-server pairing, connect coding tools and check health. Preview with `--dry-run`. Unattended unlock, linger and auto-sync are opt-in.
 - `vaultos connect claude` and `vaultos connect codex` set up MCP and the agent CLI, save a private token and request access to each `--project`. Preview changes with `--dry-run`. Reconnecting preserves the credential and backs up any config it changes. Safe symlinks stay in place, config errors identify the path and `.claude.json` can be up to 64 MiB.
 - Review each agent's projects and permissions in **Projects** or with `vaultos requests`. Select several requests in the desktop, or use `vaultos approve ID...` or `vaultos approve --all`. The CLI displays the selection before acting. `--all` requires terminal confirmation. With `--password-stdin`, supply explicit IDs. New desktop enrollments and their grants take one decision.
 - Import a `.env` without stopping the owner. **Import .env…** and `vaultos import PROJECT /absolute/file.env` show new and overwritten key names without values and save the reviewed snapshot after confirmation. With `--password-stdin`, use `--expect DIGEST` from a dry run or list the exact replacements with `--overwrite KEY,...`.
@@ -20,7 +22,7 @@
 - A nudge-triggered pull updates received counts while preserving any undelivered push warning and the time of the last full sync.
 - Idle devices still poll every 30 seconds by default. They commit a signed heartbeat only when its contents change or 15 minutes have elapsed.
 
-- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
+- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. The running owner checks the master password and any Secret Key for every operation. Desktop enrollment still requires approval.
 - Explicit key selections fail before running a command or changing a file if any requested key is missing or unapproved. Errors name the unavailable keys or references. Human `vaultos inject` now accepts `--keys A,B`.
 - `vaultos-agent exec` and `vaultos run` mask short values on stdout and stderr, including key file contents. Values under four bytes use word boundaries that recognize Unicode punctuation, ANSI formatting and punctuation in the value. Short whitespace-only values trigger a warning naming the keys.
 - `vaultos agents grant NAME` accepts repeatable `--add-project P` and `--remove-project P`. `--projects` replaces the entire list. Every grant prints the resulting projects.

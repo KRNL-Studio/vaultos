@@ -30,6 +30,7 @@ tar -xzf "$pkg.tar.gz"
 cd "$pkg"
 ./install.sh
 export PATH="$HOME/.local/bin:$PATH"
+vaultos server setup
 ```
 
 The unsigned archive contains six tools, the installer and license notices.
@@ -42,93 +43,80 @@ keep it set for all clients. The installer records that path in both services.
 Use the same config home as the user manager. Avoid running the desktop service
 and this unit against the same vault.
 
-For a new vault, run `vaultos init` before starting the service.
+Run `vaultos server setup` as that account. Use `vaultos server setup --dry-run`
+first to check the prerequisites and choices without a password, file changes
+or Git network access. Setup checks the user manager, credential encryption,
+linger, Git and the local Tailscale address. Run it again after an interruption.
+It uses the vault, service state, signed sync history and tool configs to
+recognize finished steps.
+
+1. Choose whether to enable unattended unlock and linger. Both are optional.
+   Enter the master password at the hidden prompt. Creating a new password-only
+   vault also asks for confirmation. An existing vault keeps its password and
+   any Secret Key. To create a new vault with a Secret Key, use
+   `vaultos init --new-secret-key-file PATH` first.
+2. To pair, start the group on a trusted owner computer first. Give the server
+   Git access to that private repo. Enter the repo address, a public label and
+   the code from `vaultos sync identity` on the owner. Keep credentials out of
+   the address. Use an SSH key or Git credential helper. An empty remote is
+   refused. Choose `--no-sync` for a local vault or to leave sync unchanged.
+3. On the owner run `vaultos sync pair`. Compare the displayed server code
+   directly with this terminal, choose **agent server**, and restrict private
+   projects before approving. Check for `delivered: true` before continuing.
+   Setup verifies the role before pulling and offers automatic sync. If you
+   finish later, the service is usable locally. Rerun setup to finish pairing.
+4. Review any proposed Codex or Claude Code edits. Setup uses
+   [the normal connector](AGENTS.md#connect-claude-code-or-codex) and grants
+   no projects. It enables, starts and unlocks the user service and checks its
+   health. Restart connected tools and verify with `whoami`. Open
+   [`vaultos admin`](AGENTS.md#one-password-for-an-admin-session) to add keys,
+   review requests and grant only the projects and folders each agent needs.
+
+A completed setup leaves the service running. If a remaining step needs
+exclusive access, check `vaultos job list` first. Stopping the owner ends
+supervised jobs and clears their logs. Setup asks before stopping it.
+
+### Noninteractive setup
+
+Have a trusted password prompt pass one password line directly into stdin.
+Keep it out of chat, arguments, shell history and environment variables.
+For example, on a host with `systemd-ask-password`, set `REPO` and `OWNER_CODE`
+to the private Git address and the pairing code read on the owner's device.
+
+```sh
+systemd-ask-password "Server vault password" |
+  vaultos server setup --non-interactive --password-stdin \
+    --repo "$REPO" --label VPS --code "$OWNER_CODE" --connect codex
+```
+
+Supply `--owner-id ID` when several owners can sponsor the server and
+`--secret-key-file PATH` for a vault that needs it. A published request awaiting
+approval prints the comparison code and exits 2. After approval rerun the same
+command, adding `--stop-backend` if you consent to a service interruption.
+Use `--no-sync` instead of the pairing flags for local setup. Optional flags
+are `--auto-sync`, `--auto-unlock`, `--enable-linger` and repeatable
+`--connect codex` or `--connect claude`. Review `--dry-run` before adding
+`--update-config` for changes to existing tool settings. An encrypted
+credential left without its drop-in requires an explicit
+`--auto-unlock --replace-credential`. Setup never replaces a configured
+credential or repoints a checkout.
 
 ## Choose how to unlock
 
-For a manual unlock on each boot, run `./install.sh --enable-service`, then
-`vaultos unlock` once the owner has started. To use the second factor of a vault
-that requires a Secret Key, supply `--secret-key-file` as in [CLI setup](AGENTS.md#without-the-desktop).
+By default use `vaultos unlock` after each service start. Unattended unlock
+requires a password-only vault and [systemd 256 or later](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html#--user)
+with working user credential encryption. The helper passes the verified
+password through stdin to `systemd-creds encrypt --user`. The managed
+`vaultosd.service.d/50-vaultos-auto-unlock.conf` uses
+`LoadCredentialEncrypted=` with
+`$XDG_CONFIG_HOME/vaultos-headless/vaultos-password.cred`. Linger keeps
+**all** enabled user services running after logout and starts them at boot.
+Host policy may require administrator approval.
 
-For an unattended **password-only** vault, opt in while the owner is stopped.
-Use `systemctl --user stop vaultosd.service` first if already installed and running.
-
-```sh
-vaultos server auto-unlock enable
-vaultos server auto-unlock status
-./install.sh --enable-service --enable-linger
-```
-
-The helper verifies the password at a hidden prompt (or takes one line on piped
-stdin) and pipes it to `systemd-creds encrypt --user`. The user-scoped option
-requires [systemd 256 or later](https://www.freedesktop.org/software/systemd/man/latest/systemd-creds.html#--user)
-and working credential encryption on the host. The encrypted file is
-`$XDG_CONFIG_HOME/vaultos-headless/vaultos-password.cred`. The managed
-`vaultosd.service.d/50-vaultos-auto-unlock.conf` drop-in uses
-`LoadCredentialEncrypted=` and runs `vaultosd --unlock-credential vaultos-password`.
-The daemon reads that name from `$CREDENTIALS_DIRECTORY` once at startup. It
-performs the normal authenticated unlock before advertising the session. A bad
-source or password fails startup. Check `journalctl --user -u vaultosd.service`
-locally, fix the configuration and use `systemctl --user reset-failed vaultosd.service`
-if the start limit was reached.
-
-`--enable-service` enables and starts the unit. `--enable-linger` separately calls
-`loginctl enable-linger` for your account so the manager starts at boot and stays
-up after logout. Host policy may require administrator approval. Neither option
-remembers a password.
-
-Once the service is unlocked, the human can add a test key and connect Codex
-or Claude Code. Each command asks for the master password and any required
-Secret Key. The prompts hide the password and test value. Run `connect`
-under the account that runs the coding tool.
-
-```sh
-vaultos add "Example App" EXAMPLE_API_KEY
-vaultos connect codex --project "Example App"   # or connect claude
-vaultos requests
-vaultos approve --all                           # review the agents and projects
-```
-
-`connect` configures MCP and the shell client with a private token file. Use
-`--dry-run` to preview the edits. For a subset of agents, use `vaultos approve ID1 ID2`.
-`approve --all` needs a terminal. With `--password-stdin`, give explicit IDs.
-
-Use explicit project grants. Add a separate folder grant for project files
-or for commands the owner will run in that folder. You can change these grants
-while the service runs.
-
-To grant another existing project, run
-`vaultos agents grant codex --add-project "Another App"`.
-Repeat `--add-project` or `--remove-project` for more changes.
-`--projects` replaces the whole list. Each change prints the resulting projects
-and takes effect on the agent's next request. Verify the owner and agent without
-printing a value. This example accepts sync being off on a new server.
-
-```sh
-vaultos status --json
-vaultos status --check || test "$?" -eq 5
-export VAULTOS_AGENT=codex
-vaultos-agent whoami
-vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAMPLE_API_KEY"'
-```
-
-Restart the coding tool after connection. For a client you configure manually,
-run `vaultos agents enroll worker --projects "Example App" --scopes read,inject`.
-Use the absolute path to `~/.local/bin/vaultos-mcp` and set
-`VAULTOS_AGENT=worker` in that client's environment.
-
-To import an existing env file while the owner runs,
-use `vaultos import "Example App" /absolute/project/.env`
-and confirm the displayed key names on the terminal. For
-[noninteractive imports](AGENTS.md#import-a-env-file), pass the digest from
-a reviewed dry run or list the exact replacements. Follow
-[agent setup](AGENTS.md) for other clients, grants and `exec --file`.
-
-For [supervised builds and deploys](AGENTS.md#supervised-jobs), the human
-must also grant `run`, approve a folder and allow the command. Jobs survive the
-client logging out while the owner stays unlocked. The human can check
-`vaultos job list` before restarting the service. Locking, stopping or
-restarting the service ends all jobs and clears their logs.
+To inspect the configured method, run `vaultos server auto-unlock status`.
+If startup fails, check `journalctl --user -u vaultosd.service` locally,
+correct the configuration and use `systemctl --user reset-failed vaultosd.service`
+if the start limit was reached. See [rotation and recovery](#lock-rotate-or-remove).
 
 ### Alternatives when user credentials are unavailable
 
@@ -155,34 +143,10 @@ CLI sync commands need the vault to themselves. For an existing format 2
 or 3 group, [migrate and confirm the code](SYNC.md#upgrade-from-sync-format-2-or-3)
 before resuming sync.
 
-Start the group on a trusted owner computer. Give the server its own new
-vault and Git access to the same private repository. On the server run
-
-```sh
-systemctl --user stop vaultosd.service
-vaultos sync pair --repo "$REPO" --label VPS
-```
-
-Enter the code displayed by `vaultos sync identity` on the owner. On the
-owner, run `vaultos sync pair`, choose **agent server**, compare the server's
-code and select private projects to restrict before admission. Pressing Enter
-skips the optional restrictions. Check for `delivered: true`. Then on the
-server run
-
-```sh
-vaultos sync pull
-vaultos sync devices
-vaultos sync scope list
-vaultos sync auto on
-systemctl --user start vaultosd.service
-vaultos unlock
-```
-
-Omit `sync auto on` to keep manual sync, or `vaultos unlock` when you have
-already configured unattended unlock. If a custom checkout is needed, set
-`VAULTOS_SYNC_REPO` to the same absolute path in the CLI and service. The
-[guided pairing instructions](SYNC.md#non-interactive-pairing) cover flags
-for scripts.
+Use [server setup](#install-and-enroll) to join a group. For a custom checkout,
+set `VAULTOS_SYNC_REPO` to the same absolute path in the CLI and the service.
+See [guided pairing](SYNC.md#non-interactive-pairing) for the individual sync
+commands and project review options.
 
 While unlocked with autosync enabled, the service polls every **30 seconds**
 by default. A verified push also sends a one-byte hint to peers discovered

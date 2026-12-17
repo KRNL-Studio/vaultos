@@ -261,7 +261,7 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 ## Human CLI: `vaultos`
 
-`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
+`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. Run `vaultos admin` for one password prompt across several commands. Standalone commands ask at a hidden prompt or read the password with `--password-stdin`. If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
 
 The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
 
@@ -334,6 +334,79 @@ If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
 An agent token cannot initiate a round or change sync settings.
 
+### One password for an admin session
+
+Run `vaultos admin` on a trusted terminal. Enter the master password and
+any required Secret Key once. Type ordinary admin commands without the
+`vaultos` prefix. For example, in a session with Codex already connected,
+
+```text
+vaultos> help
+vaultos> projects
+vaultos> add "Example App" EXAMPLE_API_KEY
+vaultos> agents grant codex --add-project "Example App"
+vaultos> requests
+vaultos> help agents grant
+vaultos> exit
+```
+
+Enter values only at the hidden `Value` prompt. Use quotes around names
+with spaces, left and right arrows to edit, Ctrl-A or Ctrl-E to move to
+the ends, and Ctrl-U to erase back to the start. There is no history or
+shell expansion. The session ends on `exit`, Ctrl-D, a vault lock, owner
+shutdown or ten minutes without input. `--idle-timeout SECONDS` also
+applies while entering a value or reviewing a change. A timeout exits 124.
+
+The session holds its authorization in this process only. A running owner
+checks every operation and rejects the session after a lock, even if unlocked
+again immediately. Offline, the CLI holds the owner lock until exit.
+Other commands still need their own authorization. Commands that expose
+values, run programs, rotate credentials or stop the owner stay separate.
+
+### One-shot admin batches
+
+Use a UTF-8 file with one command per line. Blank lines and shell-style
+comments are fine. Quote arguments as at the admin prompt. Never put
+passwords, Secret Keys or item values in the file. For example, a plan
+called `review.txt` could contain these commands.
+
+```text
+projects
+requests
+pending list
+```
+
+```sh
+vaultos admin --batch review.txt --dry-run
+systemd-ask-password "Vault master password" |
+  vaultos admin --batch review.txt --password-stdin --json
+```
+
+Use a trusted local password box that pipes its reply directly to the CLI.
+The agent should never receive the password. The example uses Linux's
+`systemd-ask-password`. For a keyed vault supply `--secret-key-file PATH`.
+For `add` or `edit`, include `--value-stdin` on that command. Have the
+trusted input source write **one additional nonempty line per value**,
+in order after the password. Use [a reviewed env import](#import-a-env-file)
+for files. No command can take a literal secret value as an argument.
+
+The CLI checks every line before any writes,
+reads referenced import files once, and displays the plan on stderr before
+reading the password. `--dry-run` stops there. The real run also checks input
+counts, access request IDs and import reviews before executing. Use explicit
+IDs from `requests` for `approve` or `deny`, and `pending approve PROJECT KEY`
+for a pending item. A saving import needs `--expect DIGEST` from a reviewed
+preview or an exact `--overwrite KEY,...` list. Approvals and imports recheck
+the reviewed state when applied. A later change can invalidate a review.
+
+Stdout is one JSON report with `ok`, `dryRun`, `plan` and `results`. Each
+attempted command has a source `line`, `ok` and a `result` or `error`.
+`--json` also prints the initial plan as JSON on stderr. An error identifies
+the phase and line when known. Commands execute in order and stop at the
+first failure. Earlier successful changes remain. Check the report before
+retrying. Batches are limited to 100 commands, a 256 KiB plan, 8 MiB of
+imports and 64 KiB per value line.
+
 ### Import a .env file
 
 In a desktop project, choose **Import .env…**, select the file and review
@@ -371,7 +444,7 @@ before saving. Values stay out of the review and result.
 
 ### Without the desktop
 
-On Linux, the [server package](LINUX-SERVER.md) installs
+On a Linux server, use the [headless installer and `vaultos server setup`](LINUX-SERVER.md#install-and-enroll) for a managed systemd user service. The package installs
 `vaultos-agent` and `vaultos-mcp` in `~/.local/bin` by default. Use the absolute
 bridge path and the same token selectors as above. With systemd, use
 `systemctl --user start vaultosd.service` in place of `vaultos start`. The human
