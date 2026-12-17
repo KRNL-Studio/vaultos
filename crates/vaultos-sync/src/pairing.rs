@@ -352,6 +352,7 @@ impl Sync {
             keys.anchor = Some(auth.head().to_owned());
             store.set_sync_keys(keys.to_value())?;
             self.remember_admission(&keys, &auth)?;
+            store.audit("sync_verify_owner", id, "human")?;
         } else {
             let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
             if let Some(tags) = reviewed {
@@ -377,19 +378,8 @@ impl Sync {
                 )?;
             self.save_membership(&keys, &checked)?;
         }
-        store.audit(
-            "sync_trust",
-            &format!(
-                "{id} ({})",
-                if joining {
-                    "verified owner"
-                } else {
-                    role.as_str()
-                }
-            ),
-            "human",
-        )?;
         Ok(json!({ "id": id, "fingerprint": fp, "joining": joining,
+            "pending": true, "delivered": false,
             "role": if joining { Role::Owner } else { role } }))
     }
 
@@ -533,7 +523,6 @@ impl Sync {
                 role,
             },
         )?;
-        store.audit("sync_role", &format!("{id} {}", role.as_str()), "human")?;
         self.commit_control(store, &keys, &checked, "sync_role", BTreeMap::new())
     }
 
@@ -546,7 +535,9 @@ impl Sync {
 
     fn remove_or_confirm(&self, store: &mut Store, id: &str) -> Result<Value> {
         let keys = self.keys(store)?;
-        self.reconcile_control(&keys, control::Intent::Publish)?;
+        let reconciled = self.reconcile_control(&keys, control::Intent::Publish);
+        self.flush_control_audit(store)?;
+        reconciled?;
         if !is_hex(id, 16) || id == keys.machine_id {
             return Err(SyncError::plain(
                 "Specify another device's id from vaultos sync devices",
@@ -558,10 +549,12 @@ impl Sync {
             let mut idx = self.read_index(&keys)?;
             idx.confirmed.insert(id.to_owned());
             idx.seen_manifests.remove(id);
+            idx.clear_discard_removal(id);
             idx.authority = Some(auth.head().to_owned());
             self.write_index(&keys, &mut idx)?;
+            store.audit("sync_confirm_removal", id, "human")?;
             return Ok(
-                json!({"id":id, "label":r.label, "removed":true, "confirmedRemovalFrom":r.by_label}),
+                json!({"id":id, "label":r.label, "removed":true, "delivered":true, "pending":false, "confirmedRemovalFrom":r.by_label}),
             );
         }
         auth.require_owner(&keys.machine_id)?;
@@ -598,7 +591,10 @@ impl Sync {
         checked.frozen.remove(id);
         checked.authority = Some(auth);
         self.save_membership(&keys, &checked)?;
-        Ok(json!({"id":id, "label":label, "removed":true, "confirmedRemovalFrom":null}))
+        let pending = self.read_index(&keys)?.control_pending();
+        Ok(
+            json!({"id":id, "label":label, "removed":!pending, "pending":pending, "delivered":false, "confirmedRemovalFrom":null}),
+        )
     }
 
     pub fn untrust_remote(&self, store: &mut Store, id: &str) -> Result<Value> {
@@ -613,9 +609,13 @@ impl Sync {
         if out["confirmedRemovalFrom"].is_null() {
             let staged = self.stage_push(store, Some("vault sync: removed device"))?;
             out["push"] = self.deliver(&staged);
-            if out["push"]["code"] == "REMOTE_CHANGED" {
-                out["removed"] = json!(false);
-            }
+            self.flush_control_audit(store)?;
+            let delivered = out["push"]["delivered"] == true;
+            let discarded = out["push"]["discarded"] == true;
+            out["removed"] = json!(delivered);
+            out["delivered"] = json!(delivered);
+            out["pending"] = json!(!delivered && !discarded);
+            out["discarded"] = json!(discarded);
         }
         if let Some(e) = fetch_error {
             out["fetchError"] = json!(e);

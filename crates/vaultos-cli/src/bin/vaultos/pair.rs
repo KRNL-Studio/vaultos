@@ -334,7 +334,11 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Re
         }
     };
     let mut out = sync.push_remote(store, None)?;
+    let discarded = out["discarded"] == true || out["code"] == "REMOTE_CHANGED";
     out["approval"] = approval;
+    out["approval"]["delivered"] = out["delivered"].clone();
+    out["approval"]["pending"] = json!(joining || (out["delivered"] != true && !discarded));
+    out["approval"]["discarded"] = json!(discarded);
     if joining {
         out["identity"] = me;
         if interactive && !server {

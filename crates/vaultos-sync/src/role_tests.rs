@@ -681,7 +681,7 @@ fn a_higher_epoch_cannot_replace_a_pinned_controller_at_migration() {
     let before = std::fs::read(a.sync.index_path()).expect("old pins");
     let error = a
         .sync
-        .confirm_migration(&mut a.vault, &forged_code)
+        .confirm_migration(&mut a.vault, &forged_code, std::slice::from_ref(&x.id))
         .expect_err("controller changed despite the matching code");
     assert!(error.message.contains("pinned format 3 project controller"));
     assert!(a.keys().group.is_none());
@@ -727,10 +727,16 @@ fn migration_keeps_all_controllers_and_grants_no_implicit_administration_to_othe
         code
     );
     let mut review = String::new();
+    let expected_owners = [a.id.clone(), b.id.clone()];
     assert!(b
         .sync
-        .confirm_migration_with_review(&mut b.vault, "incorrect", |text| {
-            review = text.to_owned();
+        .confirm_migration_with_review(&mut b.vault, "incorrect", |_| Ok(()))
+        .is_err());
+    assert!(b
+        .sync
+        .confirm_migration_with_review(&mut b.vault, code, |r| {
+            review = r.summary().to_owned();
+            Err(SyncError::plain("declined by human"))
         })
         .is_err());
     let owners = review.lines().next().expect("owner set");
@@ -739,18 +745,31 @@ fn migration_keeps_all_controllers_and_grants_no_implicit_administration_to_othe
     assert!(review.contains("2 restricted"));
     assert!(!review.contains("Private") && !review.contains("synthetic-role-test"));
     assert!(b.keys().group.is_none());
+    // Missing, incomplete, extra or duplicate --owners must refuse even with the matching code.
+    for bad in [
+        vec![],
+        vec![a.id.clone()],
+        vec![a.id.clone(), b.id.clone(), c.id.clone()],
+        vec![a.id.clone(), a.id.clone()],
+    ] {
+        assert!(b.sync.confirm_migration(&mut b.vault, code, &bad).is_err());
+        assert!(b.keys().group.is_none());
+    }
     let file = a.sync.dir("records").join(&a.sync.sync_files("records")[0]);
     let original = std::fs::read(&file).expect("read ciphertext");
     std::fs::write(&file, b"modified").expect("change ciphertext");
-    assert!(b.sync.confirm_migration(&mut b.vault, code).is_err());
+    assert!(b
+        .sync
+        .confirm_migration(&mut b.vault, code, &expected_owners)
+        .is_err());
     assert!(b.keys().group.is_none(), "cannot pin an invalid snapshot");
     std::fs::write(&file, original).expect("restore ciphertext");
     assert!(c.sync.pull(&mut c.vault, true, false).is_err());
     b.sync
-        .confirm_migration(&mut b.vault, code)
+        .confirm_migration(&mut b.vault, code, &expected_owners)
         .expect("confirm b");
     c.sync
-        .confirm_migration(&mut c.vault, code)
+        .confirm_migration(&mut c.vault, code, &["A".into(), "B".into()])
         .expect("confirm c");
     assert_eq!(a.role(), "owner");
     assert_eq!(b.role(), "owner");
@@ -778,7 +797,11 @@ fn a_group_without_controllers_bootstraps_only_the_explicit_migrator() {
     as_format_three(&mut [&mut a, &mut b]);
     let migrated = b.sync.migrate(&mut b.vault).expect("explicit migration");
     a.sync
-        .confirm_migration(&mut a.vault, str_of(&migrated, "migrationCode"))
+        .confirm_migration(
+            &mut a.vault,
+            str_of(&migrated, "migrationCode"),
+            std::slice::from_ref(&b.id),
+        )
         .expect("confirm");
     assert_eq!(a.role(), "agent-server");
     assert_eq!(b.role(), "owner");
