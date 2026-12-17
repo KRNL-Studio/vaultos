@@ -61,6 +61,39 @@ afterwards. Protection always requires an override. There is no per-read bypass.
 the policy for everyone using that project. Review what could fall back before
 turning it off.
 
+### Restore one version
+
+Open **Versions…** for a key in the selected environment. In Normal, use
+**Edit** and then **Versions…**. Choose a version to review exactly which
+value will change. A version without the selected override removes it. The
+review shows whether the key would fall back or become unavailable. Restoring
+a normal value lists environments that could inherit the change. All other
+overrides stay current, including rotated production values. VaultOS checks
+the review again when you confirm.
+
+### Remove or recover an environment
+
+Choose the environment, then **Settings… → Remove environment…**. Review the
+overrides, affected linked keys and local agent grants before confirming.
+The normal values and other environments stay in place. The CLI offers
+the same review.
+
+```sh
+vaultos env remove App staging --dry-run
+vaultos env remove App staging
+vaultos env restore HISTORY_ID
+```
+
+For unattended removal with `--password-stdin`, pass `--expect DIGEST` from
+the reviewed dry run. A changed selection requires a new review. The reply
+includes `historyId` for recovery on the device that removed the environment.
+You can also choose **Undo** in **Recent changes**. History has size and
+entry limits. Recovery needs the original project and keys, and the name
+must be free. A purged key's override is gone. Recovery keeps newer edits to
+normal values, uses a fresh identity, and requires fresh grants and approvals
+for matching linked environments. Agents that previously had access only to
+the removed environment keep no access to the project's values.
+
 ## Import, export and run
 
 ```sh
@@ -76,6 +109,12 @@ A dry-run digest is bound to both the project and the selected environment.
 The desktop's **Import .env…** and project export follow the switcher.
 Human `inject` needs exclusive vault access and replaces its target. Use an
 absolute path. Missing required values fail before any file write or launch.
+A non-strict whole-project export lists unavailable items under `skipped`.
+For example, a login without a value cannot supply a dev override or fallback.
+The normal encrypted PDF still includes the login. The PDF and desktop also
+list unavailable links by their local names. A named key, `--strict` or
+protection on either side requires a value. Check `skipped` before relying
+on the file. A merging agent export can leave an existing entry unchanged.
 Review file permissions and keep plaintext exports out of source control.
 
 ### References
@@ -138,6 +177,9 @@ and counts approvals whose alias is unavailable locally. Review the list before 
 A source in the Trash leaves its aliases unavailable. Restoring the same item
 restores the link. A new item with the same name has a different identity and
 must be linked again. Removing just the alias leaves the source intact.
+Deleting the destination project retires its approvals on known sources.
+Undo can restore the original pair while both identities still match.
+Simply omitting a project from a device does not revoke a link.
 
 VaultOS blocks moving a linked key, a shared source or a key with overrides
 between projects. If you remove overrides before moving a key, versions with
@@ -187,6 +229,9 @@ vaultos watch stop WATCH_ID
   the template, without symbolic or hard links. A failed render leaves the
   last good file in place and reports the reason. A value error is retried on
   the next vault change. A write error is retried after five seconds.
+- If the owner is busy, a socket timeout leaves the file intact. Polls and
+  fetches retry with increasing delays for up to 16 seconds within the same
+  authorization. They never renew its expiry or switch to a new owner.
 - The optional command after `--` runs once per changed write, including the
   first. It receives no extra secret variables. Its output goes to stderr with
   [value masking](AGENTS.md#shell-agents-vaultos-agent). Masking cannot catch

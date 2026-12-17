@@ -3,8 +3,10 @@
 ## Unreleased
 
 - [Project environments](docs/PROJECT-VALUES.md) support per-key overrides, strict lookup, protected production values, value-free comparisons and explicit per-agent grants. Existing grants keep normal access only.
+- Restore one normal value or environment override after reviewing the change. Review an environment removal with `vaultos env remove PROJECT NAME --dry-run` and recover it from retained local history. Whole-project exports list unavailable entries.
+- Sync accepts renames and reused names in one pull, combines concurrent environment additions, and keeps independent overrides. Conflicts identify the environment.
 - Link an approved value between projects with `vaultos link` or **Link key…**. A device needs both projects to use a link. Upgrade all clients before using environments or links.
-- `vaultos render --watch` updates a 0600 config atomically after local or synced changes, keeps the last good file on error and can run a masked reload command. Watches expire and end on lock or revocation.
+- `vaultos render --watch` updates a 0600 config atomically after local or synced changes, keeps the last good file on error and can run a masked reload command. Watches retry short owner timeouts within the original authorization and end on lock, revocation or expiry.
 
 - `vaultos connect claude` and `vaultos connect codex` set up MCP and the agent CLI, save a private token and request access to each `--project`. Preview changes with `--dry-run`. Reconnecting preserves the credential and backs up any config it changes. Safe symlinks stay in place, config errors identify the path and `.claude.json` can be up to 64 MiB.
 - Review each agent's projects and permissions in **Projects** or with `vaultos requests`. Select several requests in the desktop, or use `vaultos approve ID...` or `vaultos approve --all`. The CLI displays the selection before acting. `--all` requires terminal confirmation. With `--password-stdin`, supply explicit IDs. New desktop enrollments and their grants take one decision.

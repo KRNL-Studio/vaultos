@@ -1211,3 +1211,6 @@ fn conflicting_overrides_need_review_and_leave_link_approvals_intact() {
         assert!(contains(&repo, private).is_empty());
     }
 }
+
+#[path = "sync/project_values.rs"]
+mod project_values;

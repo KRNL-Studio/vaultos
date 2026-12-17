@@ -19,6 +19,14 @@ pub enum ProjectValues {
         protected: Option<bool>,
         create: bool,
     },
+    RemoveEnvironment {
+        project: String,
+        name: String,
+        expect: Option<String>,
+    },
+    RestoreEnvironment {
+        history_id: String,
+    },
     Diff {
         project: String,
         left: String,
@@ -56,6 +64,14 @@ impl ProjectValues {
                     store.environment(&project, &name)?;
                 }
                 json!(store.configure_environment(&project, &name, protected, HUMAN)?)
+            }
+            Self::RemoveEnvironment {
+                project,
+                name,
+                expect,
+            } => store.remove_environment(&project, &name, expect.as_deref(), HUMAN)?,
+            Self::RestoreEnvironment { history_id } => {
+                store.restore_environment(&history_id, HUMAN)?
             }
             Self::Diff {
                 project,

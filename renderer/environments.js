@@ -108,7 +108,44 @@ const projectValues = (() => {
             view.focusEnvironment = true;
             return true;
         };
+        if (current) {
+            d.fields.append(button("Remove environment…", async () => {
+                try {
+                    const review = await window.vault.previewEnvironmentRemoval(project, current.name);
+                    if (!d.modal.isConnected) return;
+                    d.close();
+                    removeEnvironment(project, review);
+                } catch (e) {
+                    d.error.textContent = cleanError(e);
+                }
+            }, "iconbtn danger"));
+        }
         (current ? protect : name).focus();
+    }
+
+    function removeEnvironment(project, review) {
+        const d = dialog("Remove environment", "Remove environment");
+        d.fields.append(element("p", "mono", review.project + " / " + review.environment + (review.protected ? " · Protected" : "")),
+            element("p", "note", "The normal values and other environments stay as they are. Check every key below, including keys in the Trash."));
+        for (const [label, entries] of [
+            [ "Overrides to delete", review.overrides ],
+            [ "Linked keys affected", review.linkedKeys ],
+            [ "Agent grants to remove on this device", review.agentGrants ]
+        ]) {
+            d.fields.append(element("p", "label", label + " · " + entries.length));
+            if (entries.length) {
+                const list = element("ul", "environment-review");
+                for (const key of entries) list.append(element("li", "mono", key));
+                d.fields.append(list);
+            }
+        }
+        d.fields.append(element("p", "note", "You can undo this in Recent changes while the entry remains in local history. Agents and links need fresh approval for the restored environment."));
+        d.save = async () => {
+            await human("removeEnvironment", project, review.environment, review.digest);
+            if (!d.modal.isConnected) return;
+            view = { name: "project", project, lookup: {}, focusEnvironment: true };
+            return true;
+        };
     }
 
     function compare(project, catalog, current) {
@@ -341,12 +378,43 @@ const projectValues = (() => {
         }
     }
 
+    function reportSkipped(node, skipped = []) {
+        if (!skipped.length) return;
+        node.append(element("p", "note", "Exported available entries. Skipped " + skipped.length + "."));
+        const list = element("ul");
+        for (const item of skipped) list.append(element("li", "", item.key + " · " + item.reason));
+        node.append(list);
+    }
+
     function badges(s) {
         const result = s.linked ? [ '<span class="badge perm">Linked</span>' ] : [];
         if (s.source && s.source !== "normal") {
             result.push(`<span class="${sourceClass(s.source)}" data-value-source>${sourceNames[s.source]}</span>`);
         }
         return result;
+    }
+
+    async function reviewVersion(project, key, lookup, entry) {
+        const revision = renderVersion;
+        const review = await window.vault.previewVersion(project, key, entry.id, lookup);
+        if (revision !== renderVersion) return;
+        const d = dialog("Review version", review.changes ? "Restore value" : "Done");
+        const target = review.environment ? review.environment + (review.protected ? " · Protected" : "") : "Normal";
+        d.fields.append(element("p", "mono", review.project + " / " + review.key + " · " + target),
+            element("p", "note", review.timestamp), element("p", "", review.action));
+        if (review.fields.length) d.fields.append(element("p", "note", "Changed fields · " + review.fields.join(", ")));
+        if (review.affectedFallbacks.length) {
+            d.fields.append(element("p", "note", "Environments using the normal value will also see this change · " + review.affectedFallbacks.join(", ")));
+        }
+        d.fields.append(element("p", "note", review.environment ?
+            "The normal value and all other overrides stay as they are." : "All overrides stay as they are."));
+        d.save = async () => {
+            if (!review.changes) return;
+            await human("restoreVersion", project, key, entry.id, lookup, review);
+            if (!d.modal.isConnected) return;
+            view = { name: "project", project, lookup, focusKey: key };
+            return true;
+        };
     }
 
     function actions(project, s, lookup, catalog, normal) {
@@ -357,7 +425,11 @@ const projectValues = (() => {
         }
         const result = s.hasValue ? [ show, copy ] : [];
         if (lookup.environment) {
-            if (!s.linked) result.push(button("Set override…", () => override(project, lookup, s.key)));
+            if (!s.linked) result.push(button("Set override…", () => override(project, lookup, s.key)),
+                button("Versions…", () => {
+                    view = { name: "versions", project, secret: s.key, lookup };
+                    render();
+                }));
             if (!s.linked && s.source === "override") result.push(button("Remove override", () => remove(project, s, lookup), "iconbtn danger"));
         } else {
             result.push(button("Change link…", () => link(project, catalog, s)),
@@ -412,5 +484,5 @@ const projectValues = (() => {
         }));
     }
 
-    return { toolbar, focus, badges, report, actions, override, reviewDelete, remove, agentAccess };
+    return { toolbar, focus, badges, report, reportSkipped, actions, override, reviewVersion, reviewDelete, remove, agentAccess };
 })();

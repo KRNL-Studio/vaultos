@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vaultos_core::admin::WatchQuery;
 use vaultos_core::crypto::{ct_eq, hex, random_array, random_id, sha256};
 use vaultos_core::model::HUMAN;
@@ -142,18 +142,26 @@ impl Registry {
             HUMAN,
         )?;
         let token = hex(&random_array::<32>());
+        // The registry's monotonic deadline is authoritative. Send a local
+        // upper bound too, so a stalled socket cannot prolong a running reload.
+        let ttl = Duration::from_secs(seconds);
+        let expires_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            + ttl;
         self.watches.insert(
             id.clone(),
             Watch {
                 token_hash: sha256(token.as_bytes()),
                 pid,
-                expires: Instant::now() + Duration::from_secs(seconds),
+                expires: Instant::now() + ttl,
                 refs: ask.refs,
                 identity,
             },
         );
         reply.body["watchId"] = Value::String(id);
         reply.body["watchToken"] = Value::String(token);
+        reply.body["watchExpiresAtMs"] = json!(expires_at.as_millis());
         reply.body["revision"] = json!(store.change_count());
         Ok(reply)
     }

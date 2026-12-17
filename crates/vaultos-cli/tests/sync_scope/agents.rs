@@ -227,5 +227,25 @@ fn agent_cli_and_api_follow_explicit_grants_and_disclose_only_the_alias() -> Res
     );
     assert!(reveal("ALIAS", Some("prod")).is_err());
     assert!(reveal("ALIAS", None)?["value"] == FIRST);
+
+    // Whole exports disclose only the local alias when its source is
+    // missing. Requiring the key still fails without editing the file.
+    admin(&d, &["remove", "Supplier", "SOURCE", "--yes"], "");
+    let whole = cli(&["inject", "Consumer", "subset.env", "--replace"])?;
+    assert!(whole.status.success());
+    let report: Value = serde_json::from_slice(&whole.stdout)?;
+    assert!(report["skipped"][0]["key"] == "ALIAS" && report["skipped"][0]["linked"] == true);
+    let file = d.home.join("work/subset.env");
+    let previous = std::fs::read_to_string(&file)?;
+    assert!(previous.contains("HOST") && !previous.contains("ALIAS"));
+    let explicit = cli(&[
+        "inject",
+        "Consumer",
+        "subset.env",
+        "--keys",
+        "ALIAS",
+        "--replace",
+    ])?;
+    assert!(!explicit.status.success() && std::fs::read_to_string(file)? == previous);
     Ok(())
 }

@@ -217,7 +217,11 @@ impl Admin {
         !matches!(
             self,
             Self::Projects
-                | Self::ProjectValues(ProjectValues::List { .. } | ProjectValues::Diff { .. })
+                | Self::ProjectValues(
+                    ProjectValues::List { .. }
+                        | ProjectValues::Diff { .. }
+                        | ProjectValues::RemoveEnvironment { expect: None, .. }
+                )
                 | Self::Project { .. }
                 | Self::Keys { .. }
                 | Self::Show { .. }

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use tauri::AppHandle;
 use vaultos_core::crypto::fill_random;
 use vaultos_core::model::HUMAN;
-use vaultos_core::store::Exported;
+use vaultos_core::store::{Exported, Skipped};
 use zeroize::Zeroizing;
 
 const PAGE_W: f64 = 595.28;
@@ -307,7 +307,12 @@ fn provider_info(providers: &Value, id: &str) -> (String, bool) {
     (name, p["type"] == json!("password"))
 }
 
-fn layout(project: &str, items: &[Exported], generated: &str) -> Vec<Zeroizing<Vec<u8>>> {
+fn layout(
+    project: &str,
+    items: &[Exported],
+    skipped: &[Skipped],
+    generated: &str,
+) -> Vec<Zeroizing<Vec<u8>>> {
     let providers: Value =
         serde_json::from_str(include_str!("providers.json")).unwrap_or(Value::Null);
     let mut l = Layout::new();
@@ -321,7 +326,10 @@ fn layout(project: &str, items: &[Exported], generated: &str) -> Vec<Zeroizing<V
     l.space(5.0);
     l.rule(ORANGE, 2.0);
     l.space(12.0);
-    if items.is_empty() {
+    for missing in skipped {
+        l.field("Skipped", &format!("{} · {}", missing.key, missing.reason));
+    }
+    if items.is_empty() && skipped.is_empty() {
         l.text(&[(Font::Regular, 10.0, GREY, "No entries in this project.")]);
     }
     for e in items {
@@ -490,8 +498,14 @@ fn hex(b: &[u8]) -> String {
 }
 
 /// The whole file: catalog, pages, fonts, info, encryption dictionary, cross-reference.
-fn pdf(project: &str, items: &[Exported], password: &str, generated: &str) -> Zeroizing<Vec<u8>> {
-    let pages = layout(project, items, generated);
+fn pdf(
+    project: &str,
+    items: &[Exported],
+    skipped: &[Skipped],
+    password: &str,
+    generated: &str,
+) -> Zeroizing<Vec<u8>> {
+    let pages = layout(project, items, skipped, generated);
     let enc = encryption(password);
     let key = &*enc.file_key;
     let n = pages.len();
@@ -619,20 +633,22 @@ pub async fn export_project(
         return Err("Vault is locked".into());
     }
     let me = app.clone();
-    blocking(move || -> Result<(), String> {
-        let (mut name, items) = me.with_store(|s| s.export_project_in(&project, &lookup, HUMAN))?;
+    let skipped = blocking(move || -> Result<Vec<Skipped>, String> {
+        let report = me.with_store(|s| s.export_project_report(&project, &lookup, HUMAN))?;
+        let mut name = report.name;
         if let Some(env) = lookup.environment {
             name.push_str(&format!(" · {env}"));
         }
         let generated = vaultos_core::model::now_iso();
-        let bytes = pdf(&name, &items, &password, &generated);
+        let bytes = pdf(&name, &report.items, &report.skipped, &password, &generated);
         if !me.human_unlocked() {
             return Err("Vault is locked".into());
         }
-        write_file(&target, &me.data_dir, &bytes)
+        write_file(&target, &me.data_dir, &bytes)?;
+        Ok(report.skipped)
     })
     .await??;
-    Ok(json!({ "ok": true }))
+    Ok(json!({ "ok": true, "skipped": skipped }))
 }
 
 #[cfg(test)]
@@ -647,7 +663,13 @@ mod tests {
             password: vaultos_core::SecretString::new(""),
             fields: Vec::new(),
         };
-        let bytes = pdf("demo", &[item], "export-password-1", "2026-01-01T00:00:00Z");
+        let bytes = pdf(
+            "demo",
+            &[item],
+            &[],
+            "export-password-1",
+            "2026-01-01T00:00:00Z",
+        );
         assert!(bytes.starts_with(b"%PDF-1.7"));
         assert!(bytes.windows(4).any(|w| w == b"/R 6"));
         let text = String::from_utf8_lossy(&bytes);

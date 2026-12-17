@@ -232,11 +232,6 @@ pub async fn item_history(app: &Arc<App>, project: String, key: String) -> Reply
     to_json(store(app, move |s| s.item_history(&project, &key, HUMAN)).await?)
 }
 
-pub async fn restore_version(app: &Arc<App>, id: String) -> Reply {
-    let key = store(app, move |s| s.restore_version(&id, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
-}
-
 pub async fn watchtower(app: &Arc<App>) -> Reply {
     to_json(store(app, |s| s.watchtower(HUMAN)).await?)
 }

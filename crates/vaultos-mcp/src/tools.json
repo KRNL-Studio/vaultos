@@ -163,7 +163,7 @@
   },
   {
     "name": "inject_secrets",
-    "description": "Use when an application needs a file. For an allowed command, prefer run_with_secrets or start_job. Write approved keys from an approved project into an absolute path inside an approved folder. Requires inject scope. The response omits values, but the output file is plaintext and readable by filesystem-capable agents. Select only needed keys. Dotenv/JSON merge defaults to true and preserves unrelated keys. Dotenv formatting and comments are rewritten. Shell requires merge:false and replaces the file. Inspect counts and heldForApproval. Do not read back values to verify success.",
+    "description": "Use when an application needs a file. For an allowed command, prefer run_with_secrets or start_job. Write approved keys from an approved project into an absolute path inside an approved folder. Requires inject scope. The response omits values, but the output file is plaintext and readable by filesystem-capable agents. Select only needed keys. Dotenv/JSON merge defaults to true and preserves unrelated keys. Dotenv formatting and comments are rewritten. Shell requires merge:false and replaces the file. Inspect counts, heldForApproval and skipped. Whole non-strict exports list unavailable items. A named key or strict selection must be available. Do not read back values to verify success.",
     "inputSchema": {
       "type": "object",
       "properties": {

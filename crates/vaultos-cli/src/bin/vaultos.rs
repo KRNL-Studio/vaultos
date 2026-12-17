@@ -889,6 +889,10 @@ impl Ctx {
                             &command,
                             Admin::Connect { dry_run: true, .. }
                                 | Admin::ImportEnv { expect: None, .. }
+                                | Admin::ProjectValues(ProjectValues::RemoveEnvironment {
+                                    expect: None,
+                                    ..
+                                })
                         )
                     {
                         let _ = open.store.purge_expired_trash(HUMAN);
@@ -1712,7 +1716,7 @@ fn run(cli: Cli) -> Result<()> {
                 confirmed: yes,
             },
         }),
-        Command::Env(command) => ctx.admin(command.admin()),
+        Command::Env(command) => command.run(&ctx),
         Command::Link {
             project,
             key,

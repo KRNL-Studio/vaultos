@@ -11,31 +11,57 @@ fn unavailable() -> Error {
 }
 
 impl State {
+    /// Change the names on a device's existing history once, from the original
+    /// names. Applying renames sequentially would also rename the wrong entries
+    /// on a swap, or when a peer has already reused the original key.
+    pub(super) fn rename_key_history(
+        &mut self,
+        mut renames: std::collections::BTreeMap<(String, String), String>,
+    ) {
+        for entry in self.history.iter_mut().rev() {
+            if renames.is_empty() {
+                break;
+            }
+            let (Some(project), Some(key)) = (&entry.project, &entry.key) else {
+                continue;
+            };
+            let old = (project.clone(), key.clone());
+            let Some(new) = renames.get(&old) else {
+                continue;
+            };
+            if entry.size != 0 {
+                entry.size = entry
+                    .size
+                    .saturating_sub(json!(key).to_string().len() as u64)
+                    .saturating_add(json!(new).to_string().len() as u64);
+            }
+            entry.key = Some(new.clone());
+            self.sealed_history = None;
+            if entry.action == "create_secret" {
+                renames.remove(&old);
+            }
+        }
+    }
+
     /// A device with the source alone sees only opaque destination IDs. Count
-    /// unmatched approvals too, without persisting a foreign key name. Scan the
-    /// projects only twice even when emptying the entire Trash.
+    /// unmatched approvals too, without persisting a foreign key name.
     fn link_warnings(&self, selected: impl Fn(&Project, &Item) -> bool) -> Vec<String> {
-        let mut targets = std::collections::HashSet::new();
         let mut approvals = std::collections::HashSet::new();
         for p in &self.projects {
             for i in p.items.iter().filter(|i| selected(p, i)) {
-                targets.insert((&p.id, &i.id));
                 for s in &i.meta.shares {
-                    approvals.insert((&p.id, &i.id, &s.project_id, &s.item_id, &s.approval));
+                    let link = Link::new(&p.id, &i.id, &s.approval);
+                    approvals.insert((&s.project_id, &s.item_id, link.approval));
                 }
             }
         }
         let mut names = Vec::new();
         for p in &self.projects {
             for i in &p.items {
-                if let Some(l) = i
-                    .meta
-                    .link
-                    .as_ref()
-                    .filter(|l| targets.contains(&(&l.project_id, &l.item_id)))
-                {
-                    approvals.remove(&(&l.project_id, &l.item_id, &p.id, &i.id, &l.approval));
-                    names.push(format!("{}/{}", p.meta.name, i.meta.key));
+                if let Some(link) = &i.meta.link {
+                    if approvals.remove(&(&p.id, &i.id, link.opaque().approval)) {
+                        names.push(format!("{}/{}", p.meta.name, i.meta.key));
+                    }
                 }
             }
         }
@@ -49,6 +75,32 @@ impl State {
         names
     }
 
+    pub(super) fn link_approval(
+        &self,
+        project: &str,
+        alias: &str,
+        link: &Link,
+    ) -> Option<(&Project, &Item, &Share)> {
+        let mut found = None;
+        let expected = link.opaque();
+        for p in &self.projects {
+            for i in &p.items {
+                for s in &i.meta.shares {
+                    if s.project_id == project
+                        && s.item_id == alias
+                        && Link::new(&p.id, &i.id, &s.approval) == expected
+                    {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some((p, i, s));
+                    }
+                }
+            }
+        }
+        found
+    }
+
     /// After a permanent purge, retire only the approval for that exact alias.
     /// Trashing the alias keeps its approval so restoring it is lossless.
     pub(super) fn retire_link(
@@ -58,20 +110,126 @@ impl State {
         link: &Link,
         now: &str,
     ) -> Result<()> {
-        let Some(source) = self.projects.iter_mut().find(|p| p.id == link.project_id) else {
-            return Ok(());
-        };
-        let Some(item) = source.items.iter_mut().find(|i| i.id == link.item_id) else {
-            return Ok(());
-        };
-        let len = item.meta.shares.len();
-        item.meta.shares.retain(|s| {
-            s.approval != link.approval || s.project_id != project || s.item_id != alias
-        });
-        if item.meta.shares.len() != len {
-            bump_approval(item, now)?;
-            source.meta.updated_at = now.to_owned();
-            source.sealed_meta = None;
+        let expected = link.opaque();
+        for p in &mut self.projects {
+            for i in &mut p.items {
+                let len = i.meta.shares.len();
+                i.meta.shares.retain(|s| {
+                    s.project_id != project
+                        || s.item_id != alias
+                        || Link::new(&p.id, &i.id, &s.approval) != expected
+                });
+                if i.meta.shares.len() != len {
+                    bump_approval(i, now)?;
+                    p.meta.updated_at = now.to_owned();
+                    p.sealed_meta = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Upgrade the original preview's aliases in memory. Preserve the edit
+    /// time so every device computes the same new revision. Only a confirmed
+    /// deletion retires a share; an absent project may be out of scope.
+    pub(super) fn reconcile_links(&mut self) -> Result<()> {
+        let mut removed: std::collections::HashSet<_> = self
+            .meta
+            .tombstones
+            .iter()
+            .map(|t| t.reference.as_str())
+            .collect();
+        let mut live = std::collections::HashSet::new();
+        for p in &self.projects {
+            live.insert(format!("project:{}", p.id));
+            for i in &p.items {
+                if i.meta.link.is_some() {
+                    live.insert(format!("{}:{}", p.id, i.id));
+                }
+            }
+        }
+        removed.retain(|r| !live.contains(*r));
+        for p in &mut self.projects {
+            for i in &mut p.items {
+                if let Some(link) = i.meta.link.as_mut().filter(|l| !l.project_id.is_empty()) {
+                    *link = link.opaque();
+                    i.rev = i.rev.checked_add(1).ok_or(Error::Integrity)?;
+                    i.sealed_meta = None;
+                }
+                let count = i.meta.shares.len();
+                i.meta.shares.retain(|s| {
+                    !removed.contains(format!("project:{}", s.project_id).as_str())
+                        && !removed.contains(format!("{}:{}", s.project_id, s.item_id).as_str())
+                });
+                if count != i.meta.shares.len() {
+                    // The local receipt time of a remote tombstone differs on
+                    // every device. Keep automatic cleanup deterministic.
+                    i.rev = i.rev.checked_add(1).ok_or(Error::Integrity)?;
+                    i.sealed_meta = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the source half only in the human's sealed local undo entry.
+    pub(super) fn retire_destination(&mut self, pid: &str) -> Result<Value> {
+        let now = now_iso();
+        let mut retired = Vec::new();
+        for p in &mut self.projects {
+            for i in &mut p.items {
+                let old = i.meta.shares.len();
+                i.meta.shares.retain(|s| {
+                    if s.project_id == pid {
+                        retired.push((p.id.clone(), i.id.clone(), s.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if i.meta.shares.len() != old {
+                    bump_approval(i, &now)?;
+                    p.meta.updated_at.clone_from(&now);
+                    p.sealed_meta = None;
+                }
+            }
+        }
+        Ok(json!(retired))
+    }
+
+    pub(super) fn restore_destination(&mut self, restored: &Project, value: Value) -> Result<()> {
+        let approvals: Vec<(String, String, Share)> =
+            serde_json::from_value(value).map_err(|_| Error::Integrity)?;
+        let now = now_iso();
+        for (pid, iid, share) in approvals {
+            let expected = Link::new(&pid, &iid, &share.approval);
+            if share.project_id != restored.id
+                || !restored.items.iter().any(|i| {
+                    i.id == share.item_id
+                        && i.meta.link.as_ref().map(Link::opaque) == Some(expected.clone())
+                })
+            {
+                continue;
+            }
+            let Some(p) = self.projects.iter_mut().find(|p| p.id == pid) else {
+                continue;
+            };
+            let Some(i) = p
+                .items
+                .iter_mut()
+                .find(|i| i.id == iid && i.meta.link.is_none())
+            else {
+                continue;
+            };
+            if i.meta.shares.len() >= MAX_SHARES
+                || i.meta.shares.iter().any(|s| s.approval == share.approval)
+            {
+                continue;
+            }
+            i.meta.shares.push(share);
+            bump_approval(i, &now)?;
+            p.meta.updated_at.clone_from(&now);
+            p.sealed_meta = None;
         }
         Ok(())
     }
@@ -83,36 +241,36 @@ impl State {
         link: &Link,
         requested: Option<&Environment>,
     ) -> Result<(&'a Project, &'a Item, Option<&'a Environment>)> {
+        let approved = self.approved_link(p, i, link, requested)?;
+        if !approved.1.meta.trashed_at.is_empty() {
+            return Err(unavailable());
+        }
+        Ok(approved)
+    }
+
+    /// A watch may recover a source restored from Trash under its original
+    /// identity. A changed approval or environment always needs fresh consent.
+    pub(super) fn approved_link<'a>(
+        &'a self,
+        p: &Project,
+        i: &Item,
+        link: &Link,
+        requested: Option<&Environment>,
+    ) -> Result<(&'a Project, &'a Item, Option<&'a Environment>)> {
         // Exact id comparison is important. A project or key *named* like a deleted id
         // must never take over its links. Fail identically for every unavailable source.
-        if p.id == link.project_id
-            || self.meta.excluded_link_projects.contains(&link.project_id)
+        let (source, target, grant) = self
+            .link_approval(&p.id, &i.id, link)
+            .ok_or_else(unavailable)?;
+        if p.id == source.id
+            || self.meta.excluded_link_projects.contains(&source.id)
             || self.meta.excluded_link_projects.contains(&p.id)
+            || target.meta.link.is_some()
+            || !target.meta.inject_approved
+            || target.meta.archived
         {
             return Err(unavailable());
         }
-        let source = self
-            .projects
-            .iter()
-            .find(|s| s.id == link.project_id)
-            .ok_or_else(unavailable)?;
-        let target = source
-            .items
-            .iter()
-            .find(|t| {
-                t.id == link.item_id
-                    && t.meta.link.is_none()
-                    && t.meta.inject_approved
-                    && !t.meta.archived
-                    && t.meta.trashed_at.is_empty()
-            })
-            .ok_or_else(unavailable)?;
-        let grant = target
-            .meta
-            .shares
-            .iter()
-            .find(|s| s.project_id == p.id && s.item_id == i.id && s.approval == link.approval)
-            .ok_or_else(unavailable)?;
         let matched = if let Some(env) = requested {
             let same = source.environments().iter().find(|e| e.name == env.name);
             let approved = grant.environments.iter().find(|e| e.name == env.name);
@@ -189,11 +347,8 @@ impl Store {
                 })
                 .collect(),
         };
-        let link = Link {
-            project_id: source.id.clone(),
-            item_id: target.id.clone(),
-            approval: grant.approval.clone(),
-        };
+        let source_item = target.id.clone();
+        let link = Link::new(&source.id, &source_item, &grant.approval);
         let detail = format!(
             "{}/{} from {}/{}",
             p.meta.name, key, source.meta.name, target.meta.key
@@ -209,7 +364,7 @@ impl Store {
             let target = source
                 .items
                 .iter_mut()
-                .find(|i| i.id == link.item_id)
+                .find(|i| i.id == source_item)
                 .ok_or(Error::Integrity)?;
             if target.meta.shares.len() >= MAX_SHARES {
                 return Err(Error::invalid("Too many links to one key"));
@@ -333,21 +488,7 @@ impl Store {
             p.meta.updated_at = now;
             p.sealed_meta = None;
             let pname = p.meta.name.clone();
-            for entry in st.history.iter_mut().rev() {
-                if entry.project.as_deref() == Some(&pname) && entry.key.as_deref() == Some(&before)
-                {
-                    entry.key = Some(new_key.to_owned());
-                    if entry.size != 0 {
-                        entry.size = entry
-                            .size
-                            .saturating_sub(json!(before).to_string().len() as u64)
-                            .saturating_add(json!(new_key).to_string().len() as u64);
-                    }
-                    if entry.action == "create_secret" {
-                        break;
-                    }
-                }
-            }
+            st.rename_key_history([((pname.clone(), before.clone()), new_key.to_owned())].into());
             k.history_entry(
                 st,
                 actor,

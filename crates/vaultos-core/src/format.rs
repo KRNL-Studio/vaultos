@@ -100,6 +100,9 @@ pub struct VaultFile {
     /// requirement once used, even if the last link survives only in encrypted history.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_project_values_v1: bool,
+    /// Readers of the first preview cannot interpret opaque links or removals.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_project_values_v2: bool,
     pub vault_id: String,
     pub kdf: KdfHeader,
     pub secret_key: Option<SecretKeyHeader>,

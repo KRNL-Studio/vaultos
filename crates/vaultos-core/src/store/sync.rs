@@ -6,8 +6,7 @@ use super::*;
 use crate::canon::canonical_json;
 use crate::environments::{check_name, Catalog, MAX_ENVIRONMENTS};
 
-/// Stable within a project, so two writers creating the first environment conflict
-/// normally. Native item ids are random hex. A legacy id collision blocks creation.
+/// Stable within a project, so the first two writers merge the same catalog. Native item ids are random hex. A legacy id collision blocks creation.
 pub(super) const CATALOG_ID: &str = "vaultos-environments-v1";
 
 fn catalog_record(c: &Catalog) -> Record {
@@ -31,7 +30,7 @@ fn check_extensions(r: &Record) -> Result<()> {
         return Err(invalid());
     }
     if let Some(c) = &r.environment_catalog {
-        if c.environments.is_empty()
+        if (c.environments.is_empty() && c.retired.is_empty())
             || c.environments.len() > MAX_ENVIRONMENTS
             || crate::model::parse_iso(&c.updated_at).is_none()
             || c.rev == 0
@@ -45,6 +44,13 @@ fn check_extensions(r: &Record) -> Result<()> {
             check_name(&e.name)?;
             check_id(&e.id)?;
             if !ids.insert(&e.id) || !names.insert(&e.name) {
+                return Err(invalid());
+            }
+        }
+        for (id, name) in c.retired.iter().chain(&c.merged) {
+            check_id(id)?;
+            check_name(name)?;
+            if !ids.insert(id) || (c.merged.contains_key(id) && !names.contains(name)) {
                 return Err(invalid());
             }
         }
@@ -69,7 +75,13 @@ fn check_extensions(r: &Record) -> Result<()> {
         Ok(())
     };
     if let Some(l) = &r.link {
-        check_pointer(&l.project_id, &l.item_id, &l.approval)?;
+        if l.project_id.is_empty() && l.item_id.is_empty() {
+            if l.approval.len() != 64 || !l.approval.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(invalid());
+            }
+        } else {
+            check_pointer(&l.project_id, &l.item_id, &l.approval)?;
+        }
         if r.owner != HUMAN
             || !r.editable_by.is_empty()
             || !r.shares.is_empty()
@@ -232,6 +244,35 @@ impl Store {
         Ok(out)
     }
 
+    /// An older index remembers only the whole-record hash. During upgrade,
+    /// recover the exact ancestor from a local edit, never by guessing which
+    /// value changed. An absent/pruned version leaves the conflict for review.
+    pub fn sync_ancestor(
+        &self,
+        local: &SyncRecord,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Option<Record>> {
+        let keys = &self.open()?.keys;
+        for entry in self.state()?.history.iter().rev().filter(|e| {
+            e.project.as_deref() == Some(&local.project_name)
+                && e.key.as_deref() == Some(&local.record.key)
+                && matches!(
+                    e.action.as_str(),
+                    "create_secret" | "update_secret" | "move_secret" | "delete_secret"
+                )
+        }) {
+            let payload = history::open_payload(&keys.vk, &keys.vault_id, entry)?;
+            for side in [payload.before, payload.after].into_iter().flatten() {
+                if let Ok(r) = serde_json::from_value::<Record>(side) {
+                    if r.id == local.record.id && matches(&record_hash(&r)) {
+                        return Ok(Some(r));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub fn excluded_link_projects(&self) -> Result<&[String]> {
         Ok(&self.state()?.meta.excluded_link_projects)
     }
@@ -313,6 +354,8 @@ impl Store {
             if let Some(excluded) = &changes.excluded_link_projects {
                 st.meta.excluded_link_projects.clone_from(excluded);
             }
+            let mut renames = std::collections::BTreeMap::new();
+            let mut touched = std::collections::HashSet::new();
             for inc in &changes.upsert {
                 let pi = match st.projects.iter().position(|p| p.id == inc.project_id) {
                     Some(i) => i,
@@ -357,20 +400,21 @@ impl Store {
                     continue;
                 }
                 let existing = &st.projects[pi];
-                if (inc.record.id == CATALOG_ID && existing.meta.environment_catalog.is_some())
-                    || existing
-                        .items
-                        .iter()
-                        .any(|i| i.id != inc.record.id && i.meta.key == inc.record.key)
-                {
-                    return Err(Error::Conflict(
-                        "Secret name or id collision; resolve it before merging".into(),
-                    ));
+                if inc.record.id == CATALOG_ID && existing.meta.environment_catalog.is_some() {
+                    return Err(Error::Conflict("Environment catalog id collision".into()));
                 }
+                touched.insert(pi);
                 let item = k.item_from_record(existing, &inc.record)?;
                 let p = &mut st.projects[pi];
                 match p.items.iter().position(|i| i.id == inc.record.id) {
-                    Some(ii) => p.items[ii] = item,
+                    Some(ii) => {
+                        let old = &p.items[ii].meta.key;
+                        if old != &item.meta.key {
+                            renames
+                                .insert((p.meta.name.clone(), old.clone()), item.meta.key.clone());
+                        }
+                        p.items[ii] = item;
+                    }
                     None => p.items.push(item),
                 }
                 p.meta.updated_at = now.clone();
@@ -397,6 +441,22 @@ impl Store {
                 }
                 st.tombstone(reference.clone(), by, label(&[("via", "pull")]));
             }
+            // Only the complete transaction needs unique names. An addition
+            // may reuse a renamed or purged key, and whole cycles can be swapped.
+            // IDs share the lookup namespace with names.
+            for pi in touched {
+                let mut used = std::collections::HashSet::new();
+                for item in &st.projects[pi].items {
+                    if !used.insert(&item.id)
+                        || (item.id != item.meta.key && !used.insert(&item.meta.key))
+                    {
+                        return Err(Error::Conflict(
+                            "Secret name or id collision; resolve it before merging".into(),
+                        ));
+                    }
+                }
+            }
+            st.rename_key_history(renames);
             // An item deleted elsewhere and held by no project now was purged (a move leaves
             // a tombstone too, but its item lives on): its earlier versions here go as well,
             // so nothing can restore what another device deleted for good.
@@ -421,6 +481,8 @@ impl Store {
                 );
                 removed.push((p.id, p.meta.name));
             }
+            st.reconcile_links()?;
+            st.prune_environment_grants();
             Ok(removed)
         })
     }

@@ -93,6 +93,10 @@ impl Drop for Watch {
 
 impl Watch {
     fn start(d: &Device, reference: &str, seconds: &str, script: &str) -> Result<Self> {
+        Self::at(d, reference, "config", seconds, script)
+    }
+
+    fn at(d: &Device, reference: &str, dest: &str, seconds: &str, script: &str) -> Result<Self> {
         fs::write(d.home.join("input"), format!("{{{{ {reference} }}}}"))?;
         let mut child = d
             .command(&[
@@ -100,7 +104,7 @@ impl Watch {
                 "input",
                 "--watch",
                 "-o",
-                "config",
+                dest,
                 "--ttl-seconds",
                 seconds,
                 "--debounce-ms",
@@ -278,7 +282,7 @@ fn watch_resolves_linked_overrides_after_sync_and_refuses_missing_sources() -> R
         assert!(!manifest.contains(&format!("\"{private}\"")));
     }
     let signed: Value = serde_json::from_str(&manifest)?;
-    assert_eq!(signed["manifest"]["syncVersion"], "4.1");
+    assert_eq!(signed["manifest"]["syncVersion"], "4.2");
     let owner = Owner::start(&b)?;
     let watch = Watch::start(&b, reference, "120", "true")?;
     check(&b, FIRST);
@@ -524,5 +528,222 @@ fn watch_cannot_expand_its_references_or_follow_a_link_changed_during_confirmati
     fetch(&request)?;
     request["action"] = json!("fetch");
     assert!(fetch(&request).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_environment_removal_requires_the_exact_review_and_recovers_values() -> Result {
+    let dir = tempfile::tempdir()?;
+    let d = Device::unconfigured(dir.path(), "EnvironmentRemoval");
+    d.put("App", "HOST", FIRST);
+    admin(&d, &["env", "create", "App", "prod"], "");
+    admin(&d, &["edit", "App", "HOST", "--env", "prod"], LAST);
+    let _owner = Owner::start(&d)?;
+    let cmd = ["env", "remove", "App", "prod"];
+    let preview = admin(&d, &[&cmd[..], &["--dry-run"]].concat(), "");
+    assert!(preview["overrides"] == json!(["HOST"]) && preview["protected"] == true);
+    assert!(!preview.to_string().contains(LAST));
+    assert!(!d.run(&cmd, "").status.success());
+    assert!(!d
+        .run(&[&cmd[..], &["--expect", "stale"]].concat(), "")
+        .status
+        .success());
+    let digest = preview["digest"].as_str().ok_or("review digest")?;
+    let removed = admin(&d, &[&cmd[..], &["--expect", digest]].concat(), "");
+    let id = removed["historyId"].as_str().ok_or("removal id")?;
+    assert!(admin(&d, &["env", "list", "App"], "") == json!([]));
+    let read = || d.run(&["read", "-n", "vault://App/HOST?env=prod"], "");
+    assert!(!read().status.success());
+    d.read("App", "HOST", FIRST);
+    admin(&d, &["env", "restore", id], "");
+    assert!(read().stdout == LAST.as_bytes());
+    assert!(!d.run(&["env", "restore", id], "").status.success());
+    Ok(())
+}
+
+#[test]
+fn three_git_devices_merge_concurrent_catalogs_normal_edits_and_reused_names() -> Result {
+    let dir = group();
+    let a = Device::join(dir.path(), "A", "owner", &[]);
+    let b = Device::join(dir.path(), "B", "owner", &[&a]);
+    let c = Device::join(dir.path(), "C", "owner", &[&a, &b]);
+    for key in ["API_KEY", "RIGHT", "LEFT"] {
+        a.put("App", key, FIRST);
+    }
+    a.put("Other", "PUBLIC", FIRST);
+    a.push();
+    b.pull();
+    c.pull();
+    admin(&a, &["env", "create", "App", "staging", "--protected"], "");
+    admin(&b, &["env", "create", "App", "staging"], "");
+    admin(&a, &["rename", "App", "API_KEY", "API_KEY_OLD"], "");
+    a.put("App", "API_KEY", LAST);
+    admin(&a, &["edit", "App", "LEFT", "--env", "staging"], LAST);
+    admin(&a, &["edit", "Other", "PUBLIC"], LAST);
+    admin(&b, &["edit", "App", "RIGHT", "--env", "staging"], FIRST);
+    admin(&c, &["edit", "App", "RIGHT"], LAST);
+    a.push();
+    b.pull();
+    b.push();
+    c.pull();
+    c.push();
+    a.pull();
+    b.pull();
+    for device in [&a, &b, &c] {
+        device.read("App", "API_KEY_OLD", FIRST);
+        device.read("App", "API_KEY", LAST);
+        device.read("Other", "PUBLIC", LAST);
+        device.read("App", "RIGHT", LAST);
+        for (name, expected) in [("LEFT", LAST), ("RIGHT", FIRST)] {
+            let out = device.run(
+                &[
+                    "read",
+                    "-n",
+                    &format!("vault://App/{name}?env=staging&strict=true"),
+                ],
+                "",
+            );
+            assert!(out.status.success() && out.stdout == expected.as_bytes());
+        }
+        assert!(admin(device, &["env", "list", "App"], "")[0]["protected"] == true);
+    }
+    assert_eq!(
+        a.store().content_fingerprint()?,
+        b.store().content_fingerprint()?
+    );
+    assert_eq!(
+        b.store().content_fingerprint()?,
+        c.store().content_fingerprint()?
+    );
+    Ok(())
+}
+
+#[test]
+fn two_watches_retry_a_real_socket_timeout_while_a_short_authorization_expires() -> Result {
+    let dir = tempfile::tempdir()?;
+    let d = Device::unconfigured(dir.path(), "Stall");
+    d.put("App", "HOST", FIRST);
+    let owner = Owner::start(&d)?;
+    let reference = "vault://App/HOST";
+    let mut first = Watch::start(&d, reference, "120", "echo done >> reloads")?;
+    check(&d, FIRST);
+    let mut second = Watch::at(&d, reference, "second", "120", "true")?;
+    let other = d.home.join("second");
+    until("second watcher", || {
+        fs::read(&other).is_ok_and(|v| v == FIRST.as_bytes())
+    });
+    let mut short = Watch::at(
+        &d,
+        reference,
+        "short",
+        "2",
+        "touch started; sleep 30; touch forbidden",
+    )?;
+    until("short reload", || d.home.join("started").exists());
+    let path = d.home.join("config");
+    let inode = fs::metadata(&path)?.ino();
+    // Reproduce the owner mutex being held across a large signed pull. The
+    // real Unix read timeout is three seconds, shorter than this pause.
+    owner.handle.with_store(|_| -> Result {
+        thread::sleep(Duration::from_millis(4500));
+        assert!(first.0.as_mut().ok_or("watch")?.try_wait()?.is_none());
+        assert!(second.0.as_mut().ok_or("watch")?.try_wait()?.is_none());
+        assert!(short.0.as_mut().ok_or("watch")?.try_wait()?.is_some());
+        assert!(fs::metadata(&path)?.ino() == inode && fs::read(&path)? == FIRST.as_bytes());
+        assert!(fs::read(&other)? == FIRST.as_bytes());
+        assert_eq!(
+            fs::read_to_string(d.home.join("reloads"))?.lines().count(),
+            1
+        );
+        Ok(())
+    })?;
+    assert!(short.finish()?.contains("expired"));
+    assert!(!d.home.join("forbidden").exists());
+    let watches = admin(&d, &["watch", "list"], "");
+    assert!(watches["watches"].as_array().is_some_and(|w| w.len() == 2));
+    admin(&d, &["edit", "App", "HOST"], LAST);
+    check(&d, LAST);
+    until("second watch recovers", || {
+        fs::read(&other).is_ok_and(|v| v == LAST.as_bytes())
+    });
+    until("one changed reload", || {
+        fs::read_to_string(d.home.join("reloads")).is_ok_and(|s| s.lines().count() == 2)
+    });
+    owner.handle.end_watches();
+    for w in [first, second] {
+        let messages = w.finish()?;
+        assert!(messages.contains("retrying") && messages.contains("revoked"));
+    }
+    Ok(())
+}
+
+#[test]
+fn removing_a_watched_environment_revokes_the_watch_even_if_restored_immediately() -> Result {
+    let dir = tempfile::tempdir()?;
+    let d = Device::unconfigured(dir.path(), "Retire");
+    d.put("App", "HOST", FIRST);
+    admin(&d, &["env", "create", "App", "dev"], "");
+    let owner = Owner::start(&d)?;
+    let watch = Watch::start(&d, "vault://App/HOST?env=dev", "120", "true")?;
+    check(&d, FIRST);
+    owner.handle.with_store(|s| -> vaultos_core::Result<()> {
+        let review = s.remove_environment("App", "dev", None, HUMAN)?;
+        let removed = s.remove_environment("App", "dev", review["digest"].as_str(), HUMAN)?;
+        s.restore_environment(removed["historyId"].as_str().expect("removal"), HUMAN)?;
+        Ok(())
+    })?;
+    assert!(watch.finish()?.contains("revoked"));
+    check(&d, FIRST);
+    Ok(())
+}
+
+#[test]
+fn watches_cannot_outlive_removal_of_a_linked_source_environment() -> Result {
+    let dir = tempfile::tempdir()?;
+    let d = Device::unconfigured(dir.path(), "LinkedRemoval");
+    d.put("App", "HOST", FIRST);
+    d.put("Source", "KEY", FIRST);
+    for p in ["App", "Source"] {
+        admin(&d, &["env", "create", p, "prod"], "");
+    }
+    admin(&d, &["edit", "Source", "KEY", "--env", "prod"], LAST);
+    admin(&d, &["link", "App", "ALIAS", "Source", "KEY"], "");
+    let owner = Owner::start(&d)?;
+    let watch = Watch::start(&d, "vault://App/ALIAS?env=prod", "120", "true")?;
+    check(&d, LAST);
+    owner.handle.with_store(|s| -> vaultos_core::Result<()> {
+        let review = s.remove_environment("Source", "prod", None, HUMAN)?;
+        s.remove_environment("Source", "prod", review["digest"].as_str(), HUMAN)?;
+        Ok(())
+    })?;
+    assert!(watch.finish()?.contains("revoked"));
+    check(&d, LAST);
+    Ok(())
+}
+
+#[test]
+fn alias_only_device_deleting_the_destination_retires_the_approval_on_pull() -> Result {
+    let dir = group();
+    let a = Device::join(dir.path(), "Owner", "owner", &[]);
+    let b = Device::join(dir.path(), "Peer", "owner", &[&a]);
+    a.put("Source", "ORIGINAL", FIRST);
+    a.put("Consumer", "ITEM", FIRST);
+    a.put("Other", "READY", FIRST);
+    admin(&a, &["link", "Consumer", "ALIAS", "Source", "ORIGINAL"], "");
+    a.sync(&["scope", "set", "Source", "--devices", "Owner"]);
+    a.push();
+    b.pull();
+    assert!(b.store().find_project("Source")?.is_none());
+    let warnings = a.store().linked_from("Source", Some("ORIGINAL"), HUMAN)?;
+    assert_eq!(warnings, ["Consumer/ALIAS"]);
+    admin(&b, &["project", "delete", "Consumer", "--yes"], "");
+    b.push();
+    a.pull();
+    let mut store = a.store();
+    assert!(store.find_project("Consumer")?.is_none());
+    assert!(store
+        .linked_from("Source", Some("ORIGINAL"), HUMAN)?
+        .is_empty());
+    assert!(store.move_item("Source", "ORIGINAL", "Other", HUMAN)?);
     Ok(())
 }

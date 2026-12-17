@@ -318,17 +318,23 @@ its environments and all its values. A protected environment enforces strict
 lookup and explicit agent grants. To keep production values off a device, put
 them in a separate project and restrict its recipients before sharing it.
 
-Linking from App to Shared leaves both device lists alone. App receives an
-opaque pointer, and Shared approves the specific alias and its matching
-environments. A device needs both projects to resolve the value. A fresh
-device with only App sees an unavailable link. Once a pull applies an
+Linking from App to Shared leaves both device lists alone. App receives one
+opaque approval. It contains no source project or item ID that could identify
+Shared's files. Shared approves the specific alias and its matching
+environments. Historical 4.1 preview snapshots can still contain the old
+source pointers inside encrypted aliases. Upgrading leaves Git history intact.
+A device needs both projects to resolve the value. A fresh device with only
+App sees an unavailable link. Once a pull applies an
 exclusion, a previous local copy of Shared no longer supplies the alias.
 Scope changes still cannot recall previously decrypted data.
 
 Update every participant before enabling [environments or links](PROJECT-VALUES.md).
 Existing format 4 vaults and ordinary records stay compatible. The first use
-adds an authenticated `requiresProjectValuesV1` field to the local vault and
-requires a signed `syncVersion` of `"4.1"` on manifests carrying the extension.
+adds authenticated `requiresProjectValuesV1` and `requiresProjectValuesV2`
+fields to the local vault and requires a signed `syncVersion` of `"4.2"` on
+manifests carrying the extension. This version reads the first preview's
+4.1 data, converting aliases on save. The preview cannot open a vault with
+the V2 requirement or publish over the newer signed manifest.
 The repository marker remains 4. Older clients refuse that vault or report
 `Unsupported sync manifest version` before applying or publishing changes.
 Upgrade the client and retry. Do not edit the marker, manifests or vault.
@@ -336,9 +342,20 @@ Upgrade the client and retry. Do not edit the marker, manifests or vault.
 An environment catalog uses its own encrypted record. Overrides travel with
 their key. Each half of a link travels with the key in its own project. The
 existing signatures, counters, encryption and conflict rules cover all of
-them. Different edits to the same key, even across environments, can need
-conflict review. A link without a matching approval fails closed. Review and
-replace it from a device with both projects.
+them. Independent changes to Normal and each override merge separately.
+A competing change to the same value needs review and names the environment.
+Removing an environment while a peer edits one of its overrides needs review
+too. Accepting that resolution retires the environment. Keep the automatic
+encrypted backup if you need the other edit.
+
+Concurrent environment additions combine by name. If protection differs,
+the stricter setting wins. When two devices independently create the same
+name, their values share a fresh identity. Review agent grants and approve
+the matching links again on both devices. VaultOS checks that names are
+unique after the whole merge, so renames, swaps and reusing a former name
+can arrive in one pull. A real
+duplicate still stops the entire operation. A link without a matching
+approval fails closed. Review and replace it from a device with both projects.
 
 ## What it stores
 

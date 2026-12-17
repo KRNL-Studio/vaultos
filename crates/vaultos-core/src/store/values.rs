@@ -11,6 +11,7 @@ pub(super) struct Selected<'a> {
     item: &'a Item,
     override_id: Option<&'a str>,
     pub origin: Origin,
+    strict: bool,
 }
 
 impl Selected<'_> {
@@ -131,6 +132,7 @@ impl State {
             project,
             item,
             override_id,
+            strict,
             origin: Origin {
                 key: i.meta.key.clone(),
                 environment: lookup.environment.clone(),
@@ -138,6 +140,39 @@ impl State {
                 linked,
             },
         })
+    }
+
+    /// Only a whole, non-strict export may omit an unavailable item.
+    /// Validation and decryption errors still abort before writing anything.
+    pub(super) fn export_selection<'a>(
+        &'a self,
+        p: &'a Project,
+        i: &'a Item,
+        lookup: &Lookup,
+        skipped: &mut Vec<Skipped>,
+    ) -> Result<Option<Selected<'a>>> {
+        let requested = p.lookup(lookup)?;
+        let required = lookup.strict
+            || requested.is_some_and(|e| e.protected)
+            || i.meta.link.as_ref().is_some_and(|link| {
+                self.approved_link(p, i, link, requested)
+                    .is_ok_and(|(_, _, source)| source.is_some_and(|e| e.protected))
+            });
+        let linked = i.meta.link.is_some();
+        let reason = match self.select(p, i, lookup) {
+            Ok(selected) if selected.available() || selected.strict => return Ok(Some(selected)),
+            Ok(_) => "No value for this selection",
+            Err(Error::Conflict(_) | Error::NotFound(_)) if linked && !required => {
+                "Linked value unavailable on this device"
+            }
+            Err(e) => return Err(e),
+        };
+        skipped.push(Skipped {
+            key: i.meta.key.clone(),
+            linked,
+            reason,
+        });
+        Ok(None)
     }
 
     pub(super) fn describe(&self, p: &Project, i: &Item, lookup: &Lookup) -> ItemSummary {
@@ -215,6 +250,8 @@ impl Store {
             let now = now_iso();
             let cat = p.meta.environment_catalog.get_or_insert_with(|| Catalog {
                 environments: Vec::new(),
+                merged: Default::default(),
+                retired: Default::default(),
                 rev: 0,
                 updated_at: String::new(),
             });

@@ -295,7 +295,9 @@ fn run(command: Command, client: &Client, options: project_values::Options) -> R
             out.insert("file".into(), r["target"].clone());
             out.insert("format".into(), r["format"].clone());
             out.insert("wrote".into(), r["count"].clone());
-            if let Some(origins) = r.get("origins") { out.insert("origins".into(), origins.clone()); }
+            for field in ["origins", "skipped"] {
+                if let Some(entries) = r.get(field) { out.insert(field.into(), entries.clone()); }
+            }
             if temp {
                 out.insert("deleteAfterSeconds".into(), r["deleteAfterSeconds"].clone());
             }

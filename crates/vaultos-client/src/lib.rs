@@ -35,6 +35,8 @@ pub enum Code {
     Token,
     Refused,
     Interrupted,
+    /// A timed out, idempotent read on an existing watch session.
+    WatchTimeout,
 }
 
 impl Code {
@@ -46,6 +48,7 @@ impl Code {
             Code::Token => "token",
             Code::Refused => "refused",
             Code::Interrupted => "interrupted",
+            Code::WatchTimeout => "watch_timeout",
         }
     }
 
@@ -55,7 +58,7 @@ impl Code {
             Code::NotRunning => 3,
             Code::Locked => 4,
             Code::Token => 5,
-            Code::Refused | Code::Interrupted => 1,
+            Code::Refused | Code::Interrupted | Code::WatchTimeout => 1,
         }
     }
 }
@@ -565,15 +568,19 @@ pub fn watch_request(
     token: &SecretString,
     action: &str,
 ) -> Result<Value> {
+    watch_request_with_timeout(session, id, token, action, Duration::from_secs(3))
+}
+
+/// Cap the socket wait at the authorization's remaining lifetime.
+pub fn watch_request_with_timeout(
+    session: &Session,
+    id: &str,
+    token: &SecretString,
+    action: &str,
+    timeout: Duration,
+) -> Result<Value> {
     let mut body = serde_json::json!({"id":id, "token":token.expose(), "action":action});
-    let result = send(
-        session,
-        "POST",
-        "/human/watch",
-        Some(&body),
-        None,
-        Duration::from_secs(3),
-    );
+    let result = send(session, "POST", "/human/watch", Some(&body), None, timeout);
     vaultos_core::secret::scrub_json(&mut body);
     result
 }
@@ -634,7 +641,17 @@ fn send_with(
         payload.as_deref().map(Vec::as_slice),
         timeout,
     )
-    .map_err(|_| ClientError::new(Code::Interrupted, messages::INTERRUPTED))?;
+    .map_err(|error| {
+        use std::io::ErrorKind;
+        if route == "/human/watch"
+            && matches!(error, http::HttpError::Io(e)
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+        {
+            ClientError::new(Code::WatchTimeout, "Watch request timed out")
+        } else {
+            ClientError::new(Code::Interrupted, messages::INTERRUPTED)
+        }
+    })?;
     let value: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
     if r.status == 423 {
         return Err(ClientError {

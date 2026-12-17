@@ -53,6 +53,21 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
                 create,
             }
         }
+        "previewEnvironmentRemoval" | "removeEnvironment" => {
+            let name = a.str(1, "environment")?;
+            let expect = if channel == "removeEnvironment" {
+                app.gate("remove this environment and its overrides")
+                    .await?;
+                Some(a.str(2, "review digest")?)
+            } else {
+                None
+            };
+            ProjectValues::RemoveEnvironment {
+                project,
+                name,
+                expect,
+            }
+        }
         "compareEnvironments" => {
             app.gate("compare two environments").await?;
             ProjectValues::Diff {
@@ -60,6 +75,35 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
                 left: a.str(1, "environment")?,
                 right: a.str(2, "environment")?,
             }
+        }
+        "previewVersion" | "restoreVersion" => {
+            let key = a.str(1, "key")?;
+            let id = a.str(2, "history entry")?;
+            let selection = lookup(a, 3)?;
+            let review = if channel == "restoreVersion" {
+                app.gate("restore this version").await?;
+                Some(a.get(4).clone())
+            } else {
+                None
+            };
+            return store(app, move |s| {
+                check_window()?;
+                let current = s.preview_version(&id, &selection, HUMAN)?;
+                if current["key"] != key
+                    || (current["project"] != project && current["projectId"] != project)
+                {
+                    return Err(Error::Conflict(
+                        "This key changed. Reopen its versions.".into(),
+                    ));
+                }
+                if let Some(reviewed) = review {
+                    s.restore_version_reviewed(&id, &selection, &reviewed, HUMAN)?;
+                    Ok(json!({"ok":true, "key":key}))
+                } else {
+                    Ok(current)
+                }
+            })
+            .await;
         }
         "linkSource" => {
             let key = a.str(1, "key")?;

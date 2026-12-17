@@ -12,6 +12,7 @@ pub struct EnvValues {
     pub pairs: Vec<(String, Zeroizing<String>)>,
     /// Keys an agent created that still await the human's approval, left out.
     pub held_for_approval: Vec<String>,
+    pub skipped: Vec<Skipped>,
     pub origins: Vec<Origin>,
 }
 
@@ -35,15 +36,18 @@ impl Store {
             let pi = st.project(&r.project)?;
             let p = &st.projects[pi];
             let i = &p.items[st.item(pi, &r.item)?];
-            if st.meta.excluded_link_projects.contains(&p.id)
-                || i.meta
-                    .link
-                    .as_ref()
-                    .is_some_and(|l| st.meta.excluded_link_projects.contains(&l.project_id))
-            {
+            if st.meta.excluded_link_projects.contains(&p.id) {
                 return Err(Error::forbidden(
                     "This device no longer has access to a watched project",
                 ));
+            }
+            let environment = p
+                .lookup(&r.lookup)
+                .map_err(|_| Error::forbidden("The watched environment is no longer available"))?;
+            if let Some(link) = &i.meta.link {
+                st.approved_link(p, i, link, environment).map_err(|_| {
+                    Error::forbidden("A watched link is unavailable or its approval was revoked")
+                })?;
             }
             let field = match r.field.as_str() {
                 "otp" => return Err(Error::invalid("One-time codes cannot be watched")),
@@ -67,7 +71,7 @@ impl Store {
                     Some(&f.id)
                 }
             };
-            let environment = p.lookup(&r.lookup)?.map(|e| &e.id);
+            let environment = environment.map(|e| &e.id);
             ids.push((&p.id, &i.id, field, environment, &i.meta.link));
         }
         Ok(crate::crypto::sha256(
@@ -205,7 +209,7 @@ impl Store {
         purpose: &str,
         actor: &str,
     ) -> Result<EnvValues> {
-        let values = self.approved_values(project, keys, lookup)?;
+        let values = self.approved_values(project, keys, lookup, false)?;
         self.audit(
             "run",
             &format!(
@@ -228,6 +232,7 @@ impl Store {
         project: &str,
         keys: Option<&[String]>,
         lookup: &Lookup,
+        exporting: bool,
     ) -> Result<EnvValues> {
         use std::collections::BTreeSet;
         let st = self.state()?;
@@ -239,8 +244,10 @@ impl Store {
             keys.map(|names| names.iter().map(String::as_str).collect::<BTreeSet<_>>());
         let mut pairs = Vec::new();
         let mut held_for_approval = Vec::new();
+        let mut skipped = Vec::new();
         for i in p.items.iter().filter(|i| {
-            (i.meta.has_value
+            (exporting
+                || i.meta.has_value
                 || i.meta.link.is_some()
                 || (!lookup.is_normal() && !i.meta.override_ids.is_empty()))
                 && !i.meta.archived
@@ -256,7 +263,14 @@ impl Store {
             {
                 continue;
             }
-            let selected = st.select(p, i, lookup)?;
+            let selected = if exporting && keys.is_none() {
+                let Some(v) = st.export_selection(p, i, lookup, &mut skipped)? else {
+                    continue;
+                };
+                v
+            } else {
+                st.select(p, i, lookup)?
+            };
             let secret = selected.open(k)?;
             if !selected.available() {
                 return Err(Error::invalid(format!("Missing value for {}", i.meta.key)));
@@ -279,6 +293,7 @@ impl Store {
             project: p.meta.name.clone(),
             pairs,
             held_for_approval,
+            skipped,
             origins,
         })
     }

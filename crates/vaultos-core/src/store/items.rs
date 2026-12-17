@@ -527,111 +527,6 @@ impl Store {
             .collect())
     }
 
-    /// Makes the item as it was after the change `history_id` (before it, for a deletion) its
-    /// current version. Who owns it, which agents may edit it and its approval stay as they
-    /// are now, and so do its attachments. The restore is itself a change that Undo reverts.
-    pub fn restore_version(&mut self, history_id: &str, actor: &str) -> Result<String> {
-        forbidden_unless_human(actor, "restoring a version")?;
-        self.mutate(|k, st| {
-            let e = st
-                .history
-                .iter()
-                .find(|e| e.id == history_id)
-                .cloned()
-                .ok_or_else(|| Error::not_found("history entry not found"))?;
-            let payload = history::open_payload(&k.vk, &k.vault_id, &e)?;
-            let side = if e.action == "delete_secret" {
-                payload.before.clone()
-            } else {
-                payload.after.clone()
-            };
-            let version: Record = side
-                .filter(|_| {
-                    matches!(
-                        e.action.as_str(),
-                        "create_secret" | "update_secret" | "move_secret" | "delete_secret"
-                    )
-                })
-                .and_then(|v| serde_json::from_value(v).ok())
-                .ok_or_else(|| Error::invalid("This change has no version to restore"))?;
-            let now = now_iso();
-            let found = st.projects.iter().enumerate().find_map(|(pi, p)| {
-                p.items
-                    .iter()
-                    .position(|i| i.id == version.id)
-                    .map(|ii| (pi, ii))
-            });
-            let mut next = version.clone();
-            next.updated_at.clone_from(&now);
-            next.modified_by = HUMAN.to_owned();
-            next.trashed_at.clear();
-            let (pi, before, action) = match found {
-                Some((pi, ii)) => {
-                    let p = &st.projects[pi];
-                    let cur = k.record(p, &p.items[ii])?;
-                    next.key.clone_from(&cur.key);
-                    next.rev = cur.rev.max(version.rev) + 1;
-                    next.owner.clone_from(&cur.owner);
-                    next.editable_by.clone_from(&cur.editable_by);
-                    next.inject_approved = cur.inject_approved;
-                    next.attachments.clone_from(&cur.attachments);
-                    // Restoring values cannot grant, revoke or repoint a share.
-                    next.shares.clone_from(&cur.shares);
-                    next.link.clone_from(&cur.link);
-                    next.secret_changed_at = if secret_changed(&cur, &next) {
-                        now.clone()
-                    } else {
-                        cur.secret_changed_at.clone()
-                    };
-                    let item = k.item_from_record(p, &next)?;
-                    st.projects[pi].items[ii] = item;
-                    (pi, Some(to_value(&cur)), "update_secret")
-                }
-                None => {
-                    let pi = e
-                        .project
-                        .as_deref()
-                        .and_then(|n| st.project_index(n))
-                        .ok_or_else(|| Error::not_found("The item's project no longer exists"))?;
-                    if st.projects[pi]
-                        .items
-                        .iter()
-                        .any(|i| i.meta.key == version.key)
-                    {
-                        return Err(Error::Conflict(format!(
-                            "\"{}\" already exists in \"{}\"",
-                            version.key, st.projects[pi].meta.name
-                        )));
-                    }
-                    next.rev = version.rev + 1;
-                    // Their files went with the item.
-                    next.attachments.clear();
-                    let item = k.item_from_record(&st.projects[pi], &next)?;
-                    let pid = st.projects[pi].id.clone();
-                    st.projects[pi].items.push(item);
-                    st.untombstone(&format!("{pid}:{}", next.id));
-                    (pi, None, "create_secret")
-                }
-            };
-            let pname = st.projects[pi].meta.name.clone();
-            st.projects[pi].meta.updated_at.clone_from(&now);
-            st.projects[pi].sealed_meta = None;
-            k.history_entry(
-                st,
-                actor,
-                action,
-                Some(&pname),
-                Some(&next.key),
-                Payload {
-                    before,
-                    after: Some(to_value(&next)),
-                },
-                None,
-            )?;
-            Ok(next.key.clone())
-        })
-    }
-
     // ── Watchtower ──────────────────────────────────────────────────────────────────────
 
     /// Weak and reused passwords, secrets not changed in a year, and expiring or expired
@@ -952,7 +847,34 @@ pub(super) fn forget_history(k: &Keys, st: &mut State, ids: &[String], names: &[
             })
     };
     let before = st.history.len();
-    st.history.retain(|e| !names_it(e) && !carries_id(e));
+    st.history.retain_mut(|e| {
+        if e.action == "remove_environment" {
+            // A purge must also erase this item's archived override, even
+            // when other keys still need the same environment undo entry.
+            let Ok(mut payload) = history::open_payload(&k.vk, &k.vault_id, e) else {
+                return false;
+            };
+            let Some(overrides) = payload
+                .before
+                .as_mut()
+                .and_then(|v| v.get_mut("overrides"))
+                .and_then(Value::as_array_mut)
+            else {
+                return false;
+            };
+            let old = overrides.len();
+            overrides.retain(|v| !ids.iter().any(|id| v["id"] == *id));
+            if overrides.len() != old {
+                st.sealed_history = None;
+                let Ok(sealed) = history::seal_payload(&k.vk, &k.vault_id, &e.id, &payload) else {
+                    return false;
+                };
+                e.payload = Some(sealed);
+            }
+            return true;
+        }
+        !names_it(e) && !carries_id(e)
+    });
     if st.history.len() != before {
         st.sealed_history = None;
     }

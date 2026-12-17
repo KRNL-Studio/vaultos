@@ -144,6 +144,9 @@ is `vaultos agents grant Builder --environments App=normal,dev`. Repeat
 `App=normal` returns to the original behavior. Grants bind both name and ID.
 Removing a project drops its environment choices. A later environment needs
 a new decision, including on a project already approved for the agent.
+Removing an environment also removes its grant. A named-only grant can
+become empty. This grants no normal access. Restoring an environment or
+creating another with the same name requires fresh approval.
 
 Use `whoami` to inspect `environmentGrants` by project ID. A missing entry
 means Normal only for that granted project. A named selection still requires
@@ -168,6 +171,9 @@ For example, `list_secrets` accepts `{"project":"App","environment":"dev","stric
 Look for `source`, `origin` or `origins` in results. `fallback` means the normal
 value was used. A linked key exposes just the selected value under its local
 name. The source project's other names, fields and link settings remain private.
+On a whole-project `inject` or `inject_secrets`, inspect `skipped` for unavailable
+keys. A merging export may keep earlier file entries for skipped keys. Supply
+explicit keys or request strict mode when the application needs every value.
 Only a human can create environments, change links or delete an entire shared
 or multi-environment key. Supervised jobs stop if they lose the permission
 needed for their selected values. Watched rendering is a human operation.

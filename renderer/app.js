@@ -804,11 +804,13 @@ async function renderProject() {
     const exp = el(`<button class="btn ghost" title="Export as password-protected PDF">Export</button>`);
     exp.onclick = async () => {
         exp.textContent = "Exporting…";
-        const r = await human("exportProject", project, lookup);
+        expErr.textContent = "";
+        const r = await human("exportProject", project, lookup).catch(e => ({ error: cleanError(e) }));
         if (revision !== renderVersion) return;
         if (r.ok) {
             exp.textContent = "Exported ✓";
             exp.classList.add("copied");
+            projectValues.reportSkipped(expErr, r.skipped);
         } else if (r.canceled) {
             exp.textContent = "Export";
         } else {
@@ -869,7 +871,7 @@ async function renderProject() {
         delete view.importResult;
     }
     scroll.appendChild(importStatus);
-    const expErr = el(`<div class="err" style="margin-top:-8px"></div>`);
+    const expErr = el(`<div class="err" role="status" style="margin-top:-8px"></div>`);
     scroll.appendChild(expErr);
     if (!secrets.length) scroll.appendChild(view.showArchived ? el(`<div class="empty"><div class="big">Nothing archived</div></div>`) : el(`<div class="empty"><div class="big">No keys yet</div><p>No keys stored here yet.</p></div>`));
     for (const s of secrets) {
@@ -2360,7 +2362,8 @@ async function renderHistory() {
     if (!entries.length) scroll.appendChild(el(`<div class="empty"><div class="big">No changes yet</div><p>Edits to projects and keys will show up here.</p></div>`));
     for (const entry of entries) {
         const row = el(`<div class="secret card"><div class="key">${esc(entry.action)} ${esc(entry.key || "")}</div><p class="note">${esc(entry.ts)} · ${esc(agentLabel(entry.actor))}</p></div>`);
-        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project" ].includes(entry.action)) {
+        if (entry.action === "remove_environment") row.querySelector(".key").textContent = "Removed environment · " + entry.project + " / " + entry.ref;
+        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project", "remove_environment" ].includes(entry.action)) {
             const undo = el('<button class="btn ghost sm">Undo</button>');
             undo.onclick = async () => {
                 await window.vault.revert(entry.id);

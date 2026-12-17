@@ -91,8 +91,12 @@ the old review.
 
 `vaultos-core/src/store/values.rs` selects a value and its origin from
 metadata before opening a secret. `store/links.rs` checks a single hop by
-project ID, item ID and matching approval in both projects. A linked or named
-selection returns only the value. `agents/environments.rs` binds named grants
+matching the opaque alias with an approval bound to the exact source and
+destination. `store/versions.rs` rechecks a value-specific review.
+`store/remove_environment.rs` saves removed overrides in local history, retires
+identities and cleans up grants. `vaultos-sync/src/project_values.rs` merges
+catalogs and per-environment changes against encrypted local fingerprints.
+A linked or named selection returns only the value. `agents/environments.rs` binds named grants
 to the project's environment IDs. Owner API requests intersect that selection
 with existing scopes. The desktop uses `project_values.rs` for privileged
 operations and `renderer/environments.js` for controls and review.

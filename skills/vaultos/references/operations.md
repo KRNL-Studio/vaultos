@@ -72,6 +72,9 @@ connection approval and a temporary access request do not include new
 environments. The human can choose **Settings → Agents → Environments…** or
 use `vaultos agents grant Builder --environments App=normal,dev`. Only the
 human can grant production or change which environments are protected.
+The human can review removal with `vaultos env remove App dev --dry-run` and
+recover a retained deletion with `vaultos env restore HISTORY_ID`. A restored
+environment needs a fresh grant. An empty named-only grant allows no values.
 
 Use `environment` on `list_projects`, `list_secrets`, `list_pending`, `search`,
 `set_secret`, `import_env`, `delete_secret`, `inject_secrets`, `compare`,
@@ -88,6 +91,8 @@ In the shell, use `vaultos-agent keys App --env dev --strict` or
   used. Without Normal permission or in a protected environment, a missing
   override fails. Do not retry without the requested environment or relax
   strictness to make a failed deployment run.
+- Inspect `skipped` after a whole-project inject. Request specific keys when
+  missing values must stop the export. Merging can leave old entries in place.
 - `linked: true` means the owner shares one value under this key. Use the
   local name. If unavailable, ask the owner to review the link on a device
   with both projects. Never widen sharing or copy the source as a workaround.

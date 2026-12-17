@@ -165,6 +165,8 @@ fn changes(channel: &str) -> bool {
             | "secretKeyState"
             | "saveEmergencyKit"
             | "itemHistory"
+            | "previewEnvironmentRemoval"
+            | "previewVersion"
             | "watchtower"
             | "breachCheck"
             | "scanFolder"
@@ -497,6 +499,8 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             Ok(json!({ "ok": true }))
         }
         "environments" | "configureEnvironment" | "compareEnvironments" | "linkedFrom"
+        | "previewEnvironmentRemoval" | "removeEnvironment"
+        | "previewVersion" | "restoreVersion"
         | "linkSource" | "linkSecret" | "renameSecret" | "setAgentEnvironments" => project_values::call(app, channel, a).await,
         "projects" => store(app, |s| s.list_projects())
             .await
@@ -611,7 +615,6 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             items::remove_attachment(app, p, k, id).await
         }
         "itemHistory" => items::item_history(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "restoreVersion" => items::restore_version(app, a.str(0, "history entry")?).await,
         "watchtower" => items::watchtower(app).await,
         "breachCheck" => items::breach_check(app).await,
         "scanFolder" => items::scan_folder(app, handle).await,

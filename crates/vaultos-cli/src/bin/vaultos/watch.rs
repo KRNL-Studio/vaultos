@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vaultos_cli::{emit, project_values, Fail, Result};
 use vaultos_client::run::{End, Running};
 use vaultos_core::admin::WatchQuery;
@@ -77,22 +77,81 @@ struct Watch {
     session: Session,
     token: SecretString,
     id: String,
+    expires: Instant,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        let _ = self.request("cancel");
+        // Cancellation is best effort and never retried. The registry also
+        // removes a watch when its process is gone or its authority expires.
+        let _ = vaultos_client::watch_request_with_timeout(
+            &self.session,
+            &self.id,
+            &self.token,
+            "cancel",
+            Duration::from_millis(250),
+        );
     }
 }
 
 impl Watch {
+    fn remaining(&self) -> Result<Duration> {
+        self.expires
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| Fail::new("Watch expired"))
+    }
+
+    // Poll and fetch are read-only. Retry only a socket timeout on this exact
+    // authorization. A refused request, lock or disconnected owner ends it.
     fn request(&self, action: &str) -> Result<Value> {
-        Ok(vaultos_client::watch_request(
-            &self.session,
-            &self.id,
-            &self.token,
-            action,
-        )?)
+        let deadline = Instant::now() + Duration::from_secs(16);
+        let mut backoff = Duration::from_millis(100);
+        let mut announced = false;
+        loop {
+            let ttl = self.remaining()?;
+            let budget = deadline.saturating_duration_since(Instant::now());
+            if budget.is_zero() {
+                return Err(Fail::new(
+                    "Owner timed out. Watch stopped with the last good file unchanged.",
+                ));
+            }
+            let timeout = ttl.min(budget).min(Duration::from_secs(3));
+            match vaultos_client::watch_request_with_timeout(
+                &self.session,
+                &self.id,
+                &self.token,
+                action,
+                timeout,
+            ) {
+                Err(e) if e.code == vaultos_client::Code::WatchTimeout => {
+                    if stopping() {
+                        return Err(Fail::new("Watch stopped"));
+                    }
+                    let remaining = self.remaining()?;
+                    if !announced {
+                        eprintln!(
+                            "vaultos: owner timed out, retrying with the last good file unchanged"
+                        );
+                        announced = true;
+                    }
+                    std::thread::sleep(
+                        backoff
+                            .min(remaining)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    backoff = (backoff * 2).min(Duration::from_millis(800));
+                }
+                Err(e) => return Err(e.into()),
+                Ok(mut reply) => {
+                    if let Err(e) = self.remaining() {
+                        scrub_json(&mut reply);
+                        return Err(e);
+                    }
+                    return Ok(reply);
+                }
+            }
+        }
     }
 
     fn poll(&self) -> Result<u64> {
@@ -116,7 +175,7 @@ impl Watch {
             if stopping() {
                 return true;
             }
-            if Instant::now() >= next.get() {
+            if Instant::now() >= next.get() || Instant::now() >= self.expires {
                 if let Err(e) = self.poll() {
                     failure.replace(Some(e));
                     return true;
@@ -188,6 +247,7 @@ impl Template<'_> {
         if stopping() || watch.poll()? != rev || stopping() {
             return Ok(false);
         }
+        watch.remaining()?;
         if let Err(e) = stage.commit() {
             return error(e);
         }
@@ -237,8 +297,17 @@ impl Options {
             scrub_json(&mut first);
             return Err(Fail::new("The running owner does not support watches"));
         };
+        let ttl = Duration::from_secs(seconds);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let remaining = first["watchExpiresAtMs"]
+            .as_u64()
+            .map(|ms| Duration::from_millis(ms).saturating_sub(now))
+            .unwrap_or(ttl);
         let watch = Watch {
             token: SecretString::new(token),
+            expires: Instant::now() + remaining.min(ttl),
             session,
             id: first["watchId"]
                 .as_str()
@@ -271,7 +340,10 @@ impl Options {
             .update(&watch, first, seen)?
             .then(|| Instant::now() + Duration::from_secs(5));
         while !stopping() {
-            std::thread::sleep(POLL);
+            std::thread::sleep(POLL.min(watch.remaining()?));
+            if stopping() {
+                break;
+            }
             let revision_now = watch.poll()?;
             if revision_now != seen {
                 seen = revision_now;

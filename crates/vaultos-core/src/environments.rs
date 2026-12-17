@@ -66,7 +66,15 @@ pub struct Environment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Catalog {
+    #[serde(default)]
     pub environments: Vec<Environment>,
+    /// Other identities unified by concurrent creation of the same name. Only
+    /// values follow this map. Grants and approved links always require exact IDs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub merged: std::collections::BTreeMap<String, String>,
+    /// Removed identities are never reused, even after restoring a name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub retired: std::collections::BTreeMap<String, String>,
     pub rev: u64,
     pub updated_at: String,
 }
@@ -75,9 +83,35 @@ pub struct Catalog {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Link {
-    pub project_id: String,
-    pub item_id: String,
+    // Read the signed 4.1 representation. New aliases serialize only approval.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) project_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) item_id: String,
     pub approval: String,
+}
+
+impl Link {
+    /// Bind a random source-only nonce to the exact source. Neither an alias
+    /// nor a copied approval can identify or substitute a different record.
+    pub(crate) fn new(project: &str, item: &str, nonce: &str) -> Self {
+        let approval = crate::crypto::sha256_hex(
+            format!("vaultos/v4/link\0{project}\0{item}\0{nonce}").as_bytes(),
+        );
+        Self {
+            project_id: String::new(),
+            item_id: String::new(),
+            approval,
+        }
+    }
+
+    pub(crate) fn opaque(&self) -> Self {
+        if self.project_id.is_empty() {
+            self.clone()
+        } else {
+            Self::new(&self.project_id, &self.item_id, &self.approval)
+        }
+    }
 }
 
 /// Stored with the source. A writer authorized only for the destination cannot invent

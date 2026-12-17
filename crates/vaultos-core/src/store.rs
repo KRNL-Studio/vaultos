@@ -38,10 +38,12 @@ mod items;
 mod leak;
 mod links;
 mod passkeys;
+mod remove_environment;
 mod run;
 mod ssh;
 mod sync;
 mod values;
+mod versions;
 pub use browser::{Browser, Filled, LoginMatch, Pairing, DEFAULT_PROJECT};
 pub use items::{
     Finding, ImportResult, ItemVersion, Otp, TrashedItem, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES,
@@ -185,6 +187,21 @@ pub struct Revealed {
     pub username: String,
     pub email: String,
     pub url: String,
+}
+
+/// Only destination names and a generic reason, including for agent exports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub key: String,
+    pub linked: bool,
+    pub reason: &'static str,
+}
+
+#[derive(Debug)]
+pub struct ProjectExport {
+    pub name: String,
+    pub items: Vec<Exported>,
+    pub skipped: Vec<Skipped>,
 }
 
 /// One item with its values, for [`Store::export_project`].
@@ -475,6 +492,7 @@ fn encode(keys: &Keys, st: &mut State, audit_head: Option<&AuditHead>) -> Result
         .any(|a| a.get("environmentGrants").is_some());
     let mut file = VaultFile {
         requires_project_values_v1: st.project_values,
+        requires_project_values_v2: st.project_values,
         v: crate::format::VERSION,
         vault_id: keys.vault_id.clone(),
         kdf: keys.kdf.clone(),
@@ -553,17 +571,16 @@ pub(crate) fn decode(file: &VaultFile, auk: Key32) -> Result<(Keys, State)> {
         audit_seed,
     };
     meta.audit_head = head;
-    Ok((
-        keys,
-        State {
-            project_values: file.requires_project_values_v1,
-            meta,
-            projects,
-            history: hist,
-            sealed_history: Some(file.history.clone()),
-            history_grew: false,
-        },
-    ))
+    let mut state = State {
+        project_values: file.requires_project_values_v1 || file.requires_project_values_v2,
+        meta,
+        projects,
+        history: hist,
+        sealed_history: Some(file.history.clone()),
+        history_grew: false,
+    };
+    state.reconcile_links()?;
+    Ok((keys, state))
 }
 
 fn new_keys(
@@ -1292,6 +1309,7 @@ impl Store {
             let pi = st.project(id_or_name)?;
             let before = to_value(&project_v3(k, &st.projects[pi])?);
             let p = st.projects.remove(pi);
+            let retired = st.retire_destination(&p.id)?;
             if p.meta.environment_catalog.is_some() {
                 st.tombstone(format!("{}:{}", p.id, sync::CATALOG_ID), actor, Map::new());
             }
@@ -1315,7 +1333,7 @@ impl Store {
                 None,
                 Payload {
                     before: Some(before),
-                    after: None,
+                    after: Some(retired),
                 },
                 None,
             )?;
@@ -1504,7 +1522,8 @@ impl Store {
             pairs,
             held_for_approval: held,
             origins,
-        } = self.approved_values(project, keys, lookup)?;
+            skipped,
+        } = self.approved_values(project, keys, lookup, true)?;
         let shown = target.to_string_lossy().into_owned();
         self.audit(
             "inject",
@@ -1523,6 +1542,7 @@ impl Store {
             format: format.as_str().to_owned(),
             held_for_approval: held,
             origins,
+            skipped,
         })
     }
 
@@ -2015,7 +2035,18 @@ impl Store {
         lookup: &Lookup,
         actor: &str,
     ) -> Result<(String, Vec<Exported>)> {
+        let report = self.export_project_report(project, lookup, actor)?;
+        Ok((report.name, report.items))
+    }
+
+    pub fn export_project_report(
+        &mut self,
+        project: &str,
+        lookup: &Lookup,
+        actor: &str,
+    ) -> Result<ProjectExport> {
         forbidden_unless_human(actor, "exporting values")?;
+        let mut skipped = Vec::new();
         let (name, items) = {
             let st = self.state()?;
             let keys = &self.open()?.keys;
@@ -2023,7 +2054,16 @@ impl Store {
             p.lookup(lookup)?;
             let mut items = Vec::with_capacity(p.items.len());
             for i in p.items.iter().filter(|i| i.meta.trashed_at.is_empty()) {
-                let secret = st.select(p, i, lookup)?.open(keys)?;
+                // A normal document also contains logins, notes and typed items.
+                let selected = if lookup.is_normal() && i.meta.link.is_none() {
+                    st.select(p, i, lookup)?
+                } else {
+                    let Some(selection) = st.export_selection(p, i, lookup, &mut skipped)? else {
+                        continue;
+                    };
+                    selection
+                };
+                let secret = selected.open(keys)?;
                 items.push(Exported {
                     meta: st.describe(p, i, lookup),
                     value: SecretString::new(secret.value.clone()),
@@ -2038,7 +2078,11 @@ impl Store {
             (p.meta.name.clone(), items)
         };
         self.audit("export", &name, actor)?;
-        Ok((name, items))
+        Ok(ProjectExport {
+            name,
+            items,
+            skipped,
+        })
     }
 
     // ── History ─────────────────────────────────────────────────────────────────────────
@@ -2171,8 +2215,15 @@ impl Store {
                         p.sealed_meta = None;
                     }
                     let pid = p.id.clone();
+                    if let Some(retired) = payload.after {
+                        st.restore_destination(&p, retired)?;
+                    }
                     st.projects.push(p);
                     st.meta.tombstones.retain(|t| t.reference != format!("project:{pid}") && !t.reference.starts_with(&format!("{pid}:")));
+                    st.reconcile_links()?;
+                }
+                "remove_environment" => {
+                    st.recover_environment(k, payload.before.ok_or_else(refuse)?)?;
                 }
                 "update_settings" => {
                     return Err(Error::invalid("Change settings explicitly; security settings cannot be undone through history"))
@@ -2295,6 +2346,8 @@ pub struct Fingerprint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Injected {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub origins: Vec<Origin>,
     pub project: String,

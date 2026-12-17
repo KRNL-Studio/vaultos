@@ -9,6 +9,7 @@ mod control;
 mod git;
 pub mod nudge;
 mod pairing;
+mod project_values;
 mod scope;
 
 pub use authority::Role;
@@ -43,7 +44,7 @@ const FORMAT: u64 = 4;
 // A signed minor version, still using format 4's marker, authority, signature domain,
 // file bindings and counters. An unpatched client rejects this *before* a push, even if
 // all the extended records are opaque to it. The requirement follows future snapshots.
-const PROJECT_VALUES_VERSION: &str = "4.1";
+const PROJECT_VALUES_VERSION: &str = "4.2";
 const DIRS: [&str; 6] = [
     "records",
     "tombstones",
@@ -488,7 +489,7 @@ impl Accepted {
             Some(n) if n.as_u64() == Some(3) => 3,
             Some(n)
                 if n.as_u64() == Some(MARKER_VERSION)
-                    || n.as_str() == Some(PROJECT_VALUES_VERSION) =>
+                    || matches!(n.as_str(), Some("4.1" | PROJECT_VALUES_VERSION)) =>
             {
                 MARKER_VERSION
             }
@@ -507,7 +508,7 @@ impl Accepted {
             None
         };
         let mut a = Accepted {
-            project_values: m["syncVersion"] == PROJECT_VALUES_VERSION,
+            project_values: m["syncVersion"].is_string(),
             version,
             authority,
             scopes: if legacy {
@@ -691,6 +692,8 @@ struct Index {
     control_audit: Vec<control::Outcome>,
     format: u64,
     records: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_bases: Option<vaultos_core::crypto::Sealed>,
     tombstones: BTreeMap<String, String>,
     last_push: Option<LastPush>,
     seen_manifests: BTreeMap<String, Seen>,
@@ -1915,6 +1918,10 @@ impl Sync {
             at: pushed_at,
         });
         idx.recipients_hash = recipients_hash;
+        idx.remember_values(
+            &keys,
+            local.iter().map(|r| (&r.project_id, &r.hash, &r.record)),
+        )?;
         self.write_index(&keys, &mut idx)?;
         self.clear_journal();
         wrote.counter = counter;
@@ -2342,7 +2349,9 @@ impl Sync {
             .map(|t| (t.reference.clone(), t.deleted_at.clone()))
             .collect();
         // What this device last knew the repository held, per record: the merge base.
-        let base = self.read_index(&keys)?.records;
+        let index = self.read_index(&keys)?;
+        let mut values = project_values::Merge::new(&keys, &index, &local, &remote)?;
+        let base = &index.records;
         let base_is =
             |reference: &str, hash: &str| base.get(&opaque(reference)) == Some(&keys.keyed(hash));
         let mut plan = Plan {
@@ -2403,6 +2412,9 @@ impl Sync {
             let remote_wins = rrev > lrev
                 || (rrev == lrev
                     && (later(rts, lts) || (rts.is_some() && rts == lts && rp.hash > lo.hash)));
+            if values.concurrent(store, lo, rp, remote_wins, &mut plan)? {
+                continue;
+            }
             plan.conflicts.push(json!({
                 "ref": reference,
                 "key": lo.record.key,
@@ -2431,6 +2443,7 @@ impl Sync {
                 plan.deleted.push(reference.clone());
             }
         }
+        values.reconcile(&local, &remote, &mut plan)?;
         let project_tombs: Vec<String> = remote_tombs
             .keys()
             .filter_map(|r| r.strip_prefix("project:").map(str::to_owned))
@@ -2531,9 +2544,9 @@ impl Sync {
         Ok(plan)
     }
 
-    /// The index tells a push which records the repository already holds. Only records whose
-    /// local copy matches the repository are marked: a local edit kept by a conflict
-    /// resolution, or a record only this device has, stays unmarked so the next push writes it.
+    /// Remember the repository hash, including for locally merged versions.
+    /// A higher local revision still needs pushing; another pull before then
+    /// should compare it with the same remote ancestor.
     fn mark_merged(
         &self,
         store: &Store,
@@ -2547,17 +2560,22 @@ impl Sync {
         if idx.recipients_hash.is_none() {
             idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         }
-        let merged: BTreeMap<String, String> = store
+        let merged: BTreeMap<_, _> = store
             .sync_records()?
             .into_iter()
-            .map(|r| (format!("{}:{}", r.project_id, r.record.id), r.hash))
+            .map(|r| {
+                (
+                    format!("{}:{}", r.project_id, r.record.id),
+                    (r.hash, r.record.rev),
+                )
+            })
             .collect();
         for (reference, rp) in remote {
-            let Some(hash) = merged.get(reference) else {
+            let Some((hash, rev)) = merged.get(reference) else {
                 continue;
             };
-            if *hash == rp.hash {
-                idx.records.insert(opaque(reference), keys.keyed(hash));
+            if *hash == rp.hash || *rev > rp.record.rev {
+                idx.records.insert(opaque(reference), keys.keyed(&rp.hash));
             } else {
                 idx.records.remove(&opaque(reference));
             }
@@ -2569,6 +2587,10 @@ impl Sync {
         {
             idx.records.remove(&opaque(reference));
         }
+        idx.remember_values(
+            keys,
+            remote.values().map(|r| (&r.project_id, &r.hash, &r.record)),
+        )?;
         self.write_index(keys, &mut idx)
     }
 

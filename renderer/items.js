@@ -635,9 +635,9 @@ const ACTION_LABELS = {
 
 async function renderVersions() {
     const revision = renderVersion;
-    const {project: project, secret: key} = view;
+    const {project: project, secret: key, lookup = {}} = view;
     $app.appendChild(topbar({
-        crumb: backTo(key, {
+        crumb: backTo(key, lookup.environment ? { name: "project", project, lookup, focusKey: key } : {
             name: "secret",
             project: project,
             secret: key
@@ -647,7 +647,11 @@ async function renderVersions() {
     const entries = await window.vault.itemHistory(project, key);
     if (revision !== renderVersion) return;
     scroll.appendChild(el(`<div class="section"><h1 class="label mono"></h1><span class="label">Versions</span></div>`)).querySelector(".label").textContent = key;
-    scroll.appendChild(el(`<p class="note" style="margin:-4px 2px 12px">Restoring a version keeps the current owner, delegation and attachments, and can be undone.</p>`));
+    const note = el(`<p class="note" style="margin:-4px 2px 12px"></p>`);
+    note.textContent = lookup.environment ?
+        "Review and restore only the " + lookup.environment + " override. Other values stay as they are." :
+        "Restoring a normal version keeps all overrides, ownership, delegation and attachments. You can undo it.";
+    scroll.appendChild(note);
     const err = el(`<div class="err"></div>`);
     scroll.appendChild(err);
     if (!entries.length) scroll.appendChild(el(`<div class="empty"><div class="big">No versions yet</div></div>`));
@@ -659,13 +663,7 @@ async function renderVersions() {
             const b = el(`<button class="btn ghost sm">Restore this version</button>`);
             b.onclick = async () => {
                 try {
-                    await window.vault.restoreVersion(e.id);
-                    view = {
-                        name: "project",
-                        project: project,
-                        focusKey: key
-                    };
-                    render();
+                    await projectValues.reviewVersion(project, key, lookup, e);
                 } catch (x) {
                     err.textContent = cleanError(x);
                 }

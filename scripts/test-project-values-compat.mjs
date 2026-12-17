@@ -1,4 +1,5 @@
 // Pass an unmodified pre-environments format-4 vaultos binary, then the new one.
+// Optionally pass the original 4.1 preview as a third binary to test its upgrade.
 // No live home, remote, token or credential is used. All subprocess output stays
 // in memory so failures cannot put synthetic vault material in build logs.
 import { randomBytes } from "node:crypto";
@@ -8,8 +9,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 
-if (process.argv.length !== 4) throw new Error("Pass the old vaultos and new vaultos executables.");
-const [old, current] = process.argv.slice(2).map(p => realpathSync(p));
+if (![4, 5].includes(process.argv.length)) throw new Error("Pass old, new and optionally the first project-values preview executables.");
+const [old, current, preview] = process.argv.slice(2).map(p => realpathSync(p));
 const root = mkdtempSync(join(realpathSync(tmpdir()), "vaultos-compat-"));
 function testUpgrade(feature) {
     const folder = join(root, feature);
@@ -66,7 +67,30 @@ function testUpgrade(feature) {
     a.sync(old, "pull");
     assert(a.ok(old, [ "read", "-n", "vault://App/OTHER" ]) === original);
     assert(b.ok(old, read) === original);
-    if (feature === "link") {
+    if (feature === "preview") {
+        // A signed 4.1 snapshot with an approved linked override. Also leave
+        // one orphaned source approval exactly as the original preview did.
+        for (const project of ["Payments", "Deleted"]) {
+            b.ok(preview, ["add", project, "SOURCE"], original);
+        }
+        for (const project of ["App", "Payments"]) b.ok(preview, ["env", "create", project, "prod"]);
+        b.ok(preview, ["edit", "Payments", "SOURCE", "--env", "prod"], override);
+        b.ok(preview, ["link", "App", "ALIAS", "Payments", "SOURCE"]);
+        b.ok(preview, ["add", "Payments", "FREED"], original);
+        b.ok(preview, ["link", "Deleted", "ORPHAN", "Payments", "FREED"]);
+        b.ok(preview, ["project", "delete", "Deleted", "--yes"]);
+        b.sync(preview, "push");
+        a.sync(preview, "pull");
+        const alias = ["read", "-n", "vault://App/ALIAS?env=prod"];
+        assert(a.ok(preview, alias) === override);
+        assert(b.invoke(preview, ["remove", "Payments", "FREED"]).status !== 0, "old orphan still blocks removal");
+        assert(b.ok(current, alias) === override, "preview approval must survive upgrade");
+        b.ok(current, ["remove", "Payments", "FREED"]);
+        b.ok(current, ["env", "create", "App", "temporary"]);
+        const removal = ["env", "remove", "App", "temporary"];
+        const review = JSON.parse(b.ok(current, [...removal, "--dry-run"]));
+        b.ok(current, [...removal, "--expect", review.digest]);
+    } else if (feature === "link") {
         b.ok(current, [ "add", "Payments", "SOURCE" ], override);
         b.ok(current, [ "link", "App", "ALIAS", "Payments", "SOURCE" ]);
     } else {
@@ -75,19 +99,22 @@ function testUpgrade(feature) {
     }
     b.sync(current, "push");
     const before = b.vault();
-    const refused = b.invoke(old, [ "edit", "App", "HOST" ], original);
-    assert(refused.status !== 0 && refused.stderr.includes("requiresProjectValuesV1"), "old local writer must refuse the extension");
+    const prior = feature === "preview" ? preview : old;
+    const marker = feature === "preview" ? "requiresProjectValuesV2" : "requiresProjectValuesV1";
+    const refused = b.invoke(prior, [ "edit", "App", "HOST" ], original);
+    assert(refused.status !== 0 && refused.stderr.includes(marker), "old local writer must refuse the extension");
     assert(before.equals(b.vault()), "refusal must preserve the new vault");
     const snapshot = a.vault();
     for (const action of [ "pull", "push" ]) {
-        const reply = a.invoke(old, [ "sync", action ]);
+        const reply = a.invoke(prior, [ "sync", action ]);
         assert(reply.status !== 0 && (reply.stderr + reply.stdout).includes("Unsupported sync manifest version"),
             "old sync must refuse " + action + " before writing");
     }
     assert(a.vault().equals(snapshot), "old sync client changed the local vault");
     a.sync(current, "pull");
     assert(a.ok(current, read) === original);
-    const selected = feature === "link" ? [ "read", "-n", "vault://App/ALIAS" ] : [ ...read, "--env", "prod" ];
+    const selected = feature === "preview" ? [ "read", "-n", "vault://App/ALIAS?env=prod" ]
+        : feature === "link" ? [ "read", "-n", "vault://App/ALIAS" ] : [ ...read, "--env", "prod" ];
     assert(a.ok(current, selected) === override);
     console.log("Both clients exchanged normal records. The older client refused local writes, pull and push after the first " + feature + ".");
 }
@@ -95,6 +122,7 @@ function testUpgrade(feature) {
 try {
     testUpgrade("environment");
     testUpgrade("link");
+    if (preview) testUpgrade("preview");
 } finally {
     rmSync(root, { recursive: true, force: true });
 }
