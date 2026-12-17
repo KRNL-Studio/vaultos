@@ -1952,6 +1952,11 @@ const SYNC_STATES = {
         tone: "warn",
         say: "Sync a previous recipient to finish re-encrypting the project."
     },
+    CONTROL_PENDING: {
+        label: "Access change pending",
+        tone: "warn",
+        say: "A signed access change is waiting for delivery. Press Push."
+    },
     PAIRING_REQUIRED: {
         label: "Pairing required",
         tone: "warn",
@@ -2134,7 +2139,7 @@ async function renderSync() {
                 if (!joining) await window.vault.syncPull(false);
                 await human("syncApprove", d.id, code.value, role.value, restricted, open.map(p => p.tag));
                 const result = await window.vault.syncPush();
-                if (!result.delivered) throw new Error("Could not publish pairing. Retry Push under Manual tools.");
+                if (!result.delivered) throw new Error(result.error || "Could not publish pairing. Retry Push under Manual tools.");
                 announce(joining ? "Request sent. Compare this device’s code on the owner." : "Paired. Sync on the other device.");
             });
             form.appendChild(add);
@@ -2154,7 +2159,7 @@ async function renderSync() {
                 select.onchange = () => { change.disabled = select.value === d.role; };
                 change.onclick = () => busy(change, "Saving…", async () => {
                     const result = await human("syncRole", d.id, select.value);
-                    if (!result.delivered) throw new Error("Role saved locally. Retry Push under Manual tools.");
+                    if (!result.delivered) throw new Error(result.error || "Role change pending. Retry Push under Manual tools.");
                     announce("Role updated.");
                 });
                 row.append(select, change);
@@ -2166,7 +2171,8 @@ async function renderSync() {
         const now = el('<button class="btn">Sync now</button>');
         now.onclick = () => busy(now, "Syncing…", async () => {
             await window.vault.syncPull(false);
-            if (!(await window.vault.syncPush()).delivered) throw new Error("Could not deliver the push. Check remote status under Manual tools.");
+            const result = await window.vault.syncPush();
+            if (!result.delivered) throw new Error(result.error || "Could not deliver the push. Check remote status under Manual tools.");
             announce("Synced.");
         });
         const check = el('<button class="btn ghost">Look for new devices</button>');
@@ -2178,6 +2184,7 @@ async function renderSync() {
         window.vault.syncStatus().then(st => {
             const words = {
                 IN_SYNC: "This device is up to date for its projects.",
+                CONTROL_PENDING: "An access change is waiting for delivery. Choose Sync now.",
                 ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
                 PAIRING_REQUIRED: "Pairing still needs approval.",
                 CONFLICTS_PENDING: "Two devices changed the same record. Review it under Manual tools."

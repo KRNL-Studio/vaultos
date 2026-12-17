@@ -1302,6 +1302,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         SyncCommand::Devices => emit(&engine.devices(store)?),
         SyncCommand::Untrust { id } => {
             let removed = engine.untrust_remote(store, &id)?;
+            if removed["removed"] == false {
+                emit(&removed)?;
+                return exit(false);
+            }
             let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
             let _ = store.audit("sync_untrust", &detail, HUMAN);
             emit(&removed)

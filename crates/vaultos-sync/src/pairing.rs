@@ -263,6 +263,13 @@ impl Sync {
     ) -> Result<Value> {
         let _held = self.try_hold()?;
         let mut keys = self.keys(store)?;
+        if keys.anchor.is_some() {
+            // A pairing prompt can stay open across many peer pushes.
+            // Re-read the signed request and review against the latest state.
+            self.refresh_control(store, &keys)?;
+        } else if self.git.is_repo() {
+            self.fetch()?;
+        }
         self.ensure_dirs()?;
         let auth = self.read_history()?;
         if keys.group.as_deref() != Some(auth.root()) || id == keys.machine_id {
@@ -446,10 +453,7 @@ impl Sync {
     pub fn set_role(&self, store: &mut Store, id: &str, role: Role) -> Result<Value> {
         let _held = self.try_hold()?;
         let keys = self.keys(store)?;
-        self.finish_transition(&keys)?;
-        if self.git.is_repo() && self.git.head().is_some() {
-            self.fetch()?;
-        }
+        self.refresh_control(store, &keys)?;
         let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let auth = checked
             .authority
@@ -481,6 +485,7 @@ impl Sync {
 
     fn remove_or_confirm(&self, store: &mut Store, id: &str) -> Result<Value> {
         let keys = self.keys(store)?;
+        self.reconcile_control(&keys, control::Intent::Publish)?;
         if !is_hex(id, 16) || id == keys.machine_id {
             return Err(SyncError::plain(
                 "Specify another device's id from vaultos sync devices",
@@ -547,6 +552,9 @@ impl Sync {
         if out["confirmedRemovalFrom"].is_null() {
             let staged = self.stage_push(store, Some("vault sync: removed device"))?;
             out["push"] = self.deliver(&staged);
+            if out["push"]["code"] == "REMOTE_CHANGED" {
+                out["removed"] = json!(false);
+            }
         }
         if let Some(e) = fetch_error {
             out["fetchError"] = json!(e);

@@ -292,12 +292,14 @@ pub(super) fn verify_legacy(
 pub(super) struct Transition {
     signed: Value,
     previous: Option<String>,
-    marker: Value,
-    old: BTreeMap<String, String>,
+    pub(super) marker: Value,
+    pub(super) old: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<History>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prior_history: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) control: Option<control::Pending>,
 }
 
 fn digest_if_present(path: &Path) -> Result<Option<String>> {
@@ -402,6 +404,9 @@ impl Sync {
         }
         for tag in selected {
             let result = self.change_scope(store, &format!("tag:{tag}"), None)?;
+            if result["code"] == "REMOTE_CHANGED" {
+                return Err(SyncError::new("REMOTE_CHANGED", control::RETRY));
+            }
             if result["delivered"] != true || result["pendingRotation"] != 0 {
                 return Err(scope_error("Pairing stopped before admission. Finish and verify the project restriction first"));
             }
@@ -417,10 +422,7 @@ impl Sync {
     ) -> Result<Value> {
         let _lock = self.try_hold()?;
         let keys = self.keys(store)?;
-        self.finish_transition(&keys)?;
-        if self.git.is_repo() && self.git.head().is_some() {
-            self.fetch()?;
-        }
+        self.refresh_control(store, &keys)?;
         let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let tag = checked.tag(store, name)?;
         let auth = checked
@@ -528,6 +530,11 @@ impl Sync {
         let mut keys = self.keys(store)?;
         let idx = self.read_index(&keys)?;
         if let Some(t) = &idx.transition {
+            if t.control.is_some() {
+                return Err(scope_error(
+                    "Finish the pending change with vaultos sync push first",
+                ));
+            }
             if keys.group.is_none() {
                 let auth = t
                     .history
@@ -711,6 +718,9 @@ impl Sync {
         if action == "sync_migrate" {
             store.set_sync_keys(keys.to_value())?;
         }
+        if let Some(staged) = self.prepare_control(store, Some(action))? {
+            return Ok(self.deliver(&staged));
+        }
         self.finish_transition(keys)?;
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let staged = self.commit_push(store, Some(action), wrote)?;
@@ -733,9 +743,6 @@ impl Sync {
             .authority
             .as_ref()
             .ok_or_else(authority::owner_required)?;
-        if idx.recipients_hash.is_none() {
-            idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
-        }
         let counter = checked.next_counter(keys, &idx)?;
         // A disjoint transfer is authorized at exactly the next counter.
         // Signing a different change first would strand the old ciphertext.
@@ -755,7 +762,7 @@ impl Sync {
             .map(|(p, e)| (p.clone(), e.to_json()))
             .collect();
         let signed = checked.sign(keys, counter, files, self.sync_files("records").len());
-        self.stage_transition(keys, &mut idx, signed, old, Some(auth.history.clone()))?;
+        self.stage_transition(keys, &mut idx, signed, old, Some(auth))?;
         Ok(counter)
     }
 
@@ -765,25 +772,33 @@ impl Sync {
         idx: &mut Index,
         signed: Value,
         old: BTreeMap<String, String>,
-        history: Option<History>,
+        authority: Option<&Authority>,
     ) -> Result<()> {
         if serde_json::to_vec_pretty(&signed).map_or(true, |v| v.len() as u64 >= MAX_MANIFEST) {
             return Err(scope_error("Sync manifest too large"));
         }
+        // A migration keeps its separate resumable enrollment protocol.
+        let control = match authority {
+            Some(auth) if !matches!(auth.last_change(), Change::Start { .. }) => {
+                self.control_base()?
+            }
+            _ => None,
+        };
         idx.transition = Some(Transition {
+            control,
             signed,
             previous: digest_if_present(
                 &self
                     .dir("manifests")
                     .join(format!("{}.json", keys.machine_id)),
             )?,
-            marker: if history.is_some() {
+            marker: if authority.is_some() {
                 json!({"app":APP, "version":MARKER_VERSION, "generation":hex(&random_array::<16>())})
             } else {
                 read_json(&self.dir(MARKER), 1024)?
             },
             prior_history: digest_if_present(&self.dir(AUTHORITY))?,
-            history,
+            history: authority.map(|auth| auth.history.clone()),
             old,
         });
         self.write_index(keys, idx)
@@ -873,10 +888,19 @@ impl Sync {
     }
 
     pub(super) fn finish_transition(&self, keys: &Keys) -> Result<()> {
+        self.apply_transition(keys, self)
+    }
+
+    pub(super) fn apply_transition(&self, keys: &Keys, source: &Sync) -> Result<()> {
         let mut idx = self.read_index(keys)?;
         let Some(t) = idx.transition.take() else {
             return Ok(());
         };
+        // Git control changes run in their private checkout. Until remote
+        // receipt, the live checkout and its rollback pins stay at the base.
+        if t.control.is_some() {
+            return Ok(());
+        }
         // Recovery can run before the normal version check, including on
         // either side of the migration's marker write. Recheck path safety.
         match read_json(&self.dir(MARKER), 1024)?["version"].as_u64() {
@@ -914,7 +938,7 @@ impl Sync {
                 "Manifest changed during interrupted sync update",
             ));
         }
-        let staged = self.data_dir.join("sync-rotation");
+        let staged = source.data_dir.join("sync-rotation");
         if !t.old.is_empty() {
             vaultos_core::fs_safe::private_dir(&staged)?;
         }
@@ -934,6 +958,9 @@ impl Sync {
             atomic_write(&self.rel(rel), &bytes)?;
         }
         if let Some(history) = &t.history {
+            if idx.recipients_hash.is_none() {
+                idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
+            }
             write_json(&self.dir(AUTHORITY), history)?;
             self.finish_membership(&auth, &mut idx)?;
         }
@@ -955,10 +982,22 @@ impl Sync {
             },
         );
         self.write_index(keys, &mut idx)?;
-        for rel in t.old.keys() {
-            let _ = std::fs::remove_file(staged.join(&next.files[rel].digest));
+        if self.data_dir == source.data_dir {
+            t.clear_rotation(source);
         }
         Ok(())
+    }
+}
+
+impl Transition {
+    pub(super) fn clear_rotation(&self, source: &Sync) {
+        let staged = source.data_dir.join("sync-rotation");
+        for rel in self.old.keys() {
+            let digest = str_of(&self.signed["manifest"]["files"][rel], "digest");
+            if is_hex(digest, 64) {
+                let _ = std::fs::remove_file(staged.join(digest));
+            }
+        }
     }
 }
 

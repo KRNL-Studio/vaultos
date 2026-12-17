@@ -36,7 +36,7 @@ pub struct Remote {
 }
 
 impl Remote {
-    fn fail(code: &'static str, error: impl Into<String>) -> Remote {
+    pub(super) fn fail(code: &'static str, error: impl Into<String>) -> Remote {
         Remote {
             ok: false,
             error: error.into(),
@@ -50,6 +50,12 @@ impl Remote {
 pub struct Divergence {
     pub ahead: u64,
     pub behind: u64,
+}
+
+pub(super) enum ControlState {
+    Pending,
+    Delivered(String),
+    Advanced,
 }
 
 /// The outcome of [`GitRepo::commit_paths`].
@@ -485,6 +491,95 @@ impl GitRepo {
         let (branch, remote) = (self.branch()?, self.remote_name()?);
         let r = self.git(&["rev-parse", &format!("{remote}/{branch}")]);
         r.ok.then_some(r.out)
+    }
+
+    /// Build a control commit off the live branch. Even a crash during
+    /// rotation or commit cannot strand the branch on a private fork.
+    pub(super) fn add_detached(&self, path: &Path, base: &str) -> Result<(), String> {
+        let dir = path.to_str().ok_or("Invalid staging path")?;
+        let result = self.git(&["worktree", "add", "--quiet", "--detach", "--", dir, base]);
+        if result.ok {
+            Ok(())
+        } else {
+            Err(result.error)
+        }
+    }
+
+    pub(super) fn remove_detached(&self, path: &Path) -> Result<(), String> {
+        let dir = path.to_str().ok_or("Invalid staging path")?;
+        let result = self.git(&["worktree", "remove", "--force", "--", dir]);
+        if result.ok {
+            Ok(())
+        } else {
+            Err(result.error)
+        }
+    }
+
+    fn contains(&self, tip: &str, commit: &str) -> Result<bool, String> {
+        let base = self.git(&["merge-base", tip, commit]);
+        if base.ok {
+            Ok(base.out == commit)
+        } else {
+            Err(base.error)
+        }
+    }
+
+    pub(super) fn control_state(
+        &self,
+        base: &str,
+        commit: Option<&str>,
+    ) -> Result<ControlState, String> {
+        let tip = self.remote_head().ok_or("Missing remote sync branch")?;
+        if tip == base {
+            return Ok(ControlState::Pending);
+        }
+        if let Some(commit) = commit {
+            if self.contains(&tip, commit)? {
+                return Ok(ControlState::Delivered(tip));
+            }
+        }
+        if self.contains(&tip, base)? {
+            Ok(ControlState::Advanced)
+        } else {
+            Err("The remote no longer contains the verified control base".into())
+        }
+    }
+
+    pub(super) fn fast_forward(&self, commit: &str) -> Result<(), String> {
+        let result = self.git(&["merge", "--quiet", "--ff-only", commit]);
+        if result.ok {
+            Ok(())
+        } else {
+            Err(result.error)
+        }
+    }
+
+    /// A signed policy must be delivered exactly as reviewed, never
+    /// rebased. Read back even after a lost push response. A later push
+    /// may already have advanced the branch beyond our commit.
+    pub(super) fn push_control(&self, base: &str, commit: &str) -> Remote {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Remote::fail("NO_REMOTE", "no git remote configured");
+        };
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        let sent = self.net(&["push", "--quiet", &remote, &refspec], &remote);
+        let fetched = self.fetch();
+        if !fetched.ok {
+            return fetched;
+        }
+        match self.control_state(base, Some(commit)) {
+            Ok(ControlState::Delivered(tip)) => Remote {
+                ok: true,
+                remote_sha: Some(tip),
+                ..Remote::default()
+            },
+            Ok(ControlState::Advanced) => Remote::fail("REMOTE_CHANGED", super::control::RETRY),
+            Ok(ControlState::Pending) if !sent.ok => Remote::fail("PUSH_REJECTED", sent.error),
+            Ok(ControlState::Pending) => {
+                Remote::fail("RECEIPT_UNVERIFIED", "Could not verify remote receipt")
+            }
+            Err(e) => Remote::fail("GIT_HISTORY_DIVERGED", e),
+        }
     }
 
     /// Commits `paths` as they are in the working tree, and removes `untrack` from the

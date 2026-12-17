@@ -186,6 +186,8 @@ and grant changes can use the unlocked owner. With autosync enabled, a
 Tailscale hint prompts a verified pull and the service polls every 30 seconds
 by default. Idle devices refresh their signed heartbeat every 15 minutes.
 A pull prompted by a hint cannot clear an undelivered push warning.
+If a peer pushes first during an access change, `REMOTE_CHANGED` means the
+human needs to pull, review and repeat the change. Preserve the sync index.
 An agent token cannot initiate a round or change sync settings.
 
 ### Without the desktop

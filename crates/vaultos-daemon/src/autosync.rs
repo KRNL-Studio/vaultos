@@ -25,8 +25,10 @@ const START_DELAY: Duration = Duration::from_millis(1500);
 const NUDGE_INTERVAL: Duration = Duration::from_secs(5);
 const RECHECK: Duration = Duration::from_secs(10);
 
-/// Network trouble is retried on the next round. Every other failure needs a human.
-const TRANSIENT: [&str; 4] = [
+/// A lost control race discards the proposal. Later rounds can sync data
+/// again, while only a human can repeat the access change.
+const TRANSIENT: [&str; 5] = [
+    "REMOTE_CHANGED",
     "REMOTE_UNREACHABLE",
     "PUSH_REJECTED",
     "RECEIPT_UNVERIFIED",
@@ -466,6 +468,11 @@ impl AutoSync {
             Err(e) if !unlocked => {
                 let _ = e;
                 s.state = "PAUSED_LOCKED".into();
+            }
+            Err(e) if pull_only && (TRANSIENT.contains(&e.code) || e.code == "COMMIT_FAILED") => {
+                // A hint cannot use up commit retries or replace a push
+                // warning. Integrity failures still halt below.
+                eprintln!("vaultosd: nudge pull failed: {}", first_line(&e.message));
             }
             Err(e) => {
                 s.state = e.code.into();

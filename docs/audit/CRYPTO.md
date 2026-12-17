@@ -195,10 +195,14 @@ See [the sync guide](../SYNC.md#limit-a-server-to-one-project).
 The local `sync-index.json` keys record hashes with HMAC-SHA256 under
 HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`). The MAC over the
 canonical unsigned index uses the separate `vaultos/v4/sync-index/mac`
-context. Heartbeat addresses are public, signed hints. The single-byte
+context. For a pending device or scope change, the live index authenticates
+the Git base and branch, the signed transition and, once prepared, the exact
+commit and candidate index MAC. The candidate index takes effect only after
+the fetched remote branch contains that commit. The old pins survive a
+competing push. Heartbeat addresses are public, signed hints. The single-byte
 UDP notification never substitutes for Git verification. See
-`crates/vaultos-sync/src/authority.rs`, `pairing.rs`, `scope.rs`, `lib.rs` and
-`nudge.rs`.
+`crates/vaultos-sync/src/authority.rs`, `pairing.rs`, `scope.rs`,
+`control.rs`, `lib.rs` and `nudge.rs`.
 
 ## Format v3 (read once, to upgrade)
 

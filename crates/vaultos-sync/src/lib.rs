@@ -5,6 +5,7 @@
 //! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
 mod authority;
+mod control;
 mod git;
 pub mod nudge;
 mod pairing;
@@ -829,7 +830,7 @@ impl Plan {
 }
 
 /// What a push wrote locally.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Wrote {
     pub written: usize,
@@ -849,6 +850,7 @@ pub struct Staged {
     failed: Option<String>,
     commit: Option<git::Commit>,
     nudges: Option<nudge::Targets>,
+    control: Option<control::Delivery>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1248,8 +1250,8 @@ impl Sync {
         excused: &BTreeSet<String>,
         version: u64,
     ) -> Result<Checked> {
-        let mut idx = self.read_index(keys)?;
-        if idx.transition.is_some() {
+        let mut idx = self.reconcile_control(keys, control::Intent::Observe)?;
+        if idx.transition.as_ref().is_some_and(|t| t.control.is_none()) {
             return Err(scope_error(
                 "Interrupted sync update. Finish with vaultos sync push",
             ));
@@ -1624,6 +1626,11 @@ impl Sync {
     pub fn push_local(&self, store: &Store) -> Result<Wrote> {
         let keys = self.keys(store)?;
         self.finish_transition(&keys)?;
+        if self.read_index(&keys)?.transition.is_some() {
+            return Err(scope_error(
+                "Deliver the pending control change with vaultos sync push",
+            ));
+        }
         self.ensure_dirs()?;
         // What a push that stopped half way was writing: this device's own output, never
         // signed. This push writes each of those again, or removes it.
@@ -1906,6 +1913,9 @@ impl Sync {
     /// Writes a push and commits it: sync's files by name, then this device's signed
     /// heartbeat. Local only; [`Sync::deliver`] sends it.
     pub fn stage_push(&self, store: &Store, message: Option<&str>) -> Result<Staged> {
+        if let Some(staged) = self.prepare_control(store, message)? {
+            return Ok(staged);
+        }
         let wrote = self.push_local(store)?;
         self.commit_push(store, message, wrote)
     }
@@ -1919,6 +1929,7 @@ impl Sync {
             failed: None,
             commit: None,
             nudges: None,
+            control: None,
             wrote,
         };
         if staged.no_git {
@@ -2063,7 +2074,10 @@ impl Sync {
         }
         let commit = staged.commit.as_ref();
         let committed = commit.is_some_and(|c| c.committed);
-        let pushed = self.git.push();
+        let pushed = match &staged.control {
+            Some(control) => control.deliver(self),
+            None => self.git.push(),
+        };
         if !pushed.ok {
             set(vec![
                 ("transport", json!("push-failed")),
@@ -2095,6 +2109,7 @@ impl Sync {
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
     pub fn push_remote(&self, store: &Store, message: Option<&str>) -> Result<Value> {
         let _held = self.try_hold()?;
+        let keys = self.keys(store)?;
         // A manual push must not stage new files for a stale audience.
         // Autosync already fetches and verifies immediately before staging.
         if self.git.is_repo() && self.git.remote_head().is_some() {
@@ -2102,6 +2117,7 @@ impl Sync {
             if !fetched.ok {
                 return Err(SyncError::new("REMOTE_UNREACHABLE", fetched.error));
             }
+            self.reconcile_control(&keys, control::Intent::Publish)?;
             if !self.git.divergence().is_ok_and(|d| d.behind == 0) {
                 return Err(SyncError::new(
                     "BEHIND_REMOTE",
@@ -2109,7 +2125,6 @@ impl Sync {
                 ));
             }
         }
-        let keys = self.keys(store)?;
         self.finish_transition(&keys)?;
         let auth = self.authority(&keys)?;
         if !auth.devices.contains_key(&keys.machine_id)
@@ -2689,6 +2704,7 @@ impl Sync {
             "repoRecords": self.sync_files("records").len(),
             "fingerprint": store.content_fingerprint()?,
             "lastPush": idx.last_push,
+            "controlPending": idx.transition.as_ref().is_some_and(|t| t.control.is_some()),
             "incoming": plan.as_ref().map(|p| json!({
                 "added": p.added.len(),
                 "updated": p.updated.len(),
@@ -2814,7 +2830,13 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
-        if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
+        if out["controlPending"] == true {
+            state(
+                &mut out,
+                "CONTROL_PENDING",
+                Some("A signed access change is awaiting delivery. Run vaultos sync push".into()),
+            );
+        } else if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
             state(
                 &mut out,
                 "ROTATION_PENDING",
@@ -2900,7 +2922,7 @@ mod tests {
         (store, sync, identity)
     }
 
-    fn set(store: &mut Store, key: &str, value: &str) {
+    pub(super) fn set(store: &mut Store, key: &str, value: &str) {
         if store.find_project("Example").ok().flatten().is_none() {
             store
                 .create_project("Example", "human")

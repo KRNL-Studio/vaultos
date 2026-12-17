@@ -227,6 +227,13 @@ that suggestion. For scripts the command accepts `--non-interactive`,
 `--code`, `--role`, repeated `--restrict PROJECT` or `--skip-restrictions`.
 Never obtain a code from the same untrusted checkout as proof of identity.
 
+Manual approval and **Trust** stage a signed change. The human checks the
+push receipt before relying on it. For `CONTROL_PENDING`, keep the private
+sync data and checkout intact and have the human retry `vaultos sync push`.
+For `REMOTE_CHANGED`, a competing push prevented delivery. The human pulls,
+reviews current access and repeats the change. Never delete the sync index
+or reset the checkout to resolve a race.
+
 The human uses `vaultos sync scope list`, `vaultos sync scope show PROJECT`
 and `vaultos sync scope set PROJECT --devices Mac,VPS`. When a project is
 opaque, an owner can use `tag:TAG`. If `pendingRotation` is nonzero, a

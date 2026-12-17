@@ -128,6 +128,12 @@ existing owner. On an owner these commands default to agent server and
 `vaultos sync push` after each step to submit the request or deliver the
 approval. Only an owner can admit someone.
 
+The owner fetches and checks the signed request again immediately before
+approval. If a project newly opens to all devices while you are deciding,
+review the projects again. The manual commands and **Trust** leave a signed
+change pending until the next push. Check for `delivered: true` before
+relying on it.
+
 ## Limit a server to one project
 
 For a server that should receive only `Work`, restrict every other project
@@ -320,6 +326,13 @@ changes since enrollment. See the [cryptographic specification](audit/CRYPTO.md#
 
 ## Stop conditions
 
+Finish the initial push and any outstanding Git commits before changing
+access. If a peer pushes first, VaultOS discards the unpublished access
+change and reports `REMOTE_CHANGED`. Run `vaultos sync pull`, review the
+current devices and projects, then repeat the change. Any restrictions
+already delivered during pairing remain in force. A normal sync can
+continue. Keep `sync-index.json` intact so rollback detection still works.
+
 A manual push refuses a stale checkout. Pull first. Git refuses automatic
 rebases across changes to the format, device history or recipients. Preserve
 both checkouts, the vault and index if histories diverge. Do not publish
@@ -340,6 +353,13 @@ The next push, pull or automatic round finishes these writes before trusting
 any of them. A bad journal MAC excuses nothing. For rotations, VaultOS stages
 encrypted bytes under `sync-rotation/` in the private data directory. An
 authenticated transition binds the old digests, replacement manifest, history
-and marker. Keep the directory and index together and retry the push, or
-retry `sync migrate` if interrupted during migration. Complete outstanding
-rotations before taking a portable backup.
+and marker.
+
+VaultOS prepares device and project access changes in a private detached Git
+checkout under `sync-control-*/`. The live branch, history pin, counters and
+merge state advance only after Git confirms the exact commit reached the
+remote. If a push stops or its response is lost, keep the private data
+directory, index and Git checkout together. Run `vaultos sync push` to
+finish a `CONTROL_PENDING` change. VaultOS checks for a previous delivery
+before retrying. If interrupted during migration, retry `sync migrate`.
+Finish outstanding access changes and rotations before a portable backup.

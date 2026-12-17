@@ -795,8 +795,10 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             let id = a.str(0, "device id")?;
             sync_call(app, move |sync, s| {
                 let removed = sync.untrust_remote(s, &id)?;
-                let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
-                let _ = s.audit("sync_untrust", &detail, HUMAN);
+                if removed["removed"] == true {
+                    let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
+                    let _ = s.audit("sync_untrust", &detail, HUMAN);
+                }
                 Ok(removed)
             })
             .await

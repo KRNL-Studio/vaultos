@@ -92,6 +92,26 @@ fn idle_polls_commit_only_changed_or_expired_heartbeats() {
         assert_eq!(peer.sync.git.head().as_ref(), Some(&head));
     }
     assert_eq!(read_json(&report, MAX_SMALL).expect("unchanged"), previous);
+    // Freshness is measured from the last signed report, not the last poll.
+    let minutes_ago = |minutes| {
+        json!(vaultos_core::model::iso(
+            time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes)
+        ))
+    };
+    let recent = minutes_ago(14);
+    a.change_heartbeat("at", recent.clone());
+    a.sync.publish_heartbeat(&a.store).expect("fresh");
+    assert_eq!(
+        read_json(&report, MAX_SMALL).expect("fresh")["beat"]["at"],
+        recent
+    );
+    let expired = minutes_ago(16);
+    a.change_heartbeat("at", expired.clone());
+    a.sync.publish_heartbeat(&a.store).expect("expired");
+    assert_ne!(
+        read_json(&report, MAX_SMALL).expect("refreshed")["beat"]["at"],
+        expired
+    );
     // Simulate a previous signed report that advertised a now-lost address.
     a.change_heartbeat("nudge", json!("100.64.1.2:41739"));
     a.sync.publish_heartbeat(&a.store).expect("address changed");
@@ -128,4 +148,416 @@ fn idle_polls_commit_only_changed_or_expired_heartbeats() {
     assert!(b.sync.peer_problems(&b.store).is_empty());
     assert_eq!(b.push()["committed"], false);
     assert_eq!(a.push()["committed"], false);
+}
+
+impl Peer {
+    fn index(&self) -> Index {
+        self.sync
+            .read_index(&self.sync.keys(&self.store).expect("keys"))
+            .expect("authenticated index")
+    }
+
+    fn pins(&self) -> Value {
+        let mut idx = self.index();
+        idx.transition = None;
+        idx.mac = None;
+        json!(idx)
+    }
+
+    fn commit_heartbeat(&self) {
+        self.change_heartbeat("at", json!(now_iso()));
+        let committed = self
+            .sync
+            .git
+            .commit_paths(&[self.heartbeat()], "peer heartbeat", &[]);
+        assert!(committed.ok && committed.committed, "{committed:?}");
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(self.sync.repo())
+            .status()
+            .expect("git");
+        assert!(status.success(), "{args:?}");
+    }
+
+    fn restart(&mut self) {
+        let repo = self.sync.repo().to_owned();
+        self.sync = Sync::new(self.store.data_dir(), &repo);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Pair,
+    Approve,
+    Scope,
+    Role,
+    Remove,
+}
+
+impl Action {
+    fn run(self, owner: &mut Peer, target: &Peer) -> Result<Value> {
+        match self {
+            Action::Pair | Action::Approve => {
+                let before = owner.pins();
+                if matches!(self, Action::Pair) {
+                    let reviewed = owner.sync.scope_list(&owner.store)?["projects"]
+                        .as_array()
+                        .expect("projects")
+                        .iter()
+                        .map(|p| str_of(p, "tag").to_owned())
+                        .collect::<Vec<_>>();
+                    owner.sync.pair_server(
+                        &mut owner.store,
+                        &target.id,
+                        &target.code,
+                        &reviewed,
+                        &[],
+                    )?;
+                } else {
+                    owner
+                        .sync
+                        .approve(&mut owner.store, &target.id, &target.code)?;
+                }
+                assert_eq!(owner.pins(), before, "staged approval advanced the pins");
+                assert!(owner.index().transition.is_some());
+                owner.sync.push_remote(&owner.store, None)
+            }
+            Action::Scope => owner
+                .sync
+                .scope_set(&mut owner.store, "Example", &["Owner".into()]),
+            Action::Role => owner
+                .sync
+                .set_role(&mut owner.store, &target.id, Role::Owner),
+            Action::Remove => {
+                Ok(owner.sync.untrust_remote(&mut owner.store, &target.id)?["push"].take())
+            }
+        }
+    }
+}
+
+fn race(action: Action) {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "EXAMPLE", "synthetic-only");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+    let mut joining = None;
+    if matches!(action, Action::Pair | Action::Approve) {
+        let mut request = Peer::new(root.path(), "Joining");
+        request.request(&owner);
+        owner.pull();
+        peer.pull();
+        joining = Some(request);
+    }
+    let target = joining.as_ref().unwrap_or(&peer);
+    let base = owner.sync.git.head();
+    let pins = owner.pins();
+    // Git calls the receive program only after the owner has finished
+    // signing and committing. Publish the peer's real signed heartbeat
+    // immediately before the bare repository advertises its new tip.
+    peer.commit_heartbeat();
+    let script = owner.sync.repo().join("competing-push.sh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+git -C ../checkout-Peer push --quiet origin HEAD:main
+exec git-receive-pack "$@"
+"#,
+    )
+    .expect("write synthetic transport");
+    owner.git(&[
+        "config",
+        "remote.origin.receivepack",
+        "sh ./competing-push.sh",
+    ]);
+    let lost = action.run(&mut owner, target).expect("delivery receipt");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert_eq!(lost["delivered"], false, "{action:?} {lost}");
+    assert_eq!(lost["code"], "REMOTE_CHANGED", "{action:?} {lost}");
+    assert!(str_of(&lost, "error").contains("run the change again"));
+    assert_eq!(owner.sync.git.remote_head(), peer.sync.git.head());
+    assert_eq!(owner.sync.git.head(), base, "live branch unchanged");
+    assert_eq!(
+        owner.pins(),
+        pins,
+        "all old pins and merge baselines survive"
+    );
+    assert!(owner.index().transition.is_none());
+    assert!(script.is_file(), "an unrelated local file must survive");
+    assert!(owner.sync.unsent().expect("clean checkout").is_empty());
+    owner.pull();
+    owner.push();
+    let retried = action.run(&mut owner, target).expect("retry");
+    assert_eq!(retried["delivered"], true, "{action:?} {retried}");
+    assert!(owner.index().transition.is_none());
+    let auth = owner.sync.read_history().expect("verified history");
+    assert_eq!(owner.index().authority.as_deref(), Some(auth.head()));
+    match action {
+        Action::Pair | Action::Approve => {
+            assert_eq!(auth.devices[&target.id].role, Role::AgentServer)
+        }
+        Action::Scope => {
+            let scope = owner
+                .sync
+                .scope_show(&owner.store, "Example")
+                .expect("scope");
+            assert_eq!(scope["devices"], json!([owner.id]));
+        }
+        Action::Role => assert_eq!(auth.devices[&target.id].role, Role::Owner),
+        Action::Remove => {
+            assert!(auth.removed.contains_key(&target.id));
+            assert!(owner.index().confirmed.contains(&target.id));
+        }
+    }
+}
+
+#[test]
+fn guided_pair_recovers_from_a_competing_heartbeat() {
+    race(Action::Pair);
+}
+#[test]
+fn approval_recovers_from_a_competing_heartbeat() {
+    race(Action::Approve);
+}
+#[test]
+fn scope_rotation_recovers_from_a_competing_heartbeat() {
+    race(Action::Scope);
+}
+#[test]
+fn role_change_recovers_from_a_competing_heartbeat() {
+    race(Action::Role);
+}
+#[test]
+fn removal_recovers_from_a_competing_heartbeat() {
+    race(Action::Remove);
+}
+
+#[test]
+fn approval_fetches_again_after_review_and_discards_a_stale_uncommitted_change() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+    let reviewed = owner.sync.scope_list(&owner.store).expect("review");
+    assert_eq!(reviewed["projects"], json!([]));
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    owner
+        .sync
+        .pair_server(&mut owner.store, &joining.id, &joining.code, &[], &[])
+        .expect("fresh approval");
+    assert_eq!(
+        owner.sync.git.head(),
+        peer.sync.git.head(),
+        "refetched before signing"
+    );
+    let pins = owner.pins();
+    assert_eq!(
+        owner
+            .sync
+            .status_remote(&mut owner.store)
+            .expect("pending status")["state"],
+        "CONTROL_PENDING"
+    );
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    owner.restart();
+    // A pull-only nudge between Trust and Push must not consume the
+    // pending change or let the next Push claim it reached the remote.
+    owner.pull();
+    assert!(owner.index().transition.is_some());
+    let error = owner
+        .sync
+        .push_remote(&owner.store, None)
+        .expect_err("stale approval");
+    assert_eq!(error.code, "REMOTE_CHANGED");
+    assert_eq!(owner.pins(), pins);
+    assert!(owner.index().transition.is_none());
+    owner.pull();
+    owner.push();
+    let out = Action::Approve.run(&mut owner, &joining).expect("retry");
+    assert_eq!(out["delivered"], true);
+}
+
+#[test]
+fn an_open_project_created_during_the_pairing_prompt_requires_another_review() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+    assert_eq!(
+        owner.sync.scope_list(&owner.store).expect("review")["projects"],
+        json!([])
+    );
+    tests::set(&mut peer.store, "EXAMPLE", "synthetic-only");
+    peer.push();
+    let error = owner
+        .sync
+        .pair_server(&mut owner.store, &joining.id, &joining.code, &[], &[])
+        .expect_err("the reviewed audience grew");
+    assert!(error.message.contains("Review the projects again"));
+    assert!(!owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining.id));
+    assert!(owner.index().transition.is_none());
+    owner.pull();
+    assert_eq!(
+        Action::Pair
+            .run(&mut owner, &joining)
+            .expect("review again")["delivered"],
+        true
+    );
+}
+
+#[test]
+fn an_interrupted_trust_losing_to_a_heartbeat_keeps_the_vault_edit_and_old_pins() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    let identity = joining.sync.identity(&joining.store).expect("request");
+    owner
+        .sync
+        .trust(
+            &mut owner.store,
+            &identity,
+            &joining.code,
+            Role::AgentServer,
+        )
+        .expect("trust signed request");
+    let pins = owner.pins();
+    tests::set(&mut owner.store, "WAITING", "synthetic-only");
+    let staged = owner
+        .sync
+        .stage_push(&owner.store, None)
+        .expect("committed");
+    assert_eq!(staged.wrote.written, 1);
+    assert_eq!(owner.pins(), pins);
+    drop(staged);
+    peer.pull();
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    owner.restart();
+    let error = owner
+        .sync
+        .push_remote(&owner.store, None)
+        .expect_err("lost race");
+    assert_eq!(error.code, "REMOTE_CHANGED");
+    assert_eq!(owner.pins(), pins);
+    assert!(owner.index().transition.is_none());
+    owner.pull();
+    assert_eq!(owner.push()["written"], 1);
+    assert!(!owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining.id));
+    owner
+        .sync
+        .trust(
+            &mut owner.store,
+            &identity,
+            &joining.code,
+            Role::AgentServer,
+        )
+        .expect("retry");
+    owner.push();
+    joining.pull();
+    assert!(joining
+        .store
+        .find_item("Example", "WAITING")
+        .expect("item")
+        .is_some());
+}
+
+#[test]
+fn a_committed_control_can_resume_or_recognize_delivery_after_an_interruption() {
+    for delivered in [false, true] {
+        let root = tempfile::tempdir().expect("temporary home");
+        let (mut owner, mut peer) = pair(root.path());
+        let mut joining = Peer::new(root.path(), "Joining");
+        joining.request(&owner);
+        owner
+            .sync
+            .approve(&mut owner.store, &joining.id, &joining.code)
+            .expect("approve without an earlier fetch");
+        let pins = owner.pins();
+        let base = owner.sync.git.head().expect("base");
+        let staged = owner.sync.stage_push(&owner.store, None).expect("commit");
+        let commit = staged
+            .commit
+            .as_ref()
+            .and_then(|c| c.sha.clone())
+            .expect("tip");
+        assert_eq!(owner.pins(), pins);
+        assert_eq!(owner.sync.git.head().as_ref(), Some(&base));
+        if delivered {
+            // Stop after Git accepted the commit but before the index advanced.
+            assert!(owner.sync.git.push_control(&base, &commit).ok);
+            peer.pull();
+            peer.commit_heartbeat();
+            assert!(peer.sync.git.push().ok);
+        }
+        drop(staged);
+        owner.restart();
+        if delivered {
+            owner.pull();
+            assert_eq!(owner.sync.git.head(), peer.sync.git.head());
+        } else {
+            let out = owner.push();
+            assert_eq!(out["sourceCommit"], commit);
+        }
+        assert!(owner.index().transition.is_none());
+        assert_ne!(owner.pins(), pins);
+        joining.pull();
+        owner.pull();
+        owner.push();
+    }
+}
+
+#[test]
+fn a_pending_approval_preserves_local_changes_and_a_delivered_one_rejects_rollback() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, _) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("approve");
+    let base = owner.sync.git.head().expect("base");
+    let pins = owner.pins();
+    let staged = owner.sync.stage_push(&owner.store, None).expect("commit");
+    owner.change_heartbeat("at", json!("2000-01-01T00:00:00.000Z"));
+    let blocked = owner.sync.deliver(&staged);
+    assert_eq!(blocked["code"], "LOCAL_SYNC_REPO_DIRTY");
+    assert_eq!(owner.sync.git.remote_head(), Some(base.clone()));
+    assert_eq!(
+        owner.sync.unsent().expect("local edit"),
+        [owner.heartbeat()]
+    );
+    assert_eq!(owner.pins(), pins);
+    owner.git(&["restore", "--", &owner.heartbeat()]);
+    owner.restart();
+    owner.push();
+    let delivered = owner.pins();
+    assert_ne!(delivered, pins);
+    owner.git(&["restore", "--source", &base, "--", AUTHORITY]);
+    let refused = owner.sync.devices(&owner.store).expect_err("rollback");
+    assert_eq!(refused.code, "SIGNATURE_INVALID");
+    assert!(refused.message.contains("ROLLBACK"));
+    assert_eq!(owner.pins(), delivered);
 }
