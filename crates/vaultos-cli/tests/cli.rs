@@ -729,13 +729,21 @@ fn generates_imports_other_managers_and_prints_one_time_codes() {
     assert_eq!(pin.code, 0, "{}", pin.stderr);
     let pin = pin.stdout.trim();
     assert!(pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit()));
+    // Some EFF words contain the separator. Check that the phrase can be
+    // parsed as exactly four dictionary entries without printing the result.
+    fn has_words(text: &str, count: usize) -> bool {
+        let list = vaultos_core::generator::words();
+        if count == 1 {
+            return list.contains(&text);
+        }
+        text.match_indices('-')
+            .any(|(i, _)| list.contains(&&text[..i]) && has_words(&text[i + 1..], count - 1))
+    }
+    assert!(has_words("drop-down-felt-tip-t-shirt-yo-yo", 4));
+    assert!(!has_words("abacus-abacus-abacus-abacus-abacus", 4));
     let words = env.human(&["generate", "--words", "4"], "");
-    assert_eq!(
-        words.stdout.trim().split('-').count(),
-        4,
-        "{}",
-        words.stderr
-    );
+    assert_eq!(words.code, 0, "{}", words.stderr);
+    assert!(has_words(words.stdout.trim(), 4));
     assert_eq!(env.human(&["generate", "--length", "4"], "").code, 1);
 
     let file = env.work.join("export.csv");
