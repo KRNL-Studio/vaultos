@@ -564,7 +564,7 @@ fn autosync_keeps_a_discarded_removal_visible_across_successful_rounds() {
     assert_eq!(status["state"], "CONTROL_DISCARDED", "{status}");
     assert_eq!(status["discardedChanges"][0]["id"], peer_id);
     drop(running);
-    let mut reopened = Store::new(&owner_home.join("data")).expect("reopen");
+    let mut reopened = Store::new(owner_home.join("data")).expect("reopen");
     reopened
         .unlock(&SecretString::new(PASSWORD), None)
         .expect("unlock");
