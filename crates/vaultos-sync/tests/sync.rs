@@ -209,7 +209,8 @@ fn refuses_recipient_injection_bad_signatures_tampered_files_and_rollback() {
 
     let recipients = repo.join("recipients.txt");
     let original = std::fs::read(&recipients).unwrap();
-    let stranger = age::x25519::Identity::generate().to_public().to_string();
+    // A valid recipient that belongs to no device: the example key in the age README.
+    let stranger = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
     std::fs::write(
         &recipients,
         [original.clone(), format!("{stranger}\n").into_bytes()].concat(),

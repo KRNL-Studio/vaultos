@@ -42,7 +42,7 @@ impl Peer {
         )
     }
 
-    fn age(&self) -> age::x25519::Identity {
+    fn age(&self) -> classic::Identity {
         self.sync.keys(&self.store).expect("test keys").age
     }
 
@@ -468,7 +468,7 @@ fn fill_window(server: &mut Peer, size: usize) -> usize {
         .filter(|d| d.role == Role::Owner)
         .map(|d| {
             d.age_public_key
-                .parse::<age::x25519::Recipient>()
+                .parse::<classic::Recipient>()
                 .expect("owner key")
         })
         .collect();

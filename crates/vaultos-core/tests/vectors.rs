@@ -55,7 +55,7 @@ fn format_v4_known_answers() {
     let nonce = run(0x40, 24);
     let ciphertext = XChaCha20Poly1305::new(vault_key.expose().into())
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::try_from(nonce.as_slice()).unwrap(),
             Payload {
                 msg: PLAINTEXT.as_bytes(),
                 aad: &aad,

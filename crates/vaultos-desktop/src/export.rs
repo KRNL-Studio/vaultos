@@ -6,7 +6,7 @@
 use crate::app::{blocking, App};
 use crate::settings;
 use aes::cipher::block_padding::{NoPadding, Pkcs7};
-use aes::cipher::{BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
+use aes::cipher::{BlockCipherEncrypt, BlockModeEncrypt, KeyInit, KeyIvInit};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::io::Write;
@@ -421,9 +421,12 @@ fn hash(password: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
             k1.extend_from_slice(&k);
             k1.extend_from_slice(udata);
         }
+        let (Some(key), Some(iv)) = (k.first_chunk::<16>(), k[16..].first_chunk::<16>()) else {
+            unreachable!("every digest has at least 32 bytes");
+        };
         let e = Zeroizing::new(
-            cbc::Encryptor::<aes::Aes128>::new(k[..16].into(), k[16..32].into())
-                .encrypt_padded_vec_mut::<NoPadding>(&k1),
+            cbc::Encryptor::<aes::Aes128>::new(key.into(), iv.into())
+                .encrypt_padded_vec::<NoPadding>(&k1),
         );
         let m = e[..16].iter().map(|b| u32::from(*b)).sum::<u32>() % 3;
         k = Zeroizing::new(match m {
@@ -443,7 +446,7 @@ fn hash(password: &[u8], salt: &[u8], udata: &[u8]) -> [u8; 32] {
 
 fn wrap_key(key: &[u8; 32], file_key: &[u8; 32]) -> Vec<u8> {
     cbc::Encryptor::<aes::Aes256>::new(key.into(), &[0u8; 16].into())
-        .encrypt_padded_vec_mut::<NoPadding>(file_key)
+        .encrypt_padded_vec::<NoPadding>(file_key)
 }
 
 struct Encryption {
@@ -472,7 +475,7 @@ fn encryption(password: &str) -> Encryption {
     perms[4..8].copy_from_slice(&[0xff; 4]);
     perms[8..12].copy_from_slice(b"Tadb");
     perms[12..].copy_from_slice(&random::<4>());
-    let mut block = aes::cipher::generic_array::GenericArray::from(perms);
+    let mut block = aes::Block::from(perms);
     aes::Aes256::new((&*file_key).into()).encrypt_block(&mut block);
     let hexs = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let dict = format!(
@@ -488,7 +491,7 @@ fn seal(key: &[u8; 32], data: &[u8]) -> Vec<u8> {
     let mut out = iv.to_vec();
     out.extend(
         cbc::Encryptor::<aes::Aes256>::new(key.into(), &iv.into())
-            .encrypt_padded_vec_mut::<Pkcs7>(data),
+            .encrypt_padded_vec::<Pkcs7>(data),
     );
     out
 }

@@ -40,7 +40,7 @@ impl Device {
             || validate::text(&self.label, "machine label", 100, false).is_err()
             || !self
                 .age_public_key
-                .parse::<age::x25519::Recipient>()
+                .parse::<classic::Recipient>()
                 .is_ok_and(|k| k.to_string() == self.age_public_key)
             || !unb64_array::<32>(&self.signing_public_key, "key")
                 .is_ok_and(|k| b64(&k) == self.signing_public_key)

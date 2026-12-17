@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Updated the encryption libraries: `age` 0.13, `chacha20poly1305` 0.11, and `aes` 0.9 with `cbc` 0.2 for the encrypted PDF export. Vaults, sync files and device keys keep their formats, so devices on preview.6 and later can sync with each other.
+
 ## 0.3.0-preview.6 (2026-12-18)
 
 - **Needs your review** brings agent access requests and pending keys together. Agent edits now need fresh injection approval, including edits to delegated keys. Confirm one batch in the desktop or use `vaultos pending approve ID...` and `vaultos pending decline ID...`. Version IDs replace project and key arguments. Changed keys are skipped and reported.

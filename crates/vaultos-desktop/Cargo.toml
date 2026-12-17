@@ -27,11 +27,11 @@ vaultos-core = { path = "../vaultos-core" }
 vaultos-client = { path = "../vaultos-client" }
 vaultos-daemon = { path = "../vaultos-daemon" }
 vaultos-sync = { path = "../vaultos-sync" }
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tauri = { version = "2.11", features = ["custom-protocol", "tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2.3"
