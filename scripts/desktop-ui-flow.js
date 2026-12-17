@@ -86,10 +86,15 @@
         await text("Laptop");
         const groups = [...document.querySelectorAll(".review-project")].map(e => e.textContent);
         assert(groups.join() === "Tools,Work", "keys grouped by project");
+        const controls = [...document.querySelectorAll(".review-center .navrow button:first-child")];
+        const sections = controls.map(b => document.getElementById(b.getAttribute("aria-describedby"))?.textContent);
+        assert(sections.join() === "Keys for .env,Agent access requests", "selection controls identify their own group");
         assert(!document.body.textContent.includes("synthetic-waiting"), "the review conceals values");
         const reveal = await query(".review-key .review-reveal");
+        reveal.focus();
         reveal.click();
         await until(() => document.querySelector(".review-value")?.textContent.includes("synthetic-waiting"), "requested reveal");
+        assert(document.activeElement === reveal && reveal.getAttribute("aria-expanded") === "true", "keyboard focus stays on Hide");
         reveal.click();
         assert(!document.body.textContent.includes("synthetic-waiting"), "Hide clears the value");
         await click("Select all");

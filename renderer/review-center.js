@@ -76,6 +76,7 @@ function reviewReveal(parent, label, request) {
     hide();
     button.onclick = async () => {
         if (!value.hidden) return hide();
+        const hadFocus = document.activeElement === button;
         button.disabled = true;
         error.textContent = "";
         try {
@@ -95,6 +96,7 @@ function reviewReveal(parent, label, request) {
             error.textContent = cleanError(e);
         } finally {
             button.disabled = false;
+            if (hadFocus && button.isConnected && document.activeElement === document.body) button.focus({ preventScroll: true });
         }
     };
     parent.append(button, value, error);
@@ -123,6 +125,14 @@ async function renderReviewCenter() {
             const target = el('<div class="access-reviews"></div>');
             scroll.appendChild(target);
             section.render(target, data[i]);
+            // The same action names occur in more than one section. Include
+            // the heading when a screen reader jumps straight to a button.
+            const title = target.querySelector(".card-title");
+            if (title) {
+                title.id ||= "review-group-" + ++fieldIds;
+                title.closest("section").setAttribute("aria-labelledby", title.id);
+                for (const button of target.querySelectorAll(".navrow button")) button.setAttribute("aria-describedby", title.id);
+            }
         });
     } catch (e) {
         status.className = "err";
@@ -133,7 +143,7 @@ async function renderReviewCenter() {
 function renderKeyReviews(target, keys) {
     if (!keys.length) return;
     const body = panel(target, "Keys for .env", { tag: String(keys.length) });
-    body.appendChild(el('<p class="note">Only approved versions can go into .env. Declining restores an earlier approved version when available. Otherwise the key goes to Trash.</p>'));
+    body.appendChild(el('<p class="note">Approved keys can be used in .env files and by commands with project access. Declining restores an earlier approved version when available. Otherwise the key goes to Trash.</p>'));
     let project;
     const rows = keys.map(key => {
         if (project !== key.projectId) {
