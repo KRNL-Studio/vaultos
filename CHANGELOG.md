@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Updated the encryption libraries: `age` 0.13, `chacha20poly1305` 0.11, and `aes` 0.9 with `cbc` 0.2 for the encrypted PDF export. Vaults, sync files and device keys keep their formats, so devices on preview.6 and later can sync with each other.
+- Sync now waits about a second for a finishing Git command before it reports that Git may still be updating the checkout.
 
 ## 0.3.0-preview.6 (2026-12-18)
 

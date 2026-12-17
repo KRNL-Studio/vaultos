@@ -866,20 +866,33 @@ fn ordinary_typeahead_is_retained_and_a_stray_key_cannot_replace_a_hidden_value(
 
 #[test]
 fn delayed_unmarked_paste_is_drained_without_echo_or_a_partial_commit() {
-    let env = Env::with_vault();
-    let mut tty = session(&env, &[]);
-    tty.until(PROMPT);
-    tty.line("add Paste SECRET");
-    tty.until("Value: ");
-    for i in 0..25 {
-        tty.line(&format!("{NEW}-{i}"));
-        std::thread::sleep(std::time::Duration::from_millis(160));
+    // The CLI hides a paste until input pauses for 300 ms. If a busy machine
+    // stalls this sender for that long, it is no longer one paste: start over.
+    for _ in 0..10 {
+        let env = Env::with_vault();
+        let mut tty = session(&env, &[]);
+        tty.until(PROMPT);
+        tty.line("add Paste SECRET");
+        tty.until("Value: ");
+        let mut longest = std::time::Duration::ZERO;
+        let mut sent = std::time::Instant::now();
+        for i in 0..25 {
+            tty.line(&format!("{NEW}-{i}"));
+            longest = longest.max(sent.elapsed());
+            sent = std::time::Instant::now();
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+        if longest > std::time::Duration::from_millis(250) {
+            continue;
+        }
+        tty.until("Multiple input lines discarded");
+        tty.until(PROMPT);
+        tty.line("exit");
+        assert!(!tty.finish(0).contains(NEW));
+        assert_ne!(env.admin(&["project", "show", "Paste"]).code, 0);
+        return;
     }
-    tty.until("Multiple input lines discarded");
-    tty.until(PROMPT);
-    tty.line("exit");
-    assert!(!tty.finish(0).contains(NEW));
-    assert_ne!(env.admin(&["project", "show", "Paste"]).code, 0);
+    panic!("this machine is too busy to send a paste without long pauses");
 }
 
 #[test]
