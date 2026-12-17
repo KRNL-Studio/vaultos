@@ -749,11 +749,9 @@ fn viewing_or_refusing_a_pull_never_turns_a_conflict_into_a_push() {
             .expect_err("must review");
         assert_eq!((refused.code, refused.conflicts), ("CONFLICTS_PENDING", 1));
         // The autosync staging API must also check at the point of writing.
-        let refusal = a
-            .sync
-            .stage_push(&a.store, None)
-            .err()
-            .expect("cannot stage");
+        let Err(refusal) = a.sync.stage_push(&a.store, None) else {
+            panic!("autosync staged an unresolved edit");
+        };
         assert_eq!(refusal.code, "CONFLICTS_PENDING");
         assert_eq!(a.store.change_count(), saves);
         assert_eq!(a.index().last_push.expect("counter").counter, counter);

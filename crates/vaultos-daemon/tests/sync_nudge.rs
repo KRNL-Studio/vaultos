@@ -220,7 +220,7 @@ fn autosync_halts_after_viewing_a_conflict_until_the_owner_decides() {
     sa.pull_remote(&mut a, false).expect("check peer");
     let value = |store: &mut Store| store.reveal("Example", "KEY", "human").expect("read").value;
     assert!(value(&mut a).expose() == "primary edit");
-    let mut b = Store::new(&server.join("data")).expect("store");
+    let mut b = Store::new(server.join("data")).expect("store");
     b.unlock(&SecretString::new(PASSWORD), None)
         .expect("unlock");
     assert!(value(&mut b).expose() == "server edit");
