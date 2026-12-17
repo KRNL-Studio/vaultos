@@ -153,6 +153,30 @@ fn a_bad_suffix_never_becomes_a_visible_or_signed_row() {
 }
 
 #[test]
+fn an_unlocked_writer_does_not_hide_the_loss_of_the_entire_log() {
+    let dir = tempfile::tempdir().expect("root");
+    let mut s = vault(dir.path());
+    s.audit("reveal", "App/FIRST", "human").expect("first");
+    let log = dir.path().join(audit::FILE);
+    let good = std::fs::read(&log).expect("read");
+    std::fs::remove_file(&log).expect("remove");
+    for missing in [true, false] {
+        if !missing {
+            std::fs::write(&log, b"").expect("truncate");
+        }
+        assert!(s.audit("reveal", "App/SECOND", "human").is_err());
+        let problem = s
+            .visit_activity(|_, _| panic!("a replacement chain was accepted"))
+            .expect("check")
+            .expect("lost log");
+        assert_eq!(problem.from, 1);
+    }
+    std::fs::write(log, good).expect("restore");
+    s.audit("reveal", "App/SECOND", "human").expect("resume");
+    assert_eq!(events(&s).len(), 2);
+}
+
+#[test]
 fn a_large_action_preserves_all_names_and_splits_the_wire_at_both_limits() {
     let dir = tempfile::tempdir().expect("root");
     let mut store = vault(dir.path());

@@ -161,7 +161,9 @@ fn append_locked(
     let path = dir.join(FILE);
     regular_file(&path, true, MAX_LOG_BYTES)?;
     let mut opts = OpenOptions::new();
-    opts.read(true).append(true).create(true);
+    // Only an initial append or an explicit reset may create a new chain.
+    // Never let an append hide the disappearance of a known log.
+    opts.read(true).append(true).create(head.is_none());
     #[cfg(unix)]
     opts.mode(0o600);
     let mut f = opts
@@ -169,7 +171,7 @@ fn append_locked(
         .map_err(Error::io("cannot open the audit log"))?;
     let on_disk = tail(&mut f, vault_id, &public_key(seed))?;
     let after = match (&on_disk, head) {
-        (Some(d), Some(h)) if d.seq < h.seq => {
+        (disk, Some(h)) if disk.as_ref().map_or(0, |d| d.seq) < h.seq => {
             return Err(Error::Audit(
                 "the log is shorter than this vault last saw".into(),
             ))
