@@ -582,7 +582,29 @@ fn an_old_prepared_index_must_cover_each_live_pin_even_without_a_lost_race_marke
     // one pin. Each case must fail even though Git confirms the exact commit.
     let keys = owner.sync.keys(&owner.store).expect("keys");
     let original = owner.index();
-    for pin in ["history", "counter", "hash", "missing", "scope"] {
+    let staged_head = original
+        .transition
+        .as_ref()
+        .expect("transition")
+        .control_history()
+        .expect("staged history")
+        .head()
+        .to_owned();
+    let prev_head = owner
+        .sync
+        .read_history()
+        .expect("live history")
+        .head()
+        .to_owned();
+    for pin in [
+        "history",
+        "counter",
+        "hash",
+        "missing",
+        "scope",
+        "abandoned",
+        "abandoned_replay",
+    ] {
         let mut live = original.clone();
         let seen = live.seen_manifests.get_mut(&peer.id).expect("peer");
         match pin {
@@ -600,6 +622,14 @@ fn an_old_prepared_index_must_cover_each_live_pin_even_without_a_lost_race_marke
                     scope::Devices::Only(BTreeSet::from([owner.id.clone()])),
                 )
                 .expect("scope"),
+            "abandoned" => live.abandoned_heads.push(control::AbandonedHead {
+                head: "e".repeat(64),
+                previous: prev_head.clone(),
+            }),
+            "abandoned_replay" => live.abandoned_heads.push(control::AbandonedHead {
+                head: staged_head.clone(),
+                previous: prev_head.clone(),
+            }),
             _ => unreachable!(),
         }
         owner.sync.write_index(&keys, &mut live).expect("pin");
@@ -933,11 +963,18 @@ fn cancel_control_abandons_undelivered_change_cleans_stale_worktree_and_refuses_
     let commit = str_of(&pending, "sourceCommit");
     owner.git(&["config", "--unset", "remote.origin.receivepack"]);
     assert!(owner.sync.git.push_control(&base, commit).ok);
-    let err = owner
+    let already = owner
         .sync
         .cancel_control(&mut owner.store)
-        .expect_err("already delivered");
-    assert!(err.message.contains("already delivered"), "{err}");
+        .expect("truthful delivered report");
+    assert_eq!(already["canceled"], false, "{already}");
+    assert_eq!(already["cancelPending"], false, "{already}");
+    assert_eq!(already["delivered"], true, "{already}");
+    assert_eq!(already["deliveredOnRemote"], true, "{already}");
+    assert!(
+        str_of(&already, "error").contains("already delivered"),
+        "{already}"
+    );
     assert!(owner.index().transition.is_none());
     assert_eq!(
         owner.sync.read_history().expect("history").devices[&peer.id].role,
@@ -947,4 +984,973 @@ fn cancel_control_abandons_undelivered_change_cleans_stale_worktree_and_refuses_
         .audit_actions()
         .iter()
         .any(|(a, d)| a == "sync_role" && d.contains(&peer.id)));
+}
+
+#[test]
+fn refuses_symlinked_staging_checkout_or_folder_without_touching_target_worktree() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, _) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Create an unrelated worktree with an uncommitted file that must survive.
+    let victim = root.path().join("victim-worktree");
+    let base = owner.sync.git.head().expect("base");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        victim.to_str().expect("victim path"),
+        &base,
+    ]);
+    let precious = victim.join("precious.txt");
+    std::fs::write(&precious, b"keep-uncommitted-work").expect("uncommitted file");
+    let victim_admin = owner.sync.repo().join(".git/worktrees/victim-worktree");
+    assert!(victim_admin.is_dir());
+
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+
+    // 1. Symlink at sync-control-*/checkout pointing to the victim worktree.
+    std::fs::create_dir(&stage_dir).expect("stage dir");
+    std::os::unix::fs::symlink(&victim, &stage_checkout).expect("symlink checkout");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked checkout on cancel");
+    assert!(err.message.contains("symlink"), "{err}");
+    let err = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("refuse symlinked checkout on push");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir(), "victim worktree stays registered");
+
+    // 2. Symlink at sync-control-*/checkout/.git pointing to victim/.git.
+    std::fs::remove_file(&stage_checkout).expect("remove checkout link");
+    std::fs::create_dir(&stage_checkout).expect("real checkout dir");
+    std::os::unix::fs::symlink(victim.join(".git"), stage_checkout.join(".git"))
+        .expect("symlink .git");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked .git");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+
+    // 3. Symlink at sync-control-* itself pointing to the victim worktree.
+    std::fs::remove_dir_all(&stage_dir).expect("clean stage dir");
+    std::os::unix::fs::symlink(&victim, &stage_dir).expect("symlink stage dir");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked stage dir");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+
+    // 4. Outside path passed directly to remove_stage is also refused.
+    let err = owner
+        .sync
+        .remove_stage(&victim)
+        .expect_err("refuse outside path");
+    assert!(
+        err.message.contains("outside VaultOS sync staging"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+}
+
+#[test]
+fn refuses_canceling_a_prepared_change_while_remote_is_unreachable() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    let remote_url = root
+        .path()
+        .join("remote.git")
+        .to_str()
+        .expect("remote")
+        .to_owned();
+    let missing_url = root
+        .path()
+        .join("unreachable.git")
+        .to_str()
+        .expect("missing")
+        .to_owned();
+
+    // Unprepared approval (never committed/pushed) can still be canceled while offline.
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    owner.git(&["remote", "set-url", "origin", &missing_url]);
+    let unprepared = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("unprepared cancel offline");
+    assert_eq!(unprepared["canceled"], true);
+    assert_eq!(unprepared["remoteChecked"], false);
+
+    // A prepared removal (committed for pushing) cannot be canceled while offline.
+    let offline = owner
+        .sync
+        .untrust_remote(&mut owner.store, &peer.id)
+        .expect("offline removal");
+    assert_eq!(offline["pending"], true);
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("must refuse offline cancel of prepared change");
+    assert_eq!(err.code, "REMOTE_UNREACHABLE");
+    assert!(
+        err.message
+            .contains("Cannot cancel a prepared access change while the remote is unreachable"),
+        "{err}"
+    );
+    assert!(owner.index().control_pending());
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&peer.id)));
+
+    // Once reconnected, cancel checks the remote and proceeds.
+    owner.git(&["remote", "set-url", "origin", &remote_url]);
+    let canceled = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel after reconnect");
+    assert_eq!(canceled["canceled"], true);
+    assert_eq!(canceled["remoteChecked"], true);
+}
+
+fn git_out(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Host",
+            "-c",
+            "user.email=host@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// Simulate a malicious Git host grafting withheld files onto the current tip
+/// of `main` in the bare remote repository.
+fn host_splice_onto_main(root: &Path, files: &[(&str, &[u8])], message: &str) {
+    let scratch = root.join(format!("host-splice-{}", hex(&random_array::<4>())));
+    let remote = root.join("remote.git");
+    let remote_str = remote.to_str().expect("remote path");
+    let scratch_str = scratch.to_str().expect("scratch path");
+    git_out(root, &["clone", "--quiet", remote_str, scratch_str]);
+    for (rel, bytes) in files {
+        let dest = scratch.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(&dest, bytes).expect("write spliced file");
+    }
+    git_out(&scratch, &["add", "-A"]);
+    git_out(&scratch, &["commit", "--quiet", "-m", message]);
+    git_out(&scratch, &["push", "--quiet", "origin", "HEAD:main"]);
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+fn competing_heartbeat_script(owner: &Peer, peer: &Peer) {
+    peer.commit_heartbeat();
+    let script = owner.sync.repo().join("competing-push.sh");
+    std::fs::write(
+        &script,
+        r#"set -eu
+git -C ../checkout-Peer push --quiet origin HEAD:main
+exec git-receive-pack "$@"
+"#,
+    )
+    .expect("write competing push hook");
+    owner.git(&[
+        "config",
+        "remote.origin.receivepack",
+        "sh ./competing-push.sh",
+    ]);
+}
+
+#[test]
+fn canceled_approval_publishes_void_and_blocks_withheld_replay_on_owner_and_peer() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "BASE", "synthetic-base");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    // 1. Owner approves Joining and pushes; malicious host keeps the prepared
+    //    commit's membership files while reporting a push rejection.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let rejected = Action::Approve.run(&mut owner, &joining).expect("rejected");
+    assert_eq!(rejected["delivered"], false, "{rejected}");
+    assert_eq!(rejected["pending"], true, "{rejected}");
+    assert_eq!(rejected["code"], "PUSH_REJECTED", "{rejected}");
+    let withheld_commit = str_of(&rejected, "sourceCommit").to_owned();
+    let withheld_devices = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{withheld_commit}:{AUTHORITY}")],
+    );
+    let withheld_recipients = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{withheld_commit}:recipients.txt")],
+    );
+    let withheld_head = owner
+        .index()
+        .transition
+        .expect("pending approval")
+        .control_history()
+        .expect("staged history")
+        .head()
+        .to_owned();
+
+    // Restart between steps.
+    owner.restart();
+
+    // 2. While pushes are still rejected, sync cancel must NOT claim canceled:true;
+    //    it reports cancelPending:true and keeps the notice visible.
+    let pending_cancel = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("pending cancel");
+    assert_eq!(pending_cancel["canceled"], false, "{pending_cancel}");
+    assert_eq!(pending_cancel["cancelPending"], true, "{pending_cancel}");
+    assert_eq!(pending_cancel["delivered"], false, "{pending_cancel}");
+    assert_eq!(pending_cancel["pending"], true, "{pending_cancel}");
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| (a == "sync_cancel" || a == "sync_trust") && d.contains(&joining.id)));
+    let st = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_eq!(st["state"], "CONTROL_PENDING", "{st}");
+    assert_eq!(st["discardedChanges"][0]["id"], joining.id, "{st}");
+    assert_eq!(st["discardedChanges"][0]["cancelPending"], true, "{st}");
+
+    owner.restart();
+
+    // 3. Once the remote accepts pushes, retrying sync cancel delivers the
+    //    owner-signed Void replacement and records the abandoned head.
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let canceled = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("delivered cancel");
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["cancelPending"], false, "{canceled}");
+    assert_eq!(canceled["delivered"], true, "{canceled}");
+    assert_eq!(canceled["remoteChecked"], true, "{canceled}");
+    assert!(owner.index().transition.is_none());
+    assert!(owner.index().discarded_changes.is_empty());
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == withheld_head));
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&joining.id)));
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining.id)));
+
+    owner.restart();
+    peer.restart();
+
+    // 4. Second peer (which never saw sync cancel) pulls the Void, followed by
+    //    more normal syncs and restarts on both devices.
+    peer.pull();
+    peer.restart();
+    tests::set(&mut owner.store, "NORMAL_1", "synthetic-one");
+    owner.push();
+    owner.restart();
+    peer.pull();
+    tests::set(&mut peer.store, "NORMAL_2", "synthetic-two");
+    peer.push();
+    peer.restart();
+    owner.pull();
+    owner.restart();
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+    assert_eq!(
+        peer.sync.status_remote(&mut peer.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // 5. Malicious host adds the withheld membership files to the latest tree.
+    host_splice_onto_main(
+        root.path(),
+        &[
+            (AUTHORITY, &withheld_devices),
+            ("recipients.txt", &withheld_recipients),
+        ],
+        "host replays withheld approval",
+    );
+
+    // 6. Both the owner AND the second peer refuse the replay and never report IN_SYNC.
+    owner.restart();
+    peer.restart();
+    let owner_err = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("owner must refuse withheld replay");
+    assert_eq!(owner_err.code, "SIGNATURE_INVALID", "{owner_err}");
+    assert!(owner_err.message.contains("ROLLBACK"), "{owner_err}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "SIGNATURE_INVALID"
+    );
+
+    let peer_err = peer
+        .sync
+        .pull_remote(&mut peer.store, false)
+        .expect_err("peer must refuse withheld replay");
+    assert_eq!(peer_err.code, "SIGNATURE_INVALID", "{peer_err}");
+    assert!(peer_err.message.contains("ROLLBACK"), "{peer_err}");
+    assert_eq!(
+        peer.sync.status_remote(&mut peer.store).expect("status")["state"],
+        "SIGNATURE_INVALID"
+    );
+
+    // Owner cannot encrypt a new secret under the replayed tree, and Joining
+    // cannot decrypt any secret pushed after cancellation.
+    tests::set(&mut owner.store, "SECRET_AFTER_CANCEL", "synthetic-secret");
+    assert!(owner.sync.push_remote(&mut owner.store, None).is_err());
+    let _ = joining.sync.pull_remote(&mut joining.store, false);
+    assert!(joining
+        .store
+        .sync_records()
+        .expect("joining records")
+        .is_empty());
+    assert!(joining
+        .store
+        .find_item("Example", "NORMAL_1")
+        .ok()
+        .flatten()
+        .is_none());
+    assert!(joining
+        .store
+        .find_item("Example", "SECRET_AFTER_CANCEL")
+        .ok()
+        .flatten()
+        .is_none());
+}
+
+#[test]
+fn discarded_and_dismissed_approval_publishes_void_and_blocks_withheld_replay_on_owner_and_peer() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "BASE", "synthetic-base");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    // 1. Owner approves Joining and pushes, losing a push race to Peer's
+    //    heartbeat while the host also retains the withheld membership files.
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let staged = owner.sync.stage_push(&owner.store, None).expect("prepare");
+    let withheld_commit = staged
+        .commit
+        .as_ref()
+        .and_then(|c| c.sha.clone())
+        .expect("commit");
+    let withheld_devices = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{withheld_commit}:{AUTHORITY}")],
+    );
+    let withheld_recipients = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{withheld_commit}:recipients.txt")],
+    );
+    let withheld_head = owner
+        .index()
+        .transition
+        .expect("pending approval")
+        .control_history()
+        .expect("staged history")
+        .head()
+        .to_owned();
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    let lost = owner.sync.deliver(&staged);
+    owner
+        .sync
+        .flush_control_audit(&mut owner.store)
+        .expect("audit");
+    assert_eq!(lost["code"], "REMOTE_CHANGED", "{lost}");
+    assert_eq!(lost["discarded"], true, "{lost}");
+    owner.restart();
+
+    // 2. Dismissing while behind the remote cannot publish Void yet and keeps
+    //    the notice visible.
+    let behind = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining.id)
+        .expect("behind dismiss");
+    assert_eq!(behind["dismissed"], false, "{behind}");
+    assert_eq!(behind["dismissPending"], true, "{behind}");
+    assert_eq!(behind["code"], "BEHIND_REMOTE", "{behind}");
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, _)| a == "sync_dismiss"));
+    owner.restart();
+
+    // 3. Dismissing a prepared discard while offline is refused.
+    let remote_url = root
+        .path()
+        .join("remote.git")
+        .to_str()
+        .expect("remote")
+        .to_owned();
+    let missing_url = root
+        .path()
+        .join("unreachable.git")
+        .to_str()
+        .expect("missing")
+        .to_owned();
+    owner.pull();
+    owner.restart();
+    owner.git(&["remote", "set-url", "origin", &missing_url]);
+    let offline = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining.id)
+        .expect_err("offline dismiss must fail");
+    assert_eq!(offline.code, "REMOTE_UNREACHABLE", "{offline}");
+    owner.git(&["remote", "set-url", "origin", &remote_url]);
+    owner.restart();
+
+    // 4. Dismissing while online publishes the signed Void replacement.
+    let dismissed = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining.id)
+        .expect("delivered dismiss");
+    assert_eq!(dismissed["dismissed"], joining.id, "{dismissed}");
+    assert_eq!(dismissed["dismissPending"], false, "{dismissed}");
+    assert_eq!(dismissed["delivered"], true, "{dismissed}");
+    assert!(owner.index().discarded_changes.is_empty());
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == withheld_head));
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_dismiss" && d == &joining.id));
+    owner.restart();
+
+    // 5. Peer (never saw discard or dismiss) pulls the Void, then normal syncs happen.
+    peer.pull();
+    peer.restart();
+    tests::set(&mut owner.store, "AFTER_DISMISS", "synthetic-ok");
+    owner.push();
+    owner.restart();
+    peer.pull();
+    peer.restart();
+
+    // 6. Host adds withheld membership files to the latest tree; both owner and
+    //    peer refuse as ROLLBACK and Joining cannot decrypt new secrets.
+    host_splice_onto_main(
+        root.path(),
+        &[
+            (AUTHORITY, &withheld_devices),
+            ("recipients.txt", &withheld_recipients),
+        ],
+        "host replays discarded approval",
+    );
+    owner.restart();
+    peer.restart();
+    let owner_err = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("owner refuses replay after dismiss");
+    assert_eq!(owner_err.code, "SIGNATURE_INVALID", "{owner_err}");
+    assert!(owner_err.message.contains("ROLLBACK"), "{owner_err}");
+    let peer_err = peer
+        .sync
+        .pull_remote(&mut peer.store, false)
+        .expect_err("peer refuses replay after dismiss");
+    assert_eq!(peer_err.code, "SIGNATURE_INVALID", "{peer_err}");
+    assert!(peer_err.message.contains("ROLLBACK"), "{peer_err}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "SIGNATURE_INVALID"
+    );
+    assert_eq!(
+        peer.sync.status_remote(&mut peer.store).expect("status")["state"],
+        "SIGNATURE_INVALID"
+    );
+    let _ = joining.sync.pull_remote(&mut joining.store, false);
+    assert!(joining
+        .store
+        .sync_records()
+        .expect("joining records")
+        .is_empty());
+    assert!(joining
+        .store
+        .find_item("Example", "AFTER_DISMISS")
+        .ok()
+        .flatten()
+        .is_none());
+}
+
+#[test]
+fn void_replacement_losing_repeated_races_does_not_wedge_or_pile_up_and_recovers_across_restarts() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    // Part 1: cancel Void loses two consecutive races with restarts between every step.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let pending = Action::Approve.run(&mut owner, &joining).expect("rejected");
+    assert_eq!(pending["pending"], true);
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    owner.restart();
+
+    for round in 1..=2 {
+        competing_heartbeat_script(&owner, &peer);
+        let lost = owner
+            .sync
+            .cancel_control(&mut owner.store)
+            .expect("cancel lost race");
+        owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+        assert_eq!(lost["canceled"], false, "round {round}: {lost}");
+        assert_eq!(lost["cancelPending"], true, "round {round}: {lost}");
+        assert_eq!(lost["delivered"], false, "round {round}: {lost}");
+        assert_eq!(lost["pending"], false, "round {round}: {lost}");
+        assert_eq!(lost["code"], "REMOTE_CHANGED", "round {round}: {lost}");
+        // Must not wedge or pile up duplicate notices or heads.
+        let idx = owner.index();
+        assert!(idx.transition.is_none(), "round {round}");
+        assert_eq!(idx.discarded_changes.len(), 1, "round {round}");
+        assert_eq!(idx.discarded_changes[0].heads.len(), 1, "round {round}");
+        assert!(idx.abandoned_heads.is_empty(), "round {round}");
+        assert!(!owner
+            .audit_actions()
+            .iter()
+            .any(|(a, _)| a == "sync_cancel"));
+        owner.restart();
+
+        // Normal data sync still works while the cancel notice stays visible.
+        owner.pull();
+        tests::set(
+            &mut owner.store,
+            &format!("BETWEEN_RACE_{round}"),
+            "synthetic-normal",
+        );
+        let synced = owner.push();
+        assert_eq!(
+            synced["discardedChanges"].as_array().expect("list").len(),
+            1
+        );
+        peer.pull();
+        owner.restart();
+    }
+
+    // Third attempt succeeds cleanly.
+    let done = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel succeeds");
+    assert_eq!(done["canceled"], true, "{done}");
+    assert_eq!(done["cancelPending"], false, "{done}");
+    assert_eq!(done["delivered"], true, "{done}");
+    assert!(owner.index().discarded_changes.is_empty());
+    assert_eq!(owner.index().abandoned_heads.len(), 1);
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&joining.id)));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Part 2: dismiss Void loses a race, restarts, does not pile up, then succeeds.
+    peer.pull();
+    competing_heartbeat_script(&owner, &peer);
+    let lost_role = Action::Role.run(&mut owner, &peer).expect("role lost race");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert_eq!(lost_role["code"], "REMOTE_CHANGED");
+    owner.restart();
+    owner.pull();
+    owner.restart();
+
+    competing_heartbeat_script(&owner, &peer);
+    let lost_dismiss = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &peer.id)
+        .expect("dismiss lost race");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert_eq!(lost_dismiss["dismissed"], false, "{lost_dismiss}");
+    assert_eq!(lost_dismiss["dismissPending"], true, "{lost_dismiss}");
+    assert_eq!(lost_dismiss["code"], "REMOTE_CHANGED", "{lost_dismiss}");
+    assert!(owner.index().transition.is_none());
+    assert_eq!(owner.index().discarded_changes.len(), 1);
+    assert_eq!(owner.index().discarded_changes[0].heads.len(), 1);
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, _)| a == "sync_dismiss"));
+    owner.restart();
+
+    owner.pull();
+    owner.restart();
+    let dismissed = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &peer.id)
+        .expect("dismiss succeeds");
+    assert_eq!(dismissed["dismissed"], peer.id, "{dismissed}");
+    assert_eq!(dismissed["dismissPending"], false, "{dismissed}");
+    assert_eq!(dismissed["delivered"], true, "{dismissed}");
+    assert!(owner.index().discarded_changes.is_empty());
+    assert_eq!(owner.index().abandoned_heads.len(), 2);
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_dismiss" && d == &peer.id));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+}
+
+#[test]
+fn withheld_change_delivered_before_void_is_reported_truthfully_and_can_be_undone() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+
+    // Part 1: cancel path where the withheld approval lands on the remote before Void does.
+    let mut joining1 = Peer::new(root.path(), "JoiningOne");
+    joining1.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let rejected = Action::Approve
+        .run(&mut owner, &joining1)
+        .expect("rejected");
+    let commit1 = str_of(&rejected, "sourceCommit").to_owned();
+    let devices1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:{AUTHORITY}")],
+    );
+    let recipients1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:recipients.txt")],
+    );
+    owner.restart();
+
+    // Cancel also fails to push while remote rejects, leaving Void pending.
+    let pending_cancel = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("pending cancel");
+    assert_eq!(pending_cancel["cancelPending"], true, "{pending_cancel}");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    owner.restart();
+
+    // Host surfaces the withheld approval in a new commit on top of a peer heartbeat.
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices1), ("recipients.txt", &recipients1)],
+        "host surfaces withheld approval before void",
+    );
+
+    // Pulling must NOT silently accept the withheld approval.
+    let pull_err = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("must stop on withheld delivery");
+    assert_eq!(pull_err.code, "CONTROL_DELIVERED", "{pull_err}");
+    owner.restart();
+
+    // Retrying cancel reports truthful delivery and writes sync_trust audit.
+    let reported = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("truthful report");
+    assert_eq!(reported["canceled"], false, "{reported}");
+    assert_eq!(reported["cancelPending"], false, "{reported}");
+    assert_eq!(reported["delivered"], true, "{reported}");
+    assert_eq!(reported["deliveredOnRemote"], true, "{reported}");
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining1.id)));
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&joining1.id)));
+    owner.restart();
+
+    // Owner can now pull and undo the unwanted approval with a normal removal.
+    owner.pull();
+    assert!(owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining1.id));
+    let undone = owner
+        .sync
+        .untrust_remote(&mut owner.store, &joining1.id)
+        .expect("undo with normal removal");
+    assert_eq!(undone["removed"], true, "{undone}");
+    assert_eq!(undone["delivered"], true, "{undone}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Part 2: discard + dismiss path where the withheld approval lands before dismiss.
+    peer.sync.fetch().expect("peer fetch removal");
+    peer.sync
+        .untrust(&mut peer.store, &joining1.id)
+        .expect("peer confirms removal");
+    peer.pull();
+    let mut joining2 = Peer::new(root.path(), "JoiningTwo");
+    joining2.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    owner
+        .sync
+        .approve(&mut owner.store, &joining2.id, &joining2.code)
+        .expect("stage approval 2");
+    let staged2 = owner
+        .sync
+        .stage_push(&owner.store, None)
+        .expect("prepare 2");
+    let commit2 = staged2
+        .commit
+        .as_ref()
+        .and_then(|c| c.sha.clone())
+        .expect("commit 2");
+    let devices2 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit2}:{AUTHORITY}")],
+    );
+    let recipients2 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit2}:recipients.txt")],
+    );
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    assert_eq!(owner.sync.deliver(&staged2)["code"], "REMOTE_CHANGED");
+    owner
+        .sync
+        .flush_control_audit(&mut owner.store)
+        .expect("audit");
+    owner.restart();
+
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices2), ("recipients.txt", &recipients2)],
+        "host surfaces discarded approval before dismiss",
+    );
+    let pull_err2 = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("must stop on discarded delivery");
+    assert_eq!(pull_err2.code, "CONTROL_DELIVERED", "{pull_err2}");
+    owner.restart();
+
+    let reported2 = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining2.id)
+        .expect("truthful dismiss report");
+    assert_eq!(reported2["dismissed"], false, "{reported2}");
+    assert_eq!(reported2["dismissPending"], false, "{reported2}");
+    assert_eq!(reported2["delivered"], true, "{reported2}");
+    assert_eq!(reported2["deliveredOnRemote"], true, "{reported2}");
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining2.id)));
+    owner.restart();
+
+    owner.pull();
+    let undone2 = owner
+        .sync
+        .untrust_remote(&mut owner.store, &joining2.id)
+        .expect("undo second with normal removal");
+    assert_eq!(undone2["removed"], true, "{undone2}");
+    assert_eq!(undone2["delivered"], true, "{undone2}");
+}
+
+#[test]
+fn abandoned_heads_survive_restarts_index_replacements_and_stay_bounded() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    // Cancel a prepared approval so its head is stored in abandoned_heads.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    Action::Approve.run(&mut owner, &joining).expect("rejected");
+    let abandoned = owner
+        .index()
+        .transition
+        .expect("pending")
+        .control_history()
+        .expect("history")
+        .head()
+        .to_owned();
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let canceled = owner.sync.cancel_control(&mut owner.store).expect("cancel");
+    assert_eq!(canceled["canceled"], true);
+    owner.restart();
+
+    // Must survive a subsequent control change that replaces sync-index.json
+    // via Delivery::finish, as well as normal pulls and pushes.
+    peer.pull();
+    let role = Action::Role.run(&mut owner, &peer).expect("role change");
+    assert_eq!(role["delivered"], true, "{role}");
+    owner.restart();
+    tests::set(&mut owner.store, "SURVIVE", "synthetic-only");
+    owner.push();
+    owner.restart();
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == abandoned));
+
+    // Bounding: superseded entries are pruned FIFO at MAX_ABANDONED_HEADS,
+    // while live entries at the current authority head are never dropped.
+    let keys = owner.sync.keys(&owner.store).expect("keys");
+    let auth = owner.sync.read_history().expect("history");
+    let prev = auth.previous_head().to_owned();
+    let current = auth.head().to_owned();
+    let mut idx = owner.index();
+    idx.abandoned_heads.clear();
+    for i in 0..control::MAX_ABANDONED_HEADS {
+        idx.record_abandoned_head(
+            control::AbandonedHead {
+                head: format!("{i:064x}"),
+                previous: prev.clone(),
+            },
+            Some(&auth),
+        )
+        .expect("fill superseded");
+    }
+    assert_eq!(idx.abandoned_heads.len(), control::MAX_ABANDONED_HEADS);
+    let newest = format!("{:064x}", control::MAX_ABANDONED_HEADS + 1);
+    idx.record_abandoned_head(
+        control::AbandonedHead {
+            head: newest.clone(),
+            previous: prev,
+        },
+        Some(&auth),
+    )
+    .expect("prune oldest superseded");
+    assert_eq!(idx.abandoned_heads.len(), control::MAX_ABANDONED_HEADS);
+    assert!(!idx
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == format!("{:064x}", 0)));
+    assert!(idx.abandoned_heads.iter().any(|a| a.head == newest));
+
+    // Live entries at the current head cannot be evicted once full.
+    idx.abandoned_heads.clear();
+    for i in 0..control::MAX_ABANDONED_HEADS {
+        idx.record_abandoned_head(
+            control::AbandonedHead {
+                head: format!("f{i:063x}"),
+                previous: current.clone(),
+            },
+            Some(&auth),
+        )
+        .expect("fill live");
+    }
+    let overflow = idx.record_abandoned_head(
+        control::AbandonedHead {
+            head: "e".repeat(64),
+            previous: current,
+        },
+        Some(&auth),
+    );
+    assert!(
+        overflow.is_err(),
+        "must refuse dropping live abandoned heads"
+    );
+    owner
+        .sync
+        .write_index(&keys, &mut idx)
+        .expect("save bounded");
+    assert_eq!(
+        owner.index().abandoned_heads.len(),
+        control::MAX_ABANDONED_HEADS
+    );
 }
