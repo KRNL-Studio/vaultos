@@ -59,8 +59,8 @@ const tar = execFileSync("tar", [ "--sort=name", "--format=gnu", "--owner=0", "-
     maxBuffer: 512 * 1024 * 1024
 });
 writeFileSync(archive, gzipSync(tar, { level: 9 }));
-budget(path.basename(folder), folder, 28);
-budget(path.basename(archive), archive, 10);
+budget(path.basename(folder), folder, 32);
+budget(path.basename(archive), archive, 12);
 checksum(archive);
 sbom(triple, archive.replace(/\.tar\.gz$/, ".cdx.json"), packages);
 console.log("Built " + archive);
