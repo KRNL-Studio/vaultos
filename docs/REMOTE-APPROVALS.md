@@ -18,6 +18,12 @@ server vault password instead. Supply the server's Secret Key as usual if
 required. If approval already won the race, the CLI collects the result
 without repeating the command.
 
+Ctrl-C, termination or a terminal hangup asks the daemon to cancel the
+waiting request. Check the outcome before retrying if the connection broke
+or approval may already have arrived. A new request from the same caller
+for the same target replaces the older review. An answer to that earlier
+review cannot authorize the replacement.
+
 Remote review covers the following operations.
 
 - `add`, `edit`, `import` of an env file, and `remove`
@@ -34,7 +40,9 @@ agent permissions. Denying remote approval leaves an already stored key
 pending. It does not erase it.
 
 If sync is off, halted, unconfigured or missing a verified owner, the
-terminal explains why and offers local password authorization. An owner
+terminal explains why and offers local password authorization. For a
+restricted project, the owner must also be on its device list. A combined
+review needs one owner eligible for every affected project. An owner
 must already be unlocked to serve commands. The `--password-stdin` option
 chooses local password authorization directly. Read operations, exports,
 secret reveals, sync administration and password changes keep their usual
@@ -43,9 +51,13 @@ authorization rules.
 ## On the owner device
 
 Open **Projects → Remote approvals** or **Settings → Agents**. Notifications
-show a count. The review shows the verified server label and ID, caller,
-agent, projects, scopes, key names, overwrites and other applicable changes.
-Confirm the whole selection. Descriptions come from the requesting device.
+show a count. The popup opens the request that triggered the alert. Check
+the time, server, agent, projects and highlighted permissions. The summary
+stays visible while you scroll through the details. Read to the end before
+approving. Check full names, device ID, caller, key names, overwrites and
+other applicable changes. A hardened Linux client may show an unverified
+process name when its executable path is unavailable.
+Descriptions come from the requesting device.
 Deny unexpected requests even if a name looks familiar. VaultOS never
 includes key values, env file contents, private notes or credentials in
 the review. A fresh Touch ID or master password check protects each decision.
@@ -122,6 +134,15 @@ a pending ID, and key writes can include an `approval` object. Only the
 requesting agent can use `request_status` with that ID. A finished result
 can be collected once. Agent clients cannot list other requests or sign a
 decision.
+
+Several additions from one agent in the same project can appear in a
+single review. Each write keeps its own status ID. Canceling one addition
+withdraws the batch and queues the other additions for a fresh review.
+The server reserves room for admin commands. It defers excess batches
+within the original ten-minute deadline. It keeps up to 32 outstanding
+additions per agent and 64 in total. Larger bursts or oversized requests
+can leave keys awaiting local review. A denial pauses new requests from
+that agent for one minute.
 
 ## Delivery and failure
 

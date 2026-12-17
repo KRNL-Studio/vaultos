@@ -256,8 +256,9 @@ See the [threat model](../SECURITY.md#sync-format-4).
 A paired **agent server** can request [remote approval](REMOTE-APPROVALS.md)
 from an **owner**. Enable automatic sync on both devices. Each sender batches
 age-encrypted messages in an optional `approvals` array in its signed manifest.
-The current owner devices can open the request. A signed decision is encrypted
-to the requesting server and current owners. Peers drop completed messages
+Only current owners eligible for every affected project can open the
+request. The signed decision goes to those owners and the requesting
+server. If the eligible set is empty, use the server password. Peers drop completed messages
 from the current tree in their next full rounds. Unchanged batches reuse their
 ciphertext. The one-byte Tailscale signal carries no approval data.
 

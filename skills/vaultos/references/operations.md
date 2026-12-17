@@ -71,7 +71,10 @@ On a paired agent server with automatic sync enabled, `request_access`
 can return `{"status":"pending","id":"…","expiresAt":…}`. Agent key writes
 may include an `approval` object with the same fields. Check only that ID
 with `request_status` or `vaultos-agent request-status REQUEST_ID`.
-Wait between checks. A final receipt can be collected once. A denial,
+Wait between checks. Reuse the original ID. A retry for the same target
+can replace the original request. Several writes can share one project
+review, with separate receipts for each write. The reviewer must have
+access to all selected projects. A final receipt can be collected once. A denial,
 expiry or unavailable review is a reason to stop and tell the human.
 
 Use `vaultos-agent --remote --wait 60 request-access --project Demo --scope read --reason "Inspect key names"`
@@ -79,7 +82,8 @@ when remote review is intended. Keep reasons free of values, tokens and
 private data. `--wait` runs from 0 to 600 seconds and defaults to 120.
 For approval requests, exit 0 means approved, 6 unavailable, 7 denied,
 8 expired or canceled, 9 still pending and 10 changed or failed. An
-interrupted write may have completed. Avoid replaying it.
+interrupted wait requests cancellation. The write may already have
+completed. Avoid replaying it. A denial pauses requests for a minute.
 
 Only an owner can choose **Once**, **1 hour** or **Until revoked** for
 agent access. A one-use grant can be spent by the next applicable call,

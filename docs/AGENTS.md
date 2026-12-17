@@ -240,7 +240,12 @@ include an `approval` with its own ID. Use MCP `request_status` with
 The finished result is available once, to the same credential. Agents can
 only list their own pending keys. For a bounded CLI wait use, for example,
 `vaultos-agent --remote --wait 60 request-access --project Demo --scope read --reason "Check key names"`.
-Respect a denial. A pending result means the request is still live.
+Respect a denial. It pauses requests from that agent for one minute.
+A pending result means the request is still live. Poll its ID instead of
+resubmitting. New attempts by the same caller for the same target replace
+the old review. Multiple writes to one project can share a review while
+keeping separate status IDs. The reviewer must be an owner on the device
+list for every affected project.
 
 ### All-access grants
 
