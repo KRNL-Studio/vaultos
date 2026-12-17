@@ -729,12 +729,22 @@ impl Sync {
             self.flush_control_audit(store)?;
             return Ok(result);
         }
+        if action != "sync_migrate" {
+            let auth = checked
+                .authority
+                .as_ref()
+                .ok_or_else(authority::owner_required)?;
+            let change = control::AccessChange::from_history(auth)?;
+            store.audit(change.key().0, &json!(change).to_string(), "human")?;
+        }
         self.finish_transition(keys)?;
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let staged = self.commit_push(store, Some(action), wrote)?;
         let mut result = self.deliver(&staged);
         if action != "sync_migrate" {
-            result["pending"] = json!(result["delivered"] != true);
+            result["delivered"] = json!(true);
+            result["pending"] = json!(false);
+            result["discarded"] = json!(false);
         }
         Ok(result)
     }
