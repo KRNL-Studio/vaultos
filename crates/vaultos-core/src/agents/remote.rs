@@ -113,6 +113,30 @@ impl Agent {
             .min()
     }
 
+    /// Cap a command by both its credential and the longest live grant
+    /// which actually authorizes it. None means the access is permanent.
+    pub fn access_window(
+        &self,
+        project: &str,
+        scope: &str,
+        temporary: Option<Duration>,
+    ) -> Option<Duration> {
+        let credential = self.limited.as_ref().and_then(|l| l.term().remaining());
+        if self.has_scope(scope) && self.allowed_project(project) {
+            return credential;
+        }
+        let mut best = temporary.unwrap_or_default();
+        for g in &self.project_grants {
+            if g.project_id == project && g.scopes.iter().any(|s| s == scope) {
+                let Some(remaining) = g.term.remaining() else {
+                    return credential;
+                };
+                best = best.max(remaining);
+            }
+        }
+        Some(credential.map_or(best, |left| left.min(best)))
+    }
+
     pub fn project_access(&self, store: &Store) -> Vec<ProjectAccess> {
         self.project_grants
             .iter()

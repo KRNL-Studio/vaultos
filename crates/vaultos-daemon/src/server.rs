@@ -240,7 +240,7 @@ impl Handle {
     }
 
     /// How the app asks the human about an agent's request for just-in-time access (see
-    /// [`crate::access`]). Without one, such requests are refused.
+    /// [`crate::access`]). A paired server without a local reviewer can ask an owner.
     pub fn set_access_confirm(&self, confirm: Option<Confirm>) {
         self.0.access.set_confirm(confirm);
     }
@@ -815,15 +815,20 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         project,
         held_for_approval,
         too_short,
+        grant,
         ..
     } = plan;
+    let grant = Arc::new(grant);
+    let permission = grant.clone();
     let abandoned = Arc::new(AtomicBool::new(false));
     let _abandon = Abandon(abandoned.clone());
     let s = shared.clone();
     let out = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         vaultos_client::run::capture_until(&program, timeout, MAX_RUN_OUTPUT, &|| {
-            abandoned.load(Ordering::SeqCst) || !s.unlocked.load(Ordering::SeqCst)
+            abandoned.load(Ordering::SeqCst)
+                || !s.unlocked.load(Ordering::SeqCst)
+                || permission.expired()
         })
     })
     .await;
@@ -840,6 +845,12 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         return Reply::error(
             423,
             "VaultOS locked while the command ran; its output is withheld",
+        );
+    }
+    if grant.expired() {
+        return Reply::error(
+            403,
+            "Run permission ended. The command's output is withheld.",
         );
     }
     match out {

@@ -625,7 +625,8 @@ pub(crate) struct RunGrant {
     pub agent_id: String,
     pub agent_name: String,
     token_hash: SecretString,
-    pub(crate) once_until: Option<std::time::Instant>,
+    pub(crate) deadline: Option<std::time::Instant>,
+    credit: Option<Grant>,
     project_id: String,
     cwd: PathBuf,
     entry: String,
@@ -633,17 +634,22 @@ pub(crate) struct RunGrant {
 }
 
 impl RunGrant {
+    pub(crate) fn expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|until| until <= std::time::Instant::now())
+            || self.credit.as_ref().is_some_and(Grant::revoked)
+    }
+
     pub(crate) fn valid(&self, store: &Store, agent: &Agent, grants: &[Grant]) -> bool {
-        agent.id == self.agent_id
+        !self.expired()
+            && agent.id == self.agent_id
             && agent.revoked_at.is_none()
             && agent.credential_hash() == Some(self.token_hash.expose())
             && agent.run_commands.contains(&self.entry)
             && (agent.any_root || agent.roots.iter().any(|r| self.cwd.starts_with(r)))
             && ((agent.has_scope("run") && agent.allowed_project(&self.project_id))
                 || agent.scoped(Some(&self.project_id), Some("run"))
-                || self
-                    .once_until
-                    .is_some_and(|end| end > std::time::Instant::now())
+                || self.credit.is_some()
                 || grants
                     .iter()
                     .any(|g| !g.once && g.belongs_to(agent) && g.allows(&self.project_id, "run")))
@@ -769,6 +775,26 @@ fn plan(
             .collect::<Vec<_>>()
             .join(":")
     };
+    let credit = cx
+        .grants
+        .iter()
+        .copied()
+        .find(|g| g.allows(&id, "run") && g.claimed())
+        .cloned();
+    let temporary = cx
+        .grants
+        .iter()
+        .filter(|g| g.allows(&id, "run") && (!g.once || g.claimed()))
+        .map(|g| g.expires_in())
+        .max();
+    let start = std::time::Instant::now();
+    let deadline = cx
+        .agent
+        .access_window(&id, "run", temporary)
+        .map(|ttl| start + ttl);
+    if deadline.is_some_and(|d| d <= std::time::Instant::now()) {
+        return Err(deny("Run permission expired").into());
+    }
     Ok(RunPlan {
         grant: RunGrant {
             agent_id: cx.agent.id.clone(),
@@ -778,7 +804,8 @@ fn plan(
                     .credential_hash()
                     .ok_or_else(|| deny("Enrollment expired"))?,
             ),
-            once_until: cx.grants.iter().find_map(|g| g.claimed_until()),
+            deadline,
+            credit,
             project_id: id,
             cwd: cwd.clone(),
             entry: entry.to_owned(),

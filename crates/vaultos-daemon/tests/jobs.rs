@@ -809,3 +809,41 @@ fn an_abrupt_owner_exit_also_kills_the_one_shot_process_group() -> Result {
     });
     Ok(())
 }
+
+#[test]
+fn remote_hour_deadline_stops_work_and_withholds_output() -> Result {
+    use vaultos_core::agents::DurationGrant;
+    let f = Fixture::new()?;
+    f.handle.with_store(|store| {
+        store.set_agent_scopes(&f.agent_id, &["read".into()])?;
+        let (project, _) = store.find_project("Example")?.expect("test project");
+        store.grant_scoped(
+            &f.agent_id,
+            &project,
+            &["run".into()],
+            DurationGrant::Hour {
+                issued: vaultos_sync::approvals::now() - 3593,
+            },
+        )
+    })?;
+    let id = f.start(TREE)?;
+    let group = pids(&f);
+    let reply = f
+        .agent
+        .request_within(
+            "POST",
+            "/run",
+            Some(&f.body("printf hidden; sleep 30")),
+            Duration::from_secs(20),
+        )
+        .expect_err("a foreground run cannot return output after its grant expired");
+    assert_eq!(reply.status, Some(403));
+    assert!(!reply.message.contains("hidden"));
+    assert_gone(&group);
+    f.check_stop(&id, "revoked", "system")?;
+    assert_eq!(
+        query(&f.agent, "output", &id).expect_err("expired").status,
+        Some(404)
+    );
+    Ok(())
+}

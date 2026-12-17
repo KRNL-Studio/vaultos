@@ -3,7 +3,8 @@
 //! dialog). A grant applies only to that project, lives only in the owner's memory and ends
 //! when it expires, when the vault locks, when the human ends it, or when the owner stops.
 //! A request may name a project that does not exist yet; confirming it creates the project.
-//! The vault records the grant in the audit log and nothing else.
+//! A headless agent server instead queues a remote review. The remote owner
+//! can sign a one-use credit or an encrypted, project-scoped grant.
 
 use crate::api::Reply;
 use crate::human::{clean, Peer};
@@ -38,6 +39,10 @@ pub struct Grant {
     pub once: bool,
     #[serde(skip)]
     consumed: Option<Arc<AtomicBool>>,
+    // Retained by a running command so ending access can stop it even
+    // though the credit no longer appears in the agent's live grants.
+    #[serde(skip)]
+    revoked: Arc<AtomicBool>,
     #[serde(skip)]
     credential: Option<SecretString>,
     #[serde(skip)]
@@ -71,11 +76,14 @@ impl Grant {
         true
     }
 
-    pub(crate) fn claimed_until(&self) -> Option<Instant> {
+    pub(crate) fn claimed(&self) -> bool {
         self.consumed
             .as_ref()
-            .filter(|v| v.load(Ordering::Acquire))
-            .map(|_| self.until)
+            .is_some_and(|v| v.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
 
     pub(crate) fn expires_in(&self) -> Duration {
@@ -148,8 +156,12 @@ impl Access {
     /// The grants still in force while the vault's lock count is `locks`.
     pub(crate) fn live(&self, locks: u64) -> Vec<Grant> {
         let mut g = lock(&self.grants);
-        g.retain(|g| g.locks == locks && g.until > Instant::now() && g.claimed_until().is_none());
-        g.clone()
+        g.retain(|g| {
+            g.locks == locks
+                && g.until > Instant::now()
+                && (!g.claimed() || Arc::strong_count(&g.revoked) > 1)
+        });
+        g.iter().filter(|g| !g.claimed()).cloned().collect()
     }
 
     /// One credit across the whole reviewed set, including multi-project
@@ -177,6 +189,7 @@ impl Access {
             expires_at: expires_at.clone(),
             once: true,
             consumed: Some(consumed.clone()),
+            revoked: Arc::default(),
             credential: Some(SecretString::new(hash)),
             until,
             locks,
@@ -191,7 +204,13 @@ impl Access {
     pub(crate) fn end(&self, agent_id: &str, project_id: Option<&str>) -> usize {
         let mut g = lock(&self.grants);
         let before = g.len();
-        g.retain(|g| g.agent_id != agent_id || project_id.is_some_and(|p| p != g.project_id));
+        g.retain(|g| {
+            let keep = g.agent_id != agent_id || project_id.is_some_and(|p| p != g.project_id);
+            if !keep {
+                g.revoked.store(true, Ordering::Release);
+            }
+            keep
+        });
         before - g.len()
     }
 }
@@ -362,6 +381,7 @@ pub(crate) async fn request(
                 expires_at: vaultos_core::model::iso_after(ttl),
                 once: false,
                 consumed: None,
+                revoked: Arc::default(),
                 credential: None,
                 until: Instant::now() + ttl,
                 locks,

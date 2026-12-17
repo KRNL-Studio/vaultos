@@ -448,7 +448,7 @@ impl Jobs {
             .min()
             .unwrap_or(RETENTION);
         for job in &mut *entries {
-            if let Some(until) = job.grant.once_until {
+            if let Some(until) = job.grant.deadline {
                 if let Some(remaining) = until.checked_duration_since(Instant::now()) {
                     next = next.min(remaining);
                 }
