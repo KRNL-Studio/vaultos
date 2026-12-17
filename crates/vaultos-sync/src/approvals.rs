@@ -285,6 +285,7 @@ impl Sync {
         let index = self.read_index(&keys)?;
         auth.verify_pin(&keys, &index)?;
         auth.require_member(&keys)?;
+        index.check_withheld_delivered(&auth)?;
         if index.authority.as_deref() != Some(auth.head()) || index.transition.is_some() {
             return Err(unavailable());
         }
