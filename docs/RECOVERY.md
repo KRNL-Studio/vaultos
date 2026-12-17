@@ -46,14 +46,78 @@ yet can still accept a withheld entry if the host serves it first; when a
 withheld change lands on the remote, `vaultos sync pull` pins the history
 (preserving peer data) and stops with `CONTROL_DELIVERED` naming the normal undo
 command (`vaultos sync untrust`, `vaultos sync role`, `vaultos sync scope set`,
-or re-enrolling a removed device) until you undo it or acknowledge it with
-`vaultos sync cancel` or `vaultos sync dismiss`. If a host temporarily serves
-and later withdraws an unverified or withheld commit, ordinary VaultOS commands
-(`pull`, `cancel`, `dismiss`, `push`) recover back to `IN_SYNC` without manual
-Git commands. A project awaiting re-encryption still needs a previous recipient
+or initializing and pairing a new device identity if a removed device must be
+replaced—retired device IDs and keys are refused) until you undo it or
+acknowledge it with `vaultos sync cancel` or `vaultos sync dismiss`. Confirming
+another owner's removal with `vaultos sync untrust ID` clears the matching
+`CONTROL_DELIVERED` notice too; if the remote has since hidden that pinned
+entry, `vaultos sync cancel` and `vaultos sync dismiss` publish a signed `void`
+rooted at the pre-change remote commit instead of acknowledging it so `push`
+never republishes an unwanted access change. VaultOS verifies fetched remote
+commits in a temporary detached worktree before moving the local checkout (and
+rewinds an interrupted unverified pull), so when a host serves and later
+withdraws an unverified commit—or when a device's unpushed data commit races an
+honest owner's access change—ordinary VaultOS commands (`pull`, `cancel`,
+`dismiss`, `push`) recover back to `IN_SYNC` without manual Git commands. A
+project awaiting re-encryption still needs a previous recipient
 with a readable copy. Preserve that vault until the rotation completes. If you
 lose the last owner, restore a trusted backup or start a fresh group. An agent
 server cannot make itself an owner.
+
+### Recovering from a host-manufactured fork or stale sync index
+
+VaultOS refuses to merge cryptographic forks of `devices.json` or rollbacks of
+pinned history. That refusal is intentional when:
+
+- A hostile Git host serves a withheld access change to one device and its
+  signed `void` replacement to another.
+- A host withdraws an already-confirmed `void` or approval and another peer
+  pushes on top of the older base.
+- An older backup of `sync-index.json` (captured while an access change was
+  `CONTROL_PENDING`, without its `sync-control-*` staging folder) is restored
+  after that change was already delivered to the remote.
+
+To recover without losing secrets or weakening verification:
+
+1. Stop VaultOS and `vaultosd` on every device in the sync group and take a
+   backup on each device (`vaultos backup /absolute/new/backup-directory`).
+2. For a **host-manufactured fork**, create a new, empty Git repository on a
+   trusted host. On the **authoritative owner** (the owner whose verified
+   checkout holds the history you want to keep, such as the `void` or the
+   confirmed access state), repoint its sync checkout to the new remote and
+   push its verified branch:
+   ```sh
+   git -C /path/to/data-dir/sync-repo remote set-url origin NEW_REMOTE_URL
+   git -C /path/to/data-dir/sync-repo push -u origin main
+   ```
+   Confirm `vaultos sync status` reports `IN_SYNC` on that owner.
+3. On each **forked peer** (still listed as a member in `vaultos sync devices`
+   on the authoritative owner), or on a device recovering from a **stale restored
+   `sync-index.json`** after verifying the trusted remote on an owner:
+   - Keep the backup from step 1.
+   - Move aside `<data-dir>/sync-repo`, `<data-dir>/sync-index.json`, and any
+     leftover `sync-control-*`, `sync-push.journal`, or `sync-rotation` files.
+   - Clone the trusted remote freshly into `<data-dir>/sync-repo`:
+     ```sh
+     git clone TRUSTED_REMOTE_URL /path/to/data-dir/sync-repo
+     ```
+   - Run `vaultos sync pull` (if another device was removed earlier in the
+     group's history, confirm it first with `vaultos sync untrust ID`, then run
+     `vaultos sync pull`; pass `--accept-conflicts` only after reviewing any
+     listed record conflicts), followed by `vaultos sync push`.
+   - `vault.enc` still pins the group's genesis root and anchor, so `pull`
+     cryptographically verifies the full remote history from genesis, rebuilds
+     `sync-index.json` cleanly, keeps every local record created while forked,
+     and `push` re-encrypts them for the authoritative recipients.
+4. If a forked device was **removed** on the authoritative branch, retired IDs
+   and keys are refused: export any unique local secrets into a private `0700`
+   folder with `vaultos inject PROJECT /absolute/private/PROJECT.env`, create a
+   fresh `VAULTOS_DATA_DIR`, import them, and pair it as a new device.
+
+Never delete `sync-index.json` routinely or against an untrusted remote; it is
+what enforces rollback, counter monotonicity, and abandoned-head replay
+protection. Only reset it after stopping VaultOS, moving to a trusted host,
+and auditing `devices.json` on the authoritative owner.
 
 For an existing **sync format 2 or 3** group, [upgrade all clients, migrate
 on one trusted computer and confirm the migration code on every peer](SYNC.md#upgrade-from-sync-format-2-or-3).
