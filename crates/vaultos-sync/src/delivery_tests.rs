@@ -2129,11 +2129,15 @@ fn show_then_hide_during_cancel_or_dismiss_keeps_tracking_publishes_void_and_blo
     );
 
     // Peer pulls Void, normal syncs proceed, then host replays the withheld
-    // approval: both Owner and Peer refuse it as ROLLBACK.
+    // approval: both Owner and Peer refuse it as ROLLBACK without moving HEAD.
     peer.pull();
     tests::set(&mut owner.store, "AFTER_SHOW_HIDE_1", "synthetic-secret");
     owner.push();
     peer.pull();
+    let honest_after_1 = String::from_utf8(git_out(owner.sync.repo(), &["rev-parse", "HEAD"]))
+        .expect("utf8")
+        .trim()
+        .to_owned();
     host_splice_onto_main(
         root.path(),
         &[(AUTHORITY, &devices1), ("recipients.txt", &recipients1)],
@@ -2145,6 +2149,13 @@ fn show_then_hide_during_cancel_or_dismiss_keeps_tracking_publishes_void_and_blo
         .expect_err("owner refuses replay");
     assert_eq!(owner_err.code, "SIGNATURE_INVALID", "{owner_err}");
     assert!(owner_err.message.contains("ROLLBACK"), "{owner_err}");
+    assert_eq!(
+        String::from_utf8(git_out(owner.sync.repo(), &["rev-parse", "HEAD"]))
+            .expect("utf8")
+            .trim(),
+        honest_after_1,
+        "failed verification must leave HEAD untouched"
+    );
     let peer_err = peer
         .sync
         .pull_remote(&mut peer.store, false)
@@ -2161,11 +2172,6 @@ fn show_then_hide_during_cancel_or_dismiss_keeps_tracking_publishes_void_and_blo
 
     // Restore honest remote tip so Part 2 can exercise discard + dismiss under
     // the same show-then-hide attack (without any manual git on owner/peer!).
-    let honest_after_1 = git_out(owner.sync.repo(), &["rev-parse", "HEAD~1"]);
-    let honest_after_1 = String::from_utf8(honest_after_1)
-        .expect("utf8")
-        .trim()
-        .to_owned();
     host_set_main(root.path(), &honest_after_1);
     owner.pull();
     peer.pull();
@@ -2356,43 +2362,38 @@ fn show_then_hide_after_control_delivered_or_rejected_pull_recovers_to_in_sync_w
         .expect_err("push blocked while delivery unacknowledged");
     assert_eq!(blocked.code, "CONTROL_DELIVERED", "{blocked}");
 
-    // Cancel acknowledges the pinned delivery without deadlocking on BEHIND_REMOTE.
-    let ack = owner
+    // Cancel detects that the host hid the pinned approval back to honest_before,
+    // publishes an owner-signed Void rooted at honest_before, rewinds HEAD onto
+    // the Void, and NEVER republishes the unwanted approval.
+    let canceled = owner
         .sync
         .cancel_control(&mut owner.store)
-        .expect("ack pinned delivery");
-    assert_eq!(ack["canceled"], false, "{ack}");
-    assert_eq!(ack["cancelPending"], false, "{ack}");
-    assert_eq!(ack["deliveredOnRemote"], true, "{ack}");
-    assert_eq!(ack["pinned"], true, "{ack}");
-    assert_eq!(
-        ack["undoCommand"],
-        format!("vaultos sync untrust {}", joining.id),
-        "{ack}"
-    );
+        .expect("cancel rewinds hidden pinned delivery with Void");
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["cancelPending"], false, "{canceled}");
+    assert_eq!(canceled["delivered"], true, "{canceled}");
     owner.restart();
 
-    // Ordinary push + untrust reaches IN_SYNC with zero manual Git.
-    let pushed = owner.push();
-    assert_eq!(pushed["delivered"], true, "{pushed}");
-    let undone = owner
-        .sync
-        .untrust_remote(&mut owner.store, &joining.id)
-        .expect("undo with normal removal");
-    assert_eq!(undone["removed"], true, "{undone}");
-    assert_eq!(undone["delivered"], true, "{undone}");
+    // Joining was never republished; owner reaches IN_SYNC immediately without
+    // manual Git, and any later replay of the withheld approval is refused.
     assert_eq!(
         owner.sync.status_remote(&mut owner.store).expect("status")["state"],
         "IN_SYNC"
     );
+    let keys = owner.sync.keys(&owner.store).expect("keys");
+    assert!(
+        !owner
+            .sync
+            .authority(&keys)
+            .expect("auth")
+            .trusted()
+            .contains_key(&joining.id),
+        "unwanted joining device must not remain trusted after hidden-delivery cancel"
+    );
 
-    // Part B: host shows an invalid/unverified commit so pull fast-forwards and
-    // fails verification, then host hides it and Peer pushes a legitimate secret.
-    // Next pull recovers automatically without manual Git and receives Peer's secret.
-    peer.sync.fetch().expect("peer fetch");
-    peer.sync
-        .untrust(&mut peer.store, &joining.id)
-        .expect("peer confirms removal");
+    // Part B: host shows an invalid/unverified commit; verify-before-move rejects
+    // it without moving HEAD, then host hides it and Peer pushes a legitimate
+    // secret. Next pull receives Peer's secret and reaches IN_SYNC with no manual Git.
     peer.pull();
     assert_eq!(
         peer.sync.status_remote(&mut peer.store).expect("status")["state"],
@@ -2410,7 +2411,12 @@ fn show_then_hide_after_control_delivered_or_rejected_pull_recovers_to_in_sync_w
         .pull_remote(&mut owner.store, false)
         .expect_err("must reject invalid commit");
     assert_eq!(bad_pull.code, "SIGNATURE_INVALID", "{bad_pull}");
-    assert!(owner.index().unverified_pull.is_some());
+    assert_eq!(
+        owner.sync.git.head().as_deref(),
+        Some(honest_base.as_str()),
+        "verify-before-move must leave HEAD untouched on failed verification"
+    );
+    assert!(owner.index().unverified_pull.is_none());
     assert_eq!(
         owner.sync.status_remote(&mut owner.store).expect("status")["state"],
         "SIGNATURE_INVALID"
@@ -2481,6 +2487,7 @@ fn atomic_void_staging_eliminates_two_write_crash_window() {
                         kind,
                         target: target.to_owned(),
                         replacing,
+                        rewind_delivered: false,
                     }),
                     replace_pending,
                 )
@@ -2629,4 +2636,571 @@ fn atomic_void_staging_eliminates_two_write_crash_window() {
         owner.sync.status_remote(&mut owner.store).expect("status")["state"],
         "IN_SYNC"
     );
+}
+
+#[test]
+fn delivered_notice_cleared_by_confirmed_removal_hidden_cancel_and_exact_undo_commands() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let (mut owner1, mut owner2) = pair(root.path());
+    owner1
+        .sync
+        .set_role(&mut owner1.store, &owner2.id, Role::Owner)
+        .expect("promote owner2");
+    owner2.pull();
+
+    // ── Subtest A: Confirmed removal by another owner clears CONTROL_DELIVERED ─
+    let mut joining = Peer::new(root.path(), "JoinConfirmRemoval");
+    joining.request(&owner1);
+    owner1.pull();
+    owner2.pull();
+
+    // Owner 1 prepares approval of Joining, host accepts-but-reports-rejection
+    // and hides it, then exposes it so Owner 1 pins CONTROL_DELIVERED.
+    owner1
+        .sync
+        .approve(&mut owner1.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let staged = owner1
+        .sync
+        .stage_push(&owner1.store, None)
+        .expect("prepare");
+    let withheld_commit = staged
+        .commit
+        .as_ref()
+        .and_then(|c| c.sha.clone())
+        .expect("sha");
+    let honest_before = host_main_head(root.path());
+    let pushed = owner1.sync.deliver(&staged);
+    assert_eq!(pushed["delivered"], true, "{pushed}");
+    // Rewind Owner 1 & remote to simulate AcceptReportRejectHide -> discard -> expose.
+    host_set_main(root.path(), &honest_before);
+    owner1.git(&["reset", "--quiet", "--hard", &honest_before]);
+    let mut owner1_idx = owner1.index();
+    let approved_auth = owner1.sync.read_history().expect("base");
+    let withheld_auth = {
+        let bytes = owner1
+            .sync
+            .git
+            .rev_file(&withheld_commit, AUTHORITY, MAX_SYNC_FILE as usize)
+            .expect("withheld devices.json");
+        serde_json::from_slice::<History>(&bytes)
+            .expect("hist")
+            .verify()
+            .expect("auth")
+    };
+    owner1_idx.authority = Some(approved_auth.head().to_owned());
+    owner1_idx.scopes = approved_auth.scopes.clone();
+    owner1_idx.discarded_changes.push(control::Discarded {
+        change: control::AccessChange::from_history(&withheld_auth).expect("change"),
+        heads: vec![control::AbandonedHead {
+            head: withheld_auth.head().to_owned(),
+            previous: withheld_auth.previous_head().to_owned(),
+        }],
+        canceling: true,
+        delivered_on_remote: false,
+    });
+    let k1 = owner1.sync.keys(&owner1.store).expect("k1");
+    owner1
+        .sync
+        .write_index(&k1, &mut owner1_idx)
+        .expect("write tracked");
+    // Host shows withheld_commit; Owner 1 pulls -> pins CONTROL_DELIVERED!
+    host_set_main(root.path(), &withheld_commit);
+    let err = owner1
+        .sync
+        .pull_remote(&mut owner1.store, false)
+        .expect_err("CONTROL_DELIVERED");
+    assert_eq!(err.code, "CONTROL_DELIVERED", "{err}");
+
+    // Owner 2 pulls and removes Joining!
+    owner2.pull();
+    let removed = owner2
+        .sync
+        .untrust_remote(&mut owner2.store, &joining.id)
+        .expect("owner2 removes joining");
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["delivered"], true, "{removed}");
+
+    // Owner 1 confirms Owner 2's removal with `untrust_remote`: this MUST clear
+    // the matching CONTROL_DELIVERED notice AND push block!
+    let confirmed = owner1
+        .sync
+        .untrust_remote(&mut owner1.store, &joining.id)
+        .expect("owner1 confirms removal");
+    assert_eq!(confirmed["removed"], true, "{confirmed}");
+    assert_eq!(confirmed["delivered"], true, "{confirmed}");
+    assert!(
+        owner1.index().discarded_changes.is_empty(),
+        "confirmed removal must clear matching CONTROL_DELIVERED notice"
+    );
+    owner1.pull();
+    tests::set(&mut owner1.store, "AFTER_CONFIRMED_UNDO", "synthetic-ok");
+    owner1.push();
+    assert_eq!(
+        owner1.sync.status_remote(&mut owner1.store).expect("st")["state"],
+        "IN_SYNC"
+    );
+
+    // ── Subtest B: Acknowledge while shown -> host hides -> push refuses,
+    //    cancel publishes Void and never republishes! ────────────────────────
+    owner2.pull();
+    let mut joining2 = Peer::new(root.path(), "JoinAckThenHide");
+    joining2.request(&owner1);
+    owner1.pull();
+    let honest_b = host_main_head(root.path());
+    owner1
+        .sync
+        .approve(&mut owner1.store, &joining2.id, &joining2.code)
+        .expect("stage b");
+    let staged_b = owner1
+        .sync
+        .stage_push(&owner1.store, None)
+        .expect("prepare b");
+    let commit_b = staged_b
+        .commit
+        .as_ref()
+        .and_then(|c| c.sha.clone())
+        .expect("sha b");
+    let withheld_b_auth = {
+        let bytes = owner1
+            .sync
+            .git
+            .rev_file(&commit_b, AUTHORITY, MAX_SYNC_FILE as usize)
+            .expect("withheld b auth");
+        serde_json::from_slice::<History>(&bytes)
+            .expect("hist b")
+            .verify()
+            .expect("auth b")
+    };
+    assert!(owner1.sync.git.push_control(&honest_b, &commit_b).ok);
+    // Simulate tracked entry then pull pins it as CONTROL_DELIVERED.
+    let mut idx_b = owner1.index();
+    idx_b.transition = None;
+    idx_b.discarded_changes.push(control::Discarded {
+        change: control::AccessChange::from_history(&withheld_b_auth).expect("ch b"),
+        heads: vec![control::AbandonedHead {
+            head: withheld_b_auth.head().to_owned(),
+            previous: withheld_b_auth.previous_head().to_owned(),
+        }],
+        canceling: false,
+        delivered_on_remote: false,
+    });
+    owner1.sync.write_index(&k1, &mut idx_b).expect("write b");
+    let err_b = owner1
+        .sync
+        .pull_remote(&mut owner1.store, false)
+        .expect_err("CONTROL_DELIVERED b");
+    assert_eq!(err_b.code, "CONTROL_DELIVERED", "{err_b}");
+
+    // Acknowledge via dismiss while host is showing commit_b -> acknowledged: true.
+    let ack = owner1
+        .sync
+        .dismiss_discard(&mut owner1.store, &joining2.id)
+        .expect("ack while shown");
+    assert_eq!(ack["acknowledged"], true, "{ack}");
+    assert_eq!(ack["deliveredOnRemote"], true, "{ack}");
+    assert_eq!(ack["pinned"], true, "{ack}");
+
+    // Now host hides commit_b back to honest_b BEFORE owner1 runs untrust!
+    host_set_main(root.path(), &honest_b);
+    let refused_push = owner1
+        .sync
+        .push_remote(&mut owner1.store, None)
+        .expect_err("push must refuse republishing hidden acknowledged unwanted change");
+    assert_eq!(refused_push.code, "CONTROL_DELIVERED", "{refused_push}");
+
+    // Cancel rewinds and publishes signed Void rooted at honest_b!
+    let rewound = owner1
+        .sync
+        .cancel_control(&mut owner1.store)
+        .expect("cancel rewinds hidden acknowledged delivery");
+    assert_eq!(rewound["canceled"], true, "{rewound}");
+    assert_eq!(
+        owner1.sync.status_remote(&mut owner1.store).expect("st b")["state"],
+        "IN_SYNC"
+    );
+    assert!(
+        !owner1
+            .sync
+            .authority(&k1)
+            .expect("auth")
+            .trusted()
+            .contains_key(&joining2.id),
+        "unwanted joining2 must never be republished"
+    );
+
+    // ── Subtest C: Exact scope undo command & own-demotion undo guidance ────
+    let (pid, _) = owner1
+        .store
+        .find_project("Example")
+        .expect("find project")
+        .expect("Example");
+    let tag = project_tag(&pid);
+    let scope_all = control::Discarded {
+        change: control::AccessChange::Scope {
+            tag: tag.clone(),
+            devices: scope::Devices::Only(BTreeSet::from([owner1.id.clone()])),
+            previous: Some(scope::Devices::All),
+        },
+        heads: Vec::new(),
+        canceling: false,
+        delivered_on_remote: true,
+    };
+    let s_all = scope_all.summary(&owner1.id);
+    assert_eq!(
+        s_all["undoCommand"],
+        format!("vaultos sync scope set tag:{tag} --devices all"),
+        "{s_all}"
+    );
+    let scope_only = control::Discarded {
+        change: control::AccessChange::Scope {
+            tag: tag.clone(),
+            devices: scope::Devices::All,
+            previous: Some(scope::Devices::Only(BTreeSet::from([
+                owner1.id.clone(),
+                owner2.id.clone(),
+            ]))),
+        },
+        heads: Vec::new(),
+        canceling: false,
+        delivered_on_remote: true,
+    };
+    let s_only = scope_only.summary(&owner1.id);
+    let undo_only = str_of(&s_only, "undoCommand");
+    assert!(
+        !undo_only.contains("..."),
+        "must not print literal ellipsis: {undo_only}"
+    );
+    assert!(
+        undo_only.contains(&owner1.id) && undo_only.contains(&owner2.id),
+        "must name exact prior devices: {undo_only}"
+    );
+
+    // Self-demotion to agent-server must NOT tell this device to run a command
+    // that fails with OWNER_REQUIRED; it must advise asking another owner.
+    let self_demote = control::Discarded {
+        change: control::AccessChange::Role {
+            id: owner1.id.clone(),
+            role: Role::AgentServer,
+        },
+        heads: Vec::new(),
+        canceling: false,
+        delivered_on_remote: true,
+    };
+    let s_demote = self_demote.summary(&owner1.id);
+    let undo_demote = str_of(&s_demote, "undoCommand");
+    assert!(
+        undo_demote.contains("another owner")
+            && undo_demote.contains(&format!("vaultos sync role {} owner", owner1.id))
+            && !undo_demote.starts_with("vaultos sync "),
+        "self-demotion must instruct asking another owner rather than a local command: {s_demote}"
+    );
+
+    // Removal must NOT advise re-enrolling the retired ID/key.
+    let removal = control::Discarded {
+        change: control::AccessChange::Remove {
+            id: joining.id.clone(),
+        },
+        heads: Vec::new(),
+        canceling: false,
+        delivered_on_remote: true,
+    };
+    let s_rem = removal.summary(&owner1.id);
+    let undo_rem = str_of(&s_rem, "undoCommand");
+    assert!(
+        undo_rem.contains("cannot be re-enrolled")
+            && undo_rem.contains("new device identity")
+            && !undo_rem.starts_with("vaultos sync "),
+        "{s_rem}"
+    );
+}
+
+#[test]
+fn documented_recovery_steps_for_host_manufactured_forks_and_stale_index() {
+    let run_recovery_clone_step = |trusted_remote: &Path, device: &mut Peer| {
+        // Exact RECOVERY.md Step 3: move aside sync-repo, sync-index.json, and
+        // any sync-control-* / journal / rotation artifacts, clone trusted remote
+        // freshly, then run ordinary vaultos sync pull + push.
+        let data_dir = device.store.data_dir().to_owned();
+        let repo = device.sync.repo().to_owned();
+        let aside = data_dir.join(format!("aside-{}", hex(&random_array::<4>())));
+        std::fs::create_dir_all(&aside).expect("aside dir");
+        if repo.exists() {
+            std::fs::rename(&repo, aside.join("sync-repo")).expect("move repo aside");
+        }
+        let idx_path = data_dir.join("sync-index.json");
+        if idx_path.exists() {
+            std::fs::rename(&idx_path, aside.join("sync-index.json")).expect("move idx aside");
+        }
+        for entry in std::fs::read_dir(&data_dir).expect("readdir").flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("sync-control-") || s == "sync-push.journal" || s == "sync-rotation" {
+                let _ = std::fs::rename(entry.path(), aside.join(&*s));
+            }
+        }
+        git_out(
+            &data_dir,
+            &[
+                "clone",
+                "--quiet",
+                trusted_remote.to_str().expect("trusted url"),
+                repo.to_str().expect("repo path"),
+            ],
+        );
+        device.sync = Sync::new(&data_dir, &repo);
+        device.pull();
+        device.push();
+    };
+
+    // ── Fork A: Host shows withheld approval to Peer and Void to Owner ──────
+    {
+        let root = tempfile::tempdir().expect("fork A");
+        let (mut owner, mut peer) = pair(root.path());
+        tests::set(&mut owner.store, "FORK_A_BASE", "synthetic-base");
+        owner.push();
+        peer.pull();
+        let mut joining = Peer::new(root.path(), "JoinForkA");
+        joining.request(&owner);
+        owner.pull();
+        peer.pull();
+        let base_commit = host_main_head(root.path());
+
+        // Owner prepares approval of Joining, captures commit C1, then cancels
+        // with Void onto base_commit (C_void).
+        owner
+            .sync
+            .approve(&mut owner.store, &joining.id, &joining.code)
+            .expect("stage approval");
+        let staged = owner
+            .sync
+            .stage_push(&owner.store, None)
+            .expect("prepare approval");
+        let c_withheld = staged
+            .commit
+            .as_ref()
+            .and_then(|c| c.sha.clone())
+            .expect("c_withheld");
+        assert!(owner.sync.git.push_control(&base_commit, &c_withheld).ok);
+        // Host hides c_withheld from Owner so Owner publishes Void!
+        host_set_main(root.path(), &base_commit);
+        let canceled = owner
+            .sync
+            .cancel_control(&mut owner.store)
+            .expect("owner cancels with Void");
+        assert_eq!(canceled["canceled"], true, "{canceled}");
+        let c_void = host_main_head(root.path());
+
+        // Host serves c_withheld to Peer, who accepts it and writes a local secret.
+        host_set_main(root.path(), &c_withheld);
+        peer.pull();
+        tests::set(&mut peer.store, "FORK_A_PEER_SECRET", "synthetic-fork-peer");
+        peer.push();
+
+        // Host switches back to c_void: Peer's pull refuses the cryptographic fork!
+        host_set_main(root.path(), &c_void);
+        tests::set(
+            &mut owner.store,
+            "FORK_A_OWNER_SECRET",
+            "synthetic-fork-owner",
+        );
+        owner.push();
+        let fork_err = peer
+            .sync
+            .pull_remote(&mut peer.store, false)
+            .expect_err("peer refuses host-manufactured fork");
+        assert!(
+            matches!(fork_err.code, "SIGNATURE_INVALID" | "GIT_HISTORY_DIVERGED"),
+            "{fork_err}"
+        );
+
+        // RECOVERY.md Step 2: create a new trusted bare remote & push Owner's branch.
+        let trusted = root.path().join("trusted-remote.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main"])
+            .arg(&trusted)
+            .status()
+            .expect("init trusted")
+            .success());
+        owner.git(&[
+            "remote",
+            "set-url",
+            "origin",
+            trusted.to_str().expect("trusted"),
+        ]);
+        owner.git(&["push", "--quiet", "-u", "origin", "main"]);
+        assert_eq!(
+            owner.sync.status_remote(&mut owner.store).expect("st")["state"],
+            "IN_SYNC"
+        );
+
+        // RECOVERY.md Step 3 on forked Peer.
+        run_recovery_clone_step(&trusted, &mut peer);
+        assert_eq!(
+            peer.sync.status_remote(&mut peer.store).expect("peer st")["state"],
+            "IN_SYNC"
+        );
+        owner.pull();
+        assert_eq!(
+            owner
+                .sync
+                .status_remote(&mut owner.store)
+                .expect("owner st")["state"],
+            "IN_SYNC"
+        );
+        assert_eq!(
+            owner
+                .store
+                .reveal("Example", "FORK_A_PEER_SECRET", "human")
+                .expect("peer secret on owner")
+                .value
+                .expose(),
+            "synthetic-fork-peer"
+        );
+        assert_eq!(
+            peer.store
+                .reveal("Example", "FORK_A_OWNER_SECRET", "human")
+                .expect("owner secret on peer")
+                .value
+                .expose(),
+            "synthetic-fork-owner"
+        );
+        let k_peer = peer.sync.keys(&peer.store).expect("k_peer");
+        assert!(!peer
+            .sync
+            .authority(&k_peer)
+            .expect("auth")
+            .trusted()
+            .contains_key(&joining.id));
+    }
+
+    // ── Fork B: Host withdraws a confirmed Void and Peer pushes on older base ─
+    {
+        let root = tempfile::tempdir().expect("fork B");
+        let (mut owner, mut peer) = pair(root.path());
+        tests::set(&mut owner.store, "FORK_B_BASE", "synthetic-base");
+        owner.push();
+        peer.pull();
+        let mut joining = Peer::new(root.path(), "JoinForkB");
+        joining.request(&owner);
+        owner.pull();
+        peer.pull();
+        let base_commit = host_main_head(root.path());
+
+        owner.git(&["config", "remote.origin.receivepack", "false"]);
+        owner
+            .sync
+            .approve(&mut owner.store, &joining.id, &joining.code)
+            .expect("stage");
+        let _ = owner.sync.push_remote(&mut owner.store, None);
+        owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+        let canceled = owner
+            .sync
+            .cancel_control(&mut owner.store)
+            .expect("confirmed Void");
+        assert_eq!(canceled["canceled"], true, "{canceled}");
+
+        // Host withdraws the confirmed Void back to base_commit; Peer pushes a secret.
+        host_set_main(root.path(), &base_commit);
+        tests::set(&mut peer.store, "FORK_B_PEER_SECRET", "synthetic-fork-b");
+        peer.push();
+
+        // Owner refuses the withdrawn-Void fork cleanly.
+        let fork_err = owner
+            .sync
+            .pull_remote(&mut owner.store, false)
+            .expect_err("owner refuses withdrawn-void fork");
+        assert!(
+            matches!(fork_err.code, "SIGNATURE_INVALID" | "GIT_HISTORY_DIVERGED"),
+            "{fork_err}"
+        );
+
+        // RECOVERY.md Steps 2 & 3: push authoritative Owner to new trusted remote,
+        // move aside & reclone Peer, pull + push.
+        let trusted = root.path().join("trusted-remote-b.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main"])
+            .arg(&trusted)
+            .status()
+            .expect("init trusted b")
+            .success());
+        owner.git(&[
+            "remote",
+            "set-url",
+            "origin",
+            trusted.to_str().expect("trusted"),
+        ]);
+        owner.git(&["push", "--quiet", "-u", "origin", "main"]);
+        run_recovery_clone_step(&trusted, &mut peer);
+        owner.pull();
+        assert_eq!(
+            owner.sync.status_remote(&mut owner.store).expect("st")["state"],
+            "IN_SYNC"
+        );
+        assert_eq!(
+            peer.sync.status_remote(&mut peer.store).expect("st")["state"],
+            "IN_SYNC"
+        );
+        assert_eq!(
+            owner
+                .store
+                .reveal("Example", "FORK_B_PEER_SECRET", "human")
+                .expect("peer secret preserved")
+                .value
+                .expose(),
+            "synthetic-fork-b"
+        );
+    }
+
+    // ── Fork C: Stale restored sync-index.json from CONTROL_PENDING state ───
+    {
+        let root = tempfile::tempdir().expect("fork C");
+        let (mut owner, mut peer) = pair(root.path());
+        let mut joining = Peer::new(root.path(), "JoinForkC");
+        joining.request(&owner);
+        owner.pull();
+        peer.pull();
+
+        // Capture a backup of Owner's sync-index.json while approval is CONTROL_PENDING.
+        owner.git(&["config", "remote.origin.receivepack", "false"]);
+        owner
+            .sync
+            .approve(&mut owner.store, &joining.id, &joining.code)
+            .expect("stage");
+        let _ = owner.sync.push_remote(&mut owner.store, None);
+        let stale_index = std::fs::read(owner.sync.index_path()).expect("backup stale index");
+
+        // Now deliver the approval honestly and push a secret.
+        owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+        owner.push();
+        tests::set(&mut owner.store, "STALE_INDEX_SECRET", "synthetic-stale-ok");
+        owner.push();
+        peer.pull();
+
+        // Restore the stale pending sync-index.json without its staging folder.
+        std::fs::write(owner.sync.index_path(), &stale_index).expect("restore stale index");
+        owner.restart();
+        assert!(
+            owner.sync.pull_remote(&mut owner.store, false).is_err()
+                || owner.sync.status_remote(&mut owner.store).expect("st")["state"] != "IN_SYNC"
+        );
+
+        // RECOVERY.md Step 3: move aside sync-repo + sync-index.json, reclone trusted
+        // remote, pull + push -> IN_SYNC with all secrets preserved!
+        let remote = root.path().join("remote.git");
+        run_recovery_clone_step(&remote, &mut owner);
+        assert_eq!(
+            owner.sync.status_remote(&mut owner.store).expect("st")["state"],
+            "IN_SYNC"
+        );
+        assert_eq!(
+            owner
+                .store
+                .reveal("Example", "STALE_INDEX_SECRET", "human")
+                .expect("secret preserved")
+                .value
+                .expose(),
+            "synthetic-stale-ok"
+        );
+    }
 }

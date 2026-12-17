@@ -676,6 +676,25 @@ impl World {
             );
         }
 
+        // Atomicity invariant: a non-Void pending control transition must never
+        // share its prepared head with a `canceling: true` discarded entry
+        // (that split-brain state only occurs after a crash between two index
+        // writes when replacing Pending(E) with PendingVoid(E)).
+        if let Some(t) = &idx.transition {
+            if t.control.as_ref().is_some_and(|p| p.void.is_none()) {
+                if let Ok(staged_auth) = t.control_history() {
+                    let h = staged_auth.head();
+                    assert!(
+                        !idx.discarded_changes
+                            .iter()
+                            .any(|d| d.canceling && d.heads.iter().any(|ah| ah.head == h)),
+                        "[{}] ATOMICITY VIOLATION ({context}): head {h} is simultaneously Pending (non-Void) and Tracked (canceling: true)\nidx={idx:?}",
+                        self.label
+                    );
+                }
+            }
+        }
+
         // Invariant 2: status_remote NEVER reports IN_SYNC while any entry is
         // still tracked (pending transition, discarded/delivered notice, or
         // unverified pull).
@@ -944,12 +963,17 @@ impl World {
             self.step_log
                 .push(format!("recover.ack_delivered -> {out:?}"));
             let out = out.expect("ack delivered");
-            assert_eq!(out["deliveredOnRemote"], true, "{out}");
-            assert_eq!(out["pinned"], true, "{out}");
-            assert!(
-                !str_of(&out, "undoCommand").is_empty(),
-                "must name undo command: {out}"
-            );
+            if out["canceled"] == true || out["dismissed"].is_string() {
+                self.record_forbidden_if_done(&out, Op::Cancel);
+                self.honest_main = self.main_head();
+            } else {
+                assert_eq!(out["deliveredOnRemote"], true, "{out}");
+                assert_eq!(out["pinned"], true, "{out}");
+                assert!(
+                    !str_of(&out, "undoCommand").is_empty(),
+                    "must name undo command: {out}"
+                );
+            }
         }
     }
 }
@@ -1492,8 +1516,20 @@ fn control_state_machine_crash_after_every_index_write_and_git_step() {
         let _ = w.run_op(Op::Change(ChangeKind::ApproveJoining));
         w.configure_host(post);
         w.owner.sync.fetch_refs().expect("fetch_refs");
-        w.owner.sync.prepare_ff(&w.owner.store).expect("prepare_ff");
-        w.owner.sync.merge_fetched().expect("merge_fetched");
+        let head_before = w.owner.sync.git.head();
+        let prep = w.owner.sync.prepare_ff(&w.owner.store);
+        if matches!(post, HostBehavior::ShowInvalid) {
+            let err = prep.expect_err("verify-before-move must refuse invalid commit");
+            assert_eq!(err.code, "SIGNATURE_INVALID", "{err}");
+            assert_eq!(
+                w.owner.sync.git.head(),
+                head_before,
+                "failed verification must leave HEAD untouched"
+            );
+        } else {
+            prep.expect("prepare_ff");
+            w.owner.sync.merge_fetched().expect("merge_fetched");
+        }
         // Crash BEFORE reload_and_pull / check!
         w.owner.restart();
         w.assert_invariants("C08 post-crash");
@@ -1564,6 +1600,7 @@ fn control_state_machine_crash_after_every_index_write_and_git_step() {
                     kind: control::VoidKind::Cancel,
                     target: w.joining_id.clone(),
                     replacing: vec![d],
+                    rewind_delivered: false,
                 }),
                 Some((change, vec![head])),
             )
@@ -1631,32 +1668,56 @@ fn control_state_machine_crash_after_every_index_write_and_git_step() {
         w.recover_and_verify_all_invariants();
     }
 
-    // C15-C17: UnverifiedPull crash points:
+    // C15-C17: UnverifiedPull crash points (on a verified commit that crashes
+    // before verification clears unverified_pull, plus proof that ShowInvalid
+    // is rejected before moving HEAD):
     //   C15: crash after prepare_ff writes UnverifiedPull before merge_fetched
-    //   C16: crash after merge_fetched onto Bad1 before check, then host hides Bad1
+    //   C16: crash after merge_fetched before reload_and_pull, then host hides it
     //   C17: crash after reset_hard(base) before write_index clears UnverifiedPull
+    {
+        let mut w = tpl.spawn("C15:show_invalid_refused_before_move");
+        let head_before = w.owner.sync.git.head();
+        w.configure_host(HostBehavior::ShowInvalid);
+        w.owner.sync.fetch_refs().expect("fetch");
+        let err = w
+            .owner
+            .sync
+            .prepare_ff(&w.owner.store)
+            .expect_err("invalid commit must fail verify-before-move");
+        assert_eq!(err.code, "SIGNATURE_INVALID", "{err}");
+        assert_eq!(w.owner.sync.git.head(), head_before);
+        assert!(w.owner.index().unverified_pull.is_none());
+        w.configure_host(HostBehavior::Hide);
+        w.recover_and_verify_all_invariants();
+    }
     for case in [
         "before_ff",
         "after_ff_then_hide",
         "after_reset_before_index_clear",
     ] {
         let mut w = tpl.spawn(&format!("C15-C17:unverified_pull_{case}"));
-        w.configure_host(HostBehavior::ShowInvalid);
+        let base = w.honest_main.clone();
+        w.configure_host(HostBehavior::PeerAdvance);
         w.owner.sync.fetch_refs().expect("fetch");
         w.owner.sync.prepare_ff(&w.owner.store).expect("prepare_ff");
         assert!(w.owner.index().unverified_pull.is_some());
-        if case != "before_ff" {
-            w.owner.sync.merge_fetched().expect("ff onto bad");
+        if case == "before_ff" {
+            // Simulate crash right after write_index(unverified_pull) before
+            // fast_forward moved HEAD.
+            w.owner.sync.git.reset_hard(&base).expect("simulate pre-ff");
         }
         if case == "after_reset_before_index_clear" {
-            let base = w.honest_main.clone();
             w.owner.sync.git.reset_hard(&base).expect("reset");
             // Simulate crash right after reset_hard before write_index cleared unverified_pull!
             assert!(w.owner.index().unverified_pull.is_some());
         }
         w.owner.restart();
-        w.configure_host(HostBehavior::Hide);
-        w.configure_host(HostBehavior::PeerAdvance);
+        if case == "after_ff_then_hide" {
+            // Host withdraws the verified commit before reload_and_pull pins it.
+            w.set_main(&base);
+            w.honest_main = base;
+            w.configure_host(HostBehavior::PeerAdvance);
+        }
         w.assert_invariants(&format!("unverified_pull {case}"));
         w.recover_and_verify_all_invariants();
     }
@@ -1938,5 +1999,714 @@ fn control_state_machine_multi_entry_all_change_kinds_and_peer_withheld_acceptan
             Some("synthetic-peer-after-withheld")
         );
         w.recover_and_verify_all_invariants();
+    }
+}
+
+fn orphan_stage_dirs(data_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(data_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            let id = name.strip_prefix("sync-control-")?;
+            is_hex(id, 32).then_some(name)
+        })
+        .collect()
+}
+
+fn run_auto_crash_sweep<S, O, P>(tpl: &Template, name: &str, setup: S, op: O, post_crash: P)
+where
+    S: Fn(&mut World),
+    O: Fn(&mut World),
+    P: Fn(&mut World),
+{
+    let mut rec_world = tpl.spawn(&format!("auto_crash_record:{name}"));
+    setup(&mut rec_world);
+    let points = {
+        let _guard = crate::crash_hook::arm_record();
+        op(&mut rec_world);
+        crate::crash_hook::recorded()
+    };
+    assert!(
+        !points.is_empty(),
+        "[{name}] expected automatic crash points to be recorded"
+    );
+    assert!(
+        points.iter().any(|p| p.kind == "index_write"),
+        "[{name}] expected at least one index_write crash point, got {points:?}"
+    );
+    assert!(
+        points.iter().any(|p| p.kind == "git"),
+        "[{name}] expected at least one git crash point, got {points:?}"
+    );
+
+    for (idx, point) in points.iter().enumerate() {
+        let label = format!("auto_crash:{name}[{idx}:{}:{}]", point.kind, point.detail);
+        let mut w = tpl.spawn(&label);
+        setup(&mut w);
+        let res = {
+            let _guard = crate::crash_hook::arm_fire(idx);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&mut w)))
+        };
+        match res {
+            Ok(()) => {}
+            Err(payload) => {
+                if payload
+                    .downcast_ref::<crate::crash_hook::CrashInjected>()
+                    .is_none()
+                {
+                    std::panic::resume_unwind(payload);
+                }
+            }
+        }
+        w.owner.restart();
+        post_crash(&mut w);
+        w.assert_invariants(&format!("post-crash {label}"));
+        w.recover_and_verify_all_invariants();
+        let leftover = orphan_stage_dirs(w.owner.store.data_dir());
+        assert!(
+            leftover.is_empty(),
+            "[{label}] leftover sync-control-* staging dirs after recovery: {leftover:?}"
+        );
+    }
+}
+
+#[test]
+fn automatic_crash_hook_control_and_void_matrix() {
+    let tpl = Template::build();
+
+    // 1. Approve + push_remote (honest delivery).
+    run_auto_crash_sweep(
+        &tpl,
+        "approve_push",
+        |_| {},
+        |w| {
+            w.owner
+                .sync
+                .approve(&mut w.owner.store, &w.joining_id, &w.joining_code)
+                .expect("approve");
+            let _ = w.owner.sync.push_remote(&mut w.owner.store, None);
+        },
+        |w| {
+            w.honest_main = w.main_head();
+        },
+    );
+
+    // 2. Cancel a prepared pending approval -> atomic Void staging + push.
+    //    Injects a crash automatically after EVERY write_index and Git step
+    //    inside cancel_control / stage_control_with_void / deliver.
+    run_auto_crash_sweep(
+        &tpl,
+        "cancel_pending_void",
+        |w| {
+            w.configure_host(HostBehavior::AcceptReportRejectHide);
+            let _ = w.run_op(Op::Change(ChangeKind::ApproveJoining));
+            w.owner.set_receivepack(None);
+        },
+        |w| {
+            let out = w.owner.sync.cancel_control(&mut w.owner.store);
+            if let Ok(ref v) = out {
+                w.record_forbidden_if_done(v, Op::Cancel);
+            }
+        },
+        |w| {
+            w.honest_main = w.main_head();
+            // Every crash point during cancel_pending_void against an honest
+            // remote must observe one of the 3 exact atomic states:
+            // (a) pre-stage: non-Void Pending(E) with empty discarded_changes,
+            // (b) post-stage: PendingVoid(E) with Tracked(E, canceling=true),
+            // (c) post-delivery: no transition/discarded_changes and E in abandoned_heads.
+            let idx = w.owner.index();
+            let e_head = w
+                .withheld
+                .last()
+                .expect("withheld entry captured")
+                .head
+                .clone();
+            let has_non_void = idx
+                .transition
+                .as_ref()
+                .and_then(|t| t.control.as_ref())
+                .is_some_and(|p| p.void.is_none());
+            let has_void = idx
+                .transition
+                .as_ref()
+                .and_then(|t| t.control.as_ref())
+                .is_some_and(|p| p.void.is_some());
+            let tracked_cancel = idx
+                .discarded_changes
+                .iter()
+                .any(|d| d.canceling && d.heads.iter().any(|h| h.head == e_head));
+            let abandoned = idx.abandoned_heads.iter().any(|a| a.head == e_head);
+            let atomic_state = (has_non_void && idx.discarded_changes.is_empty() && !abandoned)
+                || (has_void && tracked_cancel && !abandoned)
+                || (idx.transition.is_none() && idx.discarded_changes.is_empty() && abandoned);
+            assert!(
+                atomic_state,
+                "[{}] non-atomic intermediate state during cancel_pending_void: has_non_void={has_non_void} has_void={has_void} tracked_cancel={tracked_cancel} abandoned={abandoned} idx={idx:?}",
+                w.label
+            );
+        },
+    );
+}
+
+#[test]
+fn automatic_crash_hook_dismiss_void_matrix() {
+    let tpl = Template::build();
+
+    // 3. Dismiss a discarded approval -> atomic Void staging + push.
+    run_auto_crash_sweep(
+        &tpl,
+        "dismiss_discarded_void",
+        |w| {
+            w.configure_host(HostBehavior::Reject);
+            let _ = w.run_op(Op::Change(ChangeKind::ApproveJoining));
+            w.configure_host(HostBehavior::PeerAdvance);
+            let _ = w.run_op(Op::Push);
+            let _ = w.run_op(Op::Pull);
+            assert!(!w.owner.index().discarded_changes.is_empty());
+        },
+        |w| {
+            let target = w.joining_id.clone();
+            let out = w.owner.sync.dismiss_discard(&mut w.owner.store, &target);
+            if let Ok(ref v) = out {
+                w.record_forbidden_if_done(v, Op::DismissJoining);
+            }
+        },
+        |w| {
+            w.honest_main = w.main_head();
+        },
+    );
+}
+
+#[test]
+fn automatic_crash_hook_rewind_void_matrix() {
+    let tpl = Template::build();
+
+    // 4. Cancel a pinned CONTROL_DELIVERED entry after the host hides it back
+    //    to the pre-change commit (rewind_delivered Void path).
+    run_auto_crash_sweep(
+        &tpl,
+        "cancel_hidden_pinned_delivery",
+        |w| {
+            let honest_before = w.honest_main.clone();
+            w.configure_host(HostBehavior::AcceptReportRejectHide);
+            let _ = w.run_op(Op::Change(ChangeKind::ApproveJoining));
+            w.configure_host(HostBehavior::ShowWithheldSplice);
+            let _ = w.run_op(Op::Cancel);
+            w.configure_host(HostBehavior::ShowWithheldExact);
+            let err = w.run_op(Op::Pull).expect_err("CONTROL_DELIVERED");
+            assert_eq!(err.code, "CONTROL_DELIVERED", "{err}");
+            // Host hides the pinned entry back to honest_before.
+            w.set_main(&honest_before);
+            w.honest_main = honest_before;
+            w.owner.set_receivepack(None);
+        },
+        |w| {
+            let out = w.owner.sync.cancel_control(&mut w.owner.store);
+            if let Ok(ref v) = out {
+                w.record_forbidden_if_done(v, Op::Cancel);
+            }
+        },
+        |w| {
+            w.honest_main = w.main_head();
+        },
+    );
+
+    // 5. Explicit orphan sync-control-<32hex> cleanup preserves unrelated dirs.
+    {
+        let mut w = tpl.spawn("orphan_stage_sweep");
+        let orphan = w
+            .owner
+            .store
+            .data_dir()
+            .join("sync-control-0123456789abcdef0123456789abcdef");
+        let keep = w.owner.store.data_dir().join("sync-control-keep");
+        std::fs::create_dir_all(&orphan).expect("orphan dir");
+        std::fs::create_dir_all(&keep).expect("keep dir");
+        w.owner.pull_ok();
+        assert!(
+            !orphan.exists(),
+            "orphan sync-control-<32hex> must be swept"
+        );
+        assert!(keep.exists(), "non-stage folder must not be touched");
+    }
+}
+
+#[test]
+fn automatic_crash_hook_pull_and_unpushed_race_matrix() {
+    let tpl = Template::build();
+
+    // 1. Pull with peer advance, then crash at every index write / git step.
+    run_auto_crash_sweep(
+        &tpl,
+        "pull_peer_advance",
+        |w| {
+            w.configure_host(HostBehavior::PeerAdvance);
+        },
+        |w| {
+            let _ = w.owner.sync.pull_remote(&mut w.owner.store, false);
+        },
+        |_| {},
+    );
+
+    // 2. Unpushed local data commit racing peer's push, crashing at every
+    //    verify-before-move / index-write / reset step. Local secret must survive!
+    run_auto_crash_sweep(
+        &tpl,
+        "pull_unpushed_data_race",
+        |w| {
+            tests::set(&mut w.owner.store, "LOCAL_CRASH_SECRET", "synthetic-local");
+            let staged = w
+                .owner
+                .sync
+                .stage_push(&w.owner.store, Some("unpushed local data"))
+                .expect("stage local data");
+            assert!(staged.commit.as_ref().is_some_and(|c| c.committed));
+            w.configure_host(HostBehavior::PeerAdvance);
+        },
+        |w| {
+            let _ = w.owner.sync.pull_remote(&mut w.owner.store, false);
+        },
+        |w| {
+            assert_eq!(
+                w.owner.reveal_example("LOCAL_CRASH_SECRET").as_deref(),
+                Some("synthetic-local"),
+                "unpushed local vault edit must never be lost on crash"
+            );
+        },
+    );
+}
+
+#[test]
+fn status_never_hides_unverified_pull() {
+    let tpl = Template::build();
+    let mut w = tpl.spawn("status_unverified_pull");
+
+    // Peer pushes a heartbeat-only commit so there is zero record drift:
+    // incoming == 0, outgoing == 0, conflicts == 0, ahead == 0, behind == 0
+    // after prepare_ff. Only idx.unverified_pull distinguishes this from IN_SYNC!
+    let hb_rel = format!("peers/{}.json", w.peer.id);
+    let hb_path = w.peer.sync.rel(&hb_rel);
+    let mut signed = read_json(&hb_path, MAX_SMALL).expect("peer heartbeat");
+    signed["beat"]["at"] = json!("2026-12-17T12:00:00.000Z");
+    let peer_keys = w.peer.sync.keys(&w.peer.store).expect("peer keys");
+    signed["signature"] = json!(peer_keys.sign(HEARTBEAT_CONTEXT, &signed["beat"]));
+    write_json(&hb_path, &signed).expect("write heartbeat");
+    assert!(
+        w.peer
+            .sync
+            .git
+            .commit_paths(&[hb_rel], "peer heartbeat only", &[])
+            .ok
+    );
+    assert!(w.peer.sync.git.push().ok);
+    w.honest_main = w.main_head();
+
+    // Owner fetches and runs prepare_ff (records unverified_pull and moves HEAD
+    // to remote_head), then crashes BEFORE reload_and_pull clears unverified_pull.
+    w.owner.sync.fetch_refs().expect("fetch_refs");
+    w.owner.sync.prepare_ff(&w.owner.store).expect("prepare_ff");
+    w.owner.restart();
+    assert!(w.owner.index().unverified_pull.is_some());
+
+    let local_st = w.owner.sync.status(&mut w.owner.store).expect("status");
+    assert_eq!(local_st["unverifiedPull"], true, "{local_st}");
+    let st = w
+        .owner
+        .sync
+        .status_remote(&mut w.owner.store)
+        .expect("status_remote");
+    assert_eq!(st["ahead"], 0, "{st}");
+    assert_eq!(st["behind"], 0, "{st}");
+    assert_eq!(st["outgoing"], 0, "{st}");
+    assert_eq!(st["incoming"]["added"], 0, "{st}");
+    assert_eq!(st["incoming"]["updated"], 0, "{st}");
+    assert_eq!(st["incoming"]["deleted"], 0, "{st}");
+    assert!(st["error"].is_null(), "{st}");
+    assert_eq!(st["unverifiedPull"], true, "{st}");
+    assert_ne!(
+        st["state"], "IN_SYNC",
+        "status_remote must NEVER report IN_SYNC while unverified_pull is set: {st}"
+    );
+    assert_eq!(st["state"], "RECORDS_OUT_OF_SYNC", "{st}");
+
+    // Ordinary pull finishes verification and reaches IN_SYNC.
+    w.owner.pull_ok();
+    assert!(w.owner.index().unverified_pull.is_none());
+    let done = w
+        .owner
+        .sync
+        .status_remote(&mut w.owner.store)
+        .expect("status after pull");
+    assert_eq!(done["unverifiedPull"], false, "{done}");
+    assert_eq!(done["state"], "IN_SYNC", "{done}");
+}
+
+#[test]
+fn model_fetch_unpushed_commit_lock_during_fetch_and_honest_two_device_races() {
+    let tpl = Template::build();
+
+    // ── Part A: Sync::fetch() / sync pending never moves HEAD ───────────────
+    {
+        let mut w = tpl.spawn("A1:sync_fetch_bad_then_hide");
+        let head_before = w.owner.sync.git.head();
+        w.configure_host(HostBehavior::ShowInvalid);
+        w.owner.sync.fetch().expect("sync.fetch");
+        let _ = w.owner.sync.pending(&w.owner.store).expect("sync.pending");
+        assert_eq!(
+            w.owner.sync.git.head(),
+            head_before,
+            "Sync::fetch + pending must not move HEAD"
+        );
+        w.configure_host(HostBehavior::Hide);
+        let st = w
+            .owner
+            .sync
+            .status_remote(&mut w.owner.store)
+            .expect("status");
+        assert_eq!(st["state"], "IN_SYNC", "{st}");
+    }
+    {
+        let mut w = tpl.spawn("A2:sync_fetch_with_withheld_approval_then_cancel");
+        w.configure_host(HostBehavior::AcceptReportRejectHide);
+        let _ = w.run_op(Op::Change(ChangeKind::ApproveJoining));
+        let head_before = w.owner.sync.git.head();
+        w.configure_host(HostBehavior::ShowInvalid);
+        w.owner.sync.fetch().expect("sync.fetch");
+        let _ = w.owner.sync.pending(&w.owner.store).expect("sync.pending");
+        assert_eq!(w.owner.sync.git.head(), head_before);
+        w.configure_host(HostBehavior::Hide);
+        w.owner.set_receivepack(None);
+        let canceled = w
+            .owner
+            .sync
+            .cancel_control(&mut w.owner.store)
+            .expect("cancel publishes Void instead of pushing withheld approval");
+        assert_eq!(canceled["canceled"], true, "{canceled}");
+        let keys = w.owner.sync.keys(&w.owner.store).expect("keys");
+        assert!(
+            !w.owner
+                .sync
+                .authority(&keys)
+                .expect("auth")
+                .trusted()
+                .contains_key(&w.joining_id),
+            "canceled approval must never be admitted"
+        );
+        w.honest_main = w.main_head();
+        w.recover_and_verify_all_invariants();
+    }
+
+    // ── Part B: One unpushed local commit + pull under bad commit & hide ────
+    {
+        let mut w = tpl.spawn("B:unpushed_local_commit_bad_then_hide");
+        tests::set(&mut w.owner.store, "LOCAL_UNPUSHED", "synthetic-unpushed");
+        let staged = w
+            .owner
+            .sync
+            .stage_push(&w.owner.store, Some("local data"))
+            .expect("stage local data");
+        assert!(staged.commit.as_ref().is_some_and(|c| c.committed));
+        let head_local = w.owner.sync.git.head();
+        w.configure_host(HostBehavior::ShowInvalid);
+        let err = w
+            .owner
+            .sync
+            .pull_remote(&mut w.owner.store, false)
+            .expect_err("invalid remote refused with unpushed local commit");
+        assert_eq!(err.code, "SIGNATURE_INVALID", "{err}");
+        assert_eq!(
+            w.owner.sync.git.head(),
+            head_local,
+            "failed pull must leave unpushed HEAD untouched"
+        );
+        w.configure_host(HostBehavior::Hide);
+        w.owner.pull_ok();
+        w.owner.push_ok();
+        w.honest_main = w.main_head();
+        w.peer.pull_ok();
+        assert_eq!(
+            w.peer.reveal_example("LOCAL_UNPUSHED").as_deref(),
+            Some("synthetic-unpushed")
+        );
+        w.recover_and_verify_all_invariants();
+    }
+
+    // ── Part C: Vault locks during fetch (both invalid & valid remote) ──────
+    for behavior in [HostBehavior::ShowInvalid, HostBehavior::PeerAdvance] {
+        let mut w = tpl.spawn(&format!("C:lock_during_fetch({behavior:?})"));
+        let head_before = w.owner.sync.git.head();
+        w.configure_host(behavior);
+        w.owner.sync.fetch_refs().expect("fetch_refs");
+        w.owner.store.lock();
+        let locked = w
+            .owner
+            .sync
+            .prepare_ff(&w.owner.store)
+            .expect_err("locked vault must refuse prepare_ff");
+        assert_eq!(locked.code, "PAUSED_LOCKED", "{locked}");
+        assert_eq!(
+            w.owner.sync.git.head(),
+            head_before,
+            "locked vault during fetch must leave HEAD untouched"
+        );
+        w.owner
+            .store
+            .unlock(&vaultos_core::SecretString::new(TEST_PW), None)
+            .expect("unlock");
+        assert!(w.owner.index().unverified_pull.is_none());
+        if matches!(behavior, HostBehavior::ShowInvalid) {
+            w.configure_host(HostBehavior::Hide);
+        }
+        w.recover_and_verify_all_invariants();
+    }
+
+    // ── Part D: Two honest devices racing EVERY access-change kind vs data ──
+    for kind in ["approve", "role", "scope", "remove", "void"] {
+        let dir = tempfile::tempdir().expect("race dir");
+        let root = dir.path();
+        assert!(Command::new("git")
+            .args(["init", "--quiet", "--bare", "-b", "main"])
+            .arg(root.join("remote.git"))
+            .status()
+            .expect("init bare")
+            .success());
+        let mut owner = Node::create(root, "Owner");
+        tests::set(&mut owner.store, "INIT", "synthetic-init");
+        owner.push_ok();
+
+        let mut peer = Node::create(root, "Peer");
+        peer.sync
+            .approve(&mut peer.store, &owner.id, &owner.code)
+            .expect("pin owner");
+        assert_eq!(peer.push_ok()["pending"], true);
+        owner.pull_ok();
+        owner
+            .sync
+            .approve(&mut owner.store, &peer.id, &peer.code)
+            .expect("approve peer");
+        owner.push_ok();
+        peer.pull_ok();
+        peer.push_ok();
+        owner.pull_ok();
+
+        // Add a third device for role/scope/remove races, or a waiting fourth
+        // device for approve/void races.
+        let mut third = Node::create(root, "Third");
+        third
+            .sync
+            .approve(&mut third.store, &owner.id, &owner.code)
+            .expect("pin owner");
+        assert_eq!(third.push_ok()["pending"], true);
+        owner.pull_ok();
+        if matches!(kind, "role" | "scope" | "remove") {
+            owner
+                .sync
+                .approve(&mut owner.store, &third.id, &third.code)
+                .expect("approve third");
+            owner.push_ok();
+            peer.pull_ok();
+            third.pull_ok();
+            third.push_ok();
+            owner.pull_ok();
+            peer.pull_ok();
+        } else {
+            peer.pull_ok();
+        }
+
+        // Peer writes a local secret and commits its data push locally (for the
+        // OLD recipient set) BEFORE Owner's access change lands.
+        let secret_key = format!("RACE_DATA_{}", kind.to_uppercase());
+        let secret_val = format!("synthetic-race-{kind}");
+        tests::set(&mut peer.store, &secret_key, &secret_val);
+        let staged = peer
+            .sync
+            .stage_push(&peer.store, Some("peer racing data push"))
+            .expect("stage peer data");
+        let old_data_commit = staged
+            .commit
+            .as_ref()
+            .and_then(|c| c.sha.clone())
+            .expect("old data sha");
+
+        // Owner concurrently pushes the access change first.
+        match kind {
+            "approve" => {
+                owner
+                    .sync
+                    .approve(&mut owner.store, &third.id, &third.code)
+                    .expect("approve");
+                owner.push_ok();
+            }
+            "role" => {
+                owner
+                    .sync
+                    .set_role(&mut owner.store, &third.id, Role::Owner)
+                    .expect("role");
+            }
+            "scope" => {
+                let (pid, _) = owner
+                    .store
+                    .find_project("Example")
+                    .expect("project")
+                    .expect("Example");
+                let tag = project_tag(&pid);
+                let out = owner
+                    .sync
+                    .scope_set(
+                        &mut owner.store,
+                        &format!("tag:{tag}"),
+                        &[owner.id.clone(), peer.id.clone()],
+                    )
+                    .expect("scope set");
+                assert_eq!(out["delivered"], true, "{out}");
+            }
+            "remove" => {
+                let out = owner
+                    .sync
+                    .untrust_remote(&mut owner.store, &third.id)
+                    .expect("remove third");
+                assert_eq!(out["delivered"], true, "{out}");
+            }
+            "void" => {
+                owner.set_receivepack(Some("false"));
+                let _ = owner.sync.approve(&mut owner.store, &third.id, &third.code);
+                let _ = owner.sync.push_remote(&mut owner.store, None);
+                owner.set_receivepack(None);
+                let canceled = owner
+                    .sync
+                    .cancel_control(&mut owner.store)
+                    .expect("void cancel");
+                assert_eq!(canceled["canceled"], true, "{canceled}");
+            }
+            _ => unreachable!(),
+        }
+
+        // Peer's racing data push loses with REMOTE_CHANGED (never blindly rebased!).
+        let lost = peer.sync.deliver(&staged);
+        assert_eq!(lost["delivered"], false, "[{kind}] {lost}");
+        assert_eq!(lost["code"], "REMOTE_CHANGED", "[{kind}] {lost}");
+
+        // Peer recovers with ordinary commands (confirming removal first if `remove`),
+        // drops old_data_commit, re-encrypts for NEW recipients, and reaches IN_SYNC.
+        if kind == "remove" {
+            let err = peer
+                .sync
+                .pull_remote(&mut peer.store, false)
+                .expect_err("peer confirms removal");
+            assert!(err.message.contains("vaultos sync untrust"), "{err}");
+            peer.sync
+                .untrust_remote(&mut peer.store, &third.id)
+                .expect("confirm removal");
+        }
+        peer.pull_ok();
+        peer.push_ok();
+        assert_eq!(
+            peer.sync
+                .status_remote(&mut peer.store)
+                .expect("peer status")["state"],
+            "IN_SYNC",
+            "[{kind}] peer must reach IN_SYNC"
+        );
+
+        // Owner pulls and gets Peer's racing secret without losing anything.
+        owner.pull_ok();
+        assert_eq!(
+            owner
+                .sync
+                .status_remote(&mut owner.store)
+                .expect("owner status")["state"],
+            "IN_SYNC",
+            "[{kind}] owner must reach IN_SYNC"
+        );
+        assert_eq!(
+            owner.reveal_example(&secret_key).as_deref(),
+            Some(secret_val.as_str()),
+            "[{kind}] owner must receive peer's racing secret"
+        );
+
+        // Old-recipient data commit must NEVER appear in remote history, and
+        // excluded/removed Third must NOT be able to decrypt Peer's racing secret!
+        let remote_main = run_git(&root.join("remote.git"), &["rev-parse", "refs/heads/main"]);
+        let ancestors = run_git(&root.join("remote.git"), &["rev-list", &remote_main]);
+        assert!(
+            !ancestors.lines().any(|line| line == old_data_commit),
+            "[{kind}] old-recipient commit {old_data_commit} must not be published in remote history"
+        );
+        if matches!(kind, "scope" | "remove") {
+            let _ = third.sync.pull_remote(&mut third.store, false);
+            assert!(
+                third.reveal_example(&secret_key).is_none(),
+                "[{kind}] excluded/removed device must never decrypt racing secret"
+            );
+        }
+    }
+
+    // ── Part E: Negative safety — never drop unpushed control or peer record ─
+    {
+        let mut w = tpl.spawn("E1:never_drop_unpushed_control_commit");
+        // Manually commit a control-file change locally on Owner while Peer advances remote.
+        let auth_path = w.owner.sync.dir(AUTHORITY);
+        let mut bytes = std::fs::read(&auth_path).expect("auth bytes");
+        bytes.push(b'\n');
+        std::fs::write(&auth_path, &bytes).expect("touch auth");
+        assert!(
+            w.owner
+                .sync
+                .git
+                .commit_paths(&[AUTHORITY.to_owned()], "unpushed control touch", &[])
+                .ok
+        );
+        let head_before = w.owner.sync.git.head();
+        w.configure_host(HostBehavior::PeerAdvance);
+        let err = w
+            .owner
+            .sync
+            .pull_remote(&mut w.owner.store, false)
+            .expect_err("must refuse dropping unpushed control commit");
+        assert_eq!(err.code, "GIT_HISTORY_DIVERGED", "{err}");
+        assert_eq!(w.owner.sync.git.head(), head_before);
+    }
+    {
+        let mut w = tpl.spawn("E2:never_drop_another_devices_record");
+        // Peer has a record on disk; Owner adds a fake unpushed commit modifying
+        // a record file that Owner's manifest does NOT attribute to Owner.
+        let before_recs: BTreeSet<String> =
+            w.owner.sync.sync_files("records").into_iter().collect();
+        tests::set(&mut w.peer.store, "PEER_OWNED_REC", "synthetic-peer-rec");
+        w.peer.push_ok();
+        w.owner.pull_ok();
+        let peer_rec = w
+            .owner
+            .sync
+            .sync_files("records")
+            .into_iter()
+            .find(|rel| !before_recs.contains(rel))
+            .expect("peer-owned record file");
+        let peer_rec_rel = format!("records/{peer_rec}");
+        let rec_path = w.owner.sync.dir("records").join(&peer_rec);
+        let mut raw = std::fs::read(&rec_path).expect("read peer rec");
+        raw.push(0);
+        std::fs::write(&rec_path, &raw).expect("modify peer rec");
+        assert!(
+            w.owner
+                .sync
+                .git
+                .commit_paths(&[peer_rec_rel], "local edit of peer file", &[])
+                .ok
+        );
+        let head_before = w.owner.sync.git.head();
+        tests::set(&mut w.peer.store, "PEER_NEXT_REC", "synthetic-peer-next");
+        w.peer.push_ok();
+        let err = w
+            .owner
+            .sync
+            .pull_remote(&mut w.owner.store, false)
+            .expect_err("must refuse dropping commit touching another device's record");
+        assert_eq!(err.code, "GIT_HISTORY_DIVERGED", "{err}");
+        assert_eq!(w.owner.sync.git.head(), head_before);
     }
 }
