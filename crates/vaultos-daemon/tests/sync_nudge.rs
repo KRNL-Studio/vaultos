@@ -318,3 +318,153 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         assert!(verified.find_item("Example", key).expect("find").is_some());
     }
 }
+
+/// The host can retain a rejected push and later use it as a merge parent.
+/// Neither a manual pull nor a pull-only nudge may let that erase a newer
+/// restriction, even though the merge contains the exact prepared commit.
+fn replay_after_restriction(nudged: bool) {
+    let root = tempfile::tempdir().expect("test directory");
+    let remote = root.path().join("remote.git");
+    let [(_, mut a, sa), (home, mut b, sb)] = paired(root.path());
+    let owner = sa.identity(&a).expect("owner");
+    let other = sb.identity(&b).expect("second owner");
+    let other_id = other["id"].as_str().expect("id");
+    sa.set_role(&mut a, other_id, vaultos_sync::Role::Owner)
+        .expect("promote second owner");
+    let (_, mut c, sc, server) = setup(root.path(), "excluded", &remote);
+    sc.approve(
+        &mut c,
+        owner["id"].as_str().expect("id"),
+        owner["code"].as_str().expect("code"),
+    )
+    .expect("pin sponsor");
+    sc.push_remote(&c, None).expect("submit");
+    let server_id = server["id"].as_str().expect("id");
+    sa.approve(&mut a, server_id, server["code"].as_str().expect("code"))
+        .expect("admit server");
+    sa.push_remote(&a, None).expect("publish admission");
+    a.create_project("Work", "human").expect("project");
+    sa.push_remote(&a, None).expect("publish open project");
+    sb.pull_remote(&mut b, false).expect("pull open project");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(sb.repo())
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "synthetic Git command failed");
+        String::from_utf8(out.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    };
+    git(&["config", "remote.origin.receivepack", "false"]);
+    let failed = sb
+        .set_role(&mut b, server_id, vaultos_sync::Role::Owner)
+        .expect("rejected proposal");
+    assert_eq!(failed["code"], "PUSH_REJECTED");
+    let proposal = failed["sourceCommit"].as_str().expect("prepared commit");
+    let mut manual = Some(b);
+    let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("loopback")
+        .local_addr()
+        .expect("address");
+    let receiver = nudged.then(|| {
+        drop(manual.take());
+        let running = Running::start(&home, &port.to_string());
+        running.wait_for(15, |s| s["state"] == "PUSH_NOT_DELIVERED");
+        running
+    });
+    git(&["config", "--unset", "remote.origin.receivepack"]);
+    let owners = [
+        owner["id"].as_str().expect("id").to_owned(),
+        other_id.into(),
+    ];
+    assert_eq!(
+        sa.scope_set(&mut a, "Work", &owners).expect("restrict")["delivered"],
+        true
+    );
+    let restricted = sa.git.head().expect("restricted commit");
+    if let Some(running) = &receiver {
+        let before = running.status();
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("sender")
+            .send_to(&[1], port)
+            .expect("nudge");
+        let after = running.wait_for(10, |_| sb.git.head().as_ref() == Some(&restricted));
+        assert_eq!(after["lastAttemptAt"], before["lastAttemptAt"]);
+    } else {
+        sb.pull_remote(manual.as_mut().expect("manual owner"), false)
+            .expect("pin restriction");
+    }
+    let index = || -> Value {
+        serde_json::from_slice(
+            &std::fs::read(home.join("data").join(vaultos_sync::INDEX_FILE)).expect("read index"),
+        )
+        .expect("index")
+    };
+    let pinned = index();
+    let scopes = pinned["scopes"].as_object().expect("pinned scope");
+    assert_eq!(scopes.len(), 1);
+    let mut owners = owners;
+    owners.sort();
+    assert_eq!(
+        scopes.values().next().expect("Work")["devices"]["only"],
+        json!(owners)
+    );
+
+    // Construct a fast-forward merge in the disposable bare repository.
+    let merge = git(&[
+        "commit-tree",
+        &format!("{proposal}^{{tree}}"),
+        "-p",
+        &restricted,
+        "-p",
+        proposal,
+        "-m",
+        "replay old tree",
+    ]);
+    git(&[
+        "push",
+        "--quiet",
+        remote.to_str().expect("path"),
+        &format!("{merge}:refs/heads/main"),
+    ]);
+    if let Some(running) = receiver {
+        let refusal = running
+            .owner
+            .owner("POST", "/sync", None)
+            .expect("full round");
+        assert_eq!(refusal["state"], "SIGNATURE_INVALID");
+        assert_eq!(refusal["halted"], true);
+        assert!(refusal["error"]
+            .as_str()
+            .expect("reason")
+            .contains("ROLLBACK"));
+    } else {
+        let store = manual.as_mut().expect("manual owner");
+        let refusal = sb.pull_remote(store, false).expect_err("refuse rollback");
+        assert_eq!(refusal.code, "SIGNATURE_INVALID");
+        assert!(refusal.message.contains("ROLLBACK"));
+    }
+    let after = index();
+    for key in ["authority", "scopes", "seenManifests"] {
+        assert_eq!(after[key], pinned[key], "{key}");
+    }
+}
+
+#[test]
+fn a_late_merge_cannot_erase_a_restriction_pinned_by_a_manual_pull() {
+    replay_after_restriction(false);
+}
+
+#[test]
+fn a_full_round_rejects_a_late_merge_after_a_nudge_pins_a_restriction() {
+    replay_after_restriction(true);
+}

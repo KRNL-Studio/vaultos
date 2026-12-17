@@ -13,6 +13,8 @@ pub(super) struct Pending {
     base: String,
     branch: String,
     prepared: Option<Prepared>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +52,50 @@ pub(super) enum Intent {
 
 fn diverged(message: impl Into<String>) -> SyncError {
     SyncError::new("GIT_HISTORY_DIVERGED", message)
+}
+
+impl Index {
+    /// A receipt proves inclusion in Git, not that the proposed tree is
+    /// still safe. Check the prospective pins against the authenticated live
+    /// index, including when recovering a proposal from an older client.
+    fn check_successor(&self, keys: &Keys, auth: &Authority, next: &Index) -> Result<()> {
+        auth.verify_pin(keys, self)?;
+        let manifests_covered = self.seen_manifests.iter().all(|(id, seen)| {
+            match next.seen_manifests.get(id) {
+                Some(new) => {
+                    new.counter > seen.counter
+                        || (new.counter == seen.counter && new.hash == seen.hash)
+                }
+                // A signed removal replaces the manifest with its final counter.
+                None => {
+                    next.confirmed.contains(id)
+                        && auth
+                            .retired
+                            .get(id)
+                            .is_some_and(|last| *last >= seen.counter)
+                }
+            }
+        });
+        if next.authority.as_deref() != Some(auth.head())
+            || next.scopes != auth.scopes
+            || !next.scopes.covers(&self.scopes)
+            || next.sync_version < self.sync_version
+            || next.last_push.as_ref().map(|p| p.counter)
+                < self.last_push.as_ref().map(|p| p.counter)
+            || !self.confirmed.is_subset(&next.confirmed)
+            || !manifests_covered
+            || self.relayed.iter().any(|(path, entry)| {
+                next.scopes.epoch(&entry.project) == entry.epoch
+                    && next.relayed.get(path) != Some(entry)
+            })
+        {
+            return Err(SyncError::new(
+                "SIGNATURE_INVALID",
+                "ROLLBACK of pinned sync state in a pending change",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Delivery {
@@ -144,6 +190,7 @@ impl Sync {
             base,
             branch,
             prepared: None,
+            superseded: false,
         }))
     }
 
@@ -171,6 +218,9 @@ impl Sync {
     }
 
     fn delivery(&self, keys: &Keys, mut idx: Index) -> Result<Delivery> {
+        // Bind both outcomes to the exact index whose pins we check, even
+        // if it changes on disk while we validate the private checkout.
+        let original = sha256_hex(&json_bytes(&idx)?);
         let t = idx
             .transition
             .take()
@@ -179,6 +229,9 @@ impl Sync {
         let pending = t
             .control
             .ok_or_else(|| scope_error("Missing pending delivery"))?;
+        if pending.superseded {
+            return Err(SyncError::new("REMOTE_CHANGED", RETRY));
+        }
         let prepared = pending
             .prepared
             .ok_or_else(|| scope_error("Missing prepared commit"))?;
@@ -187,12 +240,13 @@ impl Sync {
         if accepted.mac.as_ref() != Some(&prepared.index_mac) {
             return Err(scope_error("Changed pending sync index"));
         }
+        idx.check_successor(keys, &stage.read_history()?, &accepted)?;
         idx.mac = Some(idx.mac(keys)?);
         Ok(Delivery {
             base: pending.base,
             branch: pending.branch,
             commit: prepared.commit,
-            original: sha256_hex(&read_regular(&self.index_path(), MAX_VAULT_BYTES)?),
+            original,
             accepted,
             discarded: idx,
             dir,
@@ -215,11 +269,14 @@ impl Sync {
             ));
         }
         let commit = pending.prepared.as_ref().map(|p| p.commit.as_str());
-        match self
-            .git
-            .control_state(&pending.base, commit)
-            .map_err(diverged)?
-        {
+        let state = if pending.superseded {
+            git::ControlState::Advanced
+        } else {
+            self.git
+                .control_state(&pending.base, commit)
+                .map_err(diverged)?
+        };
+        match state {
             git::ControlState::Delivered(_) => {
                 let delivery = self.delivery(keys, idx)?;
                 delivery.finish(self, true)?;
@@ -233,10 +290,20 @@ impl Sync {
                 }
                 Ok(idx)
             }
-            // A pull (including a nudge) can see a competing commit while
-            // approval is waiting for Push. Leave the decision and the
-            // retry notice for the caller that tries to publish the change.
-            git::ControlState::Advanced if matches!(intent, Intent::Observe) => Ok(idx),
+            // Record the lost race *before* a pull can pin newer state. A
+            // later merge may include our commit with an older file tree.
+            // Keep the refusal for the next push, including after a restart.
+            git::ControlState::Advanced if matches!(intent, Intent::Observe) => {
+                if !pending.superseded {
+                    idx.transition
+                        .as_mut()
+                        .and_then(|t| t.control.as_mut())
+                        .expect("pending control")
+                        .superseded = true;
+                    self.write_index(keys, &mut idx)?;
+                }
+                Ok(idx)
+            }
             git::ControlState::Advanced => {
                 let dir = self.stage_dir(t)?;
                 let t = idx.transition.take().expect("pending control");

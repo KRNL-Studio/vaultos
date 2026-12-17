@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "activity/git_tests.rs"]
+mod activity_tests;
+
 struct Peer {
     store: Store,
     sync: Sync,
@@ -562,5 +565,49 @@ fn a_pending_approval_preserves_local_changes_and_a_delivered_one_rejects_rollba
     assert_eq!(owner.pins(), delivered);
 }
 
-#[path = "activity/git_tests.rs"]
-mod activity_tests;
+#[test]
+fn an_old_prepared_index_must_cover_each_live_pin_even_without_a_lost_race_marker() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let pending = Action::Role.run(&mut owner, &peer).expect("proposal");
+    let commit = str_of(&pending, "sourceCommit");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let base = owner.sync.git.head().expect("base");
+    assert!(owner.sync.git.push_control(&base, commit).ok);
+
+    // Simulate an older client that kept the proposal live while advancing
+    // one pin. Each case must fail even though Git confirms the exact commit.
+    let keys = owner.sync.keys(&owner.store).expect("keys");
+    let original = owner.index();
+    for pin in ["history", "counter", "hash", "missing", "scope"] {
+        let mut live = original.clone();
+        let seen = live.seen_manifests.get_mut(&peer.id).expect("peer");
+        match pin {
+            "history" => live.authority = Some("a".repeat(64)),
+            "counter" => seen.counter += 1,
+            "hash" => seen.hash = "b".repeat(64),
+            "missing" => {
+                live.seen_manifests.insert("c".repeat(16), Seen::default());
+            }
+            "scope" => live
+                .scopes
+                .advance(
+                    &"d".repeat(64),
+                    &owner.id,
+                    scope::Devices::Only(BTreeSet::from([owner.id.clone()])),
+                )
+                .expect("scope"),
+            _ => unreachable!(),
+        }
+        owner.sync.write_index(&keys, &mut live).expect("pin");
+        let refusal = owner
+            .sync
+            .reconcile_control(&keys, control::Intent::Observe)
+            .expect_err("reject stale staged pins");
+        assert_eq!(refusal.code, "SIGNATURE_INVALID", "{pin}");
+        assert!(refusal.message.contains("ROLLBACK"), "{pin}");
+        assert_eq!(owner.index().mac, live.mac, "{pin}");
+        assert_eq!(owner.sync.git.head().as_ref(), Some(&base));
+    }
+}
