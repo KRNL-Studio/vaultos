@@ -561,3 +561,5 @@ fn a_pending_approval_preserves_local_changes_and_a_delivered_one_rejects_rollba
     assert!(refused.message.contains("ROLLBACK"));
     assert_eq!(owner.pins(), delivered);
 }
+
+mod conflict_tests;
