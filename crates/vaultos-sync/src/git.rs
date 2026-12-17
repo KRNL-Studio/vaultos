@@ -138,6 +138,43 @@ fn normalize_path(path: &Path) -> PathBuf {
     cleaned
 }
 
+/// Only VaultOS's own `sync-control-<32hex>/checkout` directory may be
+/// registered, removed, or unregistered here, and none of its components may
+/// be a symlink pointing outside the staging folder.
+fn check_staging_checkout(path: &Path) -> Result<(), String> {
+    let is_checkout = path.file_name().and_then(|s| s.to_str()) == Some("checkout");
+    let parent = path.parent();
+    let is_stage_dir = parent
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .and_then(|n| n.strip_prefix("sync-control-"))
+        .is_some_and(|id| super::is_hex(id, 32));
+    if !is_checkout || !is_stage_dir {
+        return Err("Refusing to operate on a path outside VaultOS sync staging".into());
+    }
+    if let Some(parent) = parent {
+        match std::fs::symlink_metadata(parent) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            Ok(_) => return Err("Refusing to use a symlinked sync staging directory".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cannot inspect sync staging directory: {e}")),
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+        Ok(_) => return Err("Refusing to use a symlinked sync staging checkout".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect sync staging checkout: {e}")),
+    }
+    match std::fs::symlink_metadata(path.join(".git")) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+        Ok(_) => return Err("Refusing to use an invalid or symlinked staging .git file".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Cannot inspect sync staging .git file: {e}")),
+    }
+    Ok(())
+}
+
 /// Runs `git` with the arguments every sync command uses. Every path VaultOS hands Git is a
 /// file or folder name, never a pattern: without `--literal-pathspecs` a stray file named
 /// `records/*` would match every record.
@@ -525,10 +562,42 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
+    /// Read a committed regular file from the fetched remote-tracking branch
+    /// without touching the working tree. Refuses symlinks and oversized blobs.
+    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        let remote_ref = format!("{remote}/{branch}");
+        let ls = self.git(&["ls-tree", &remote_ref, "--", rel]);
+        if !ls.ok || !(ls.out.starts_with("100644 blob ") || ls.out.starts_with("100755 blob ")) {
+            return Err(format!("Remote {rel} is missing or not a regular file"));
+        }
+        let spec = format!("{remote_ref}:{rel}");
+        let size = self.git(&["cat-file", "-s", &spec]);
+        if !size.ok {
+            return Err(size.error);
+        }
+        let bytes_len: usize = size
+            .out
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid remote object size".to_owned())?;
+        if bytes_len > max_bytes {
+            return Err(format!("Remote {rel} exceeds size limit"));
+        }
+        let show = self.git(&["cat-file", "blob", &spec]);
+        if !show.ok {
+            return Err(show.error);
+        }
+        Ok(show.out.into_bytes())
+    }
+
     /// Unregister only the stale Git worktree entry whose `gitdir` points at
     /// `path/.git`. Never runs `git worktree prune`, which would also drop
     /// unrelated worktrees created outside VaultOS.
     pub(super) fn unregister_detached(&self, path: &Path) -> Result<(), String> {
+        check_staging_checkout(path)?;
         let common = self.git(&["rev-parse", "--git-common-dir"]);
         if !common.ok || common.out.is_empty() {
             return Err(common.error);
@@ -588,6 +657,7 @@ impl GitRepo {
     /// Build a control commit off the live branch. Even a crash during
     /// rotation or commit cannot strand the branch on a private fork.
     pub(super) fn add_detached(&self, path: &Path, base: &str) -> Result<(), String> {
+        check_staging_checkout(path)?;
         self.unregister_detached(path)?;
         let dir = path.to_str().ok_or("Invalid staging path")?;
         let result = self.git(&["worktree", "add", "--quiet", "--detach", "--", dir, base]);
@@ -599,6 +669,7 @@ impl GitRepo {
     }
 
     pub(super) fn remove_detached(&self, path: &Path) -> Result<(), String> {
+        check_staging_checkout(path)?;
         let dir = path.to_str().ok_or("Invalid staging path")?;
         let result = self.git(&["worktree", "remove", "--force", "--force", "--", dir]);
         if result.ok {

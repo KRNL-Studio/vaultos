@@ -1674,8 +1674,16 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&removed)?;
             exit(removed["removed"] == true && removed["delivered"] == true)
         }
-        SyncCommand::Dismiss { target } => emit(&engine.dismiss_discard(store, &target)?),
-        SyncCommand::Cancel => emit(&engine.cancel_control(store)?),
+        SyncCommand::Dismiss { target } => {
+            let out = engine.dismiss_discard(store, &target)?;
+            emit(&out)?;
+            exit(out["dismissed"].is_string())
+        }
+        SyncCommand::Cancel => {
+            let out = engine.cancel_control(store)?;
+            emit(&out)?;
+            exit(out["canceled"] == true)
+        }
         SyncCommand::Status => {
             let status = engine.status_remote(store)?;
             emit(&status)?;
