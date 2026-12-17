@@ -13,10 +13,17 @@ pub struct Source {
     pub local: bool,
     pub removed: bool,
     pub sharing: Option<bool>,
+    #[serde(default)]
+    pub awaiting: bool,
     pub through: u64,
     pub last_at: Option<String>,
     pub excluded: u64,
     pub skew: bool,
+    #[serde(default)]
+    pub problems: Vec<Problem>,
+    #[serde(default)]
+    pub gaps: Vec<Gap>,
+    // First failure for earlier clients.
     pub problem: Option<Problem>,
     pub problem_at: Option<String>,
     pub problem_after: Option<String>,
@@ -30,6 +37,9 @@ pub struct Row {
     pub removed: bool,
     pub skew: bool,
     pub seq: u64,
+    /// Exact v4 sequence when a signed restart changed the device counter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_seq: Option<u64>,
     pub at: String,
     pub actor: String,
     pub action: String,
@@ -44,6 +54,8 @@ pub struct Row {
 #[serde(rename_all = "camelCase")]
 pub struct Page {
     pub verified: bool,
+    #[serde(default)]
+    pub complete: bool,
     pub sharing: bool,
     pub devices: Vec<Source>,
     pub entries: Vec<Row>,
@@ -64,10 +76,13 @@ impl Stream {
                 local,
                 removed,
                 sharing: None,
+                awaiting: false,
                 through: 0,
                 last_at: None,
                 excluded: 0,
                 skew: false,
+                problems: Vec::new(),
+                gaps: Vec::new(),
                 problem: None,
                 problem_at: None,
                 problem_after: None,
@@ -76,7 +91,7 @@ impl Stream {
         }
     }
 
-    fn add(&mut self, event: Event, filter: &Filter<'_>, limit: usize) {
+    fn add(&mut self, event: Event, local_seq: u64, filter: &Filter<'_>, limit: usize) {
         let s = &mut self.source;
         if let Some(t) = ms(&event.at) {
             if t > now_ms() + SKEW_MS
@@ -88,12 +103,16 @@ impl Stream {
                 s.skew = true;
             }
         }
-        if s.problem.as_ref().is_some_and(|p| p.from == event.seq) {
-            // This timestamp comes from an authenticated local receipt,
-            // never from the damaged or missing data in the checkout.
-            s.problem_at = Some(event.at.clone());
-        } else if s.problem.as_ref().is_some_and(|p| event.seq < p.from) {
-            s.problem_after = Some(event.at.clone());
+        // Only authenticated timestamps, never text from damaged rows.
+        for p in &mut s.problems {
+            if p.at.is_none() {
+                if p.from == event.seq {
+                    p.at = Some(event.at.clone());
+                    p.after = None;
+                } else if event.seq < p.from {
+                    p.after = Some(event.at.clone());
+                }
+            }
         }
         s.last_at = Some(event.at.clone());
         s.through = event.seq;
@@ -111,6 +130,7 @@ impl Stream {
             removed: s.removed,
             skew: s.skew,
             seq: event.seq,
+            local_seq: (event.seq != local_seq).then_some(local_seq),
             at: event.at,
             actor: event.actor,
             action: event.action,
@@ -121,21 +141,30 @@ impl Stream {
         });
     }
 
-    fn problem(&mut self, p: Problem) {
+    fn problem(&mut self, mut p: Problem) {
         if self
             .source
-            .problem
-            .as_ref()
-            .is_none_or(|old| p.from < old.from)
+            .problems
+            .iter()
+            .any(|old| old.from == p.from && old.message == p.message)
         {
-            self.source.problem_after = if self.source.through < p.from {
-                self.source.last_at.clone()
-            } else {
-                None
-            };
-            self.source.problem = Some(p);
-            self.source.problem_at = None;
+            return;
         }
+        if p.at.is_none() && self.source.through < p.from {
+            p.after.clone_from(&self.source.last_at);
+        }
+        self.source.problems.push(p);
+    }
+
+    fn finish(mut self) -> Source {
+        let s = &mut self.source;
+        s.problems.sort_by_key(|p| p.from);
+        if let Some(p) = s.problems.first() {
+            s.problem_at.clone_from(&p.at);
+            s.problem_after.clone_from(&p.after);
+            s.problem = Some(p.clone());
+        }
+        self.source
     }
 
     fn load(
@@ -145,34 +174,53 @@ impl Stream {
         receipt: &Receipt,
         filter: &Filter<'_>,
         limit: usize,
-    ) -> std::result::Result<(), Problem> {
+    ) {
         self.source.skew = receipt.skew;
         self.source.sharing = Some(receipt.signed.head.sharing);
         self.source.excluded = receipt.excluded;
-        if let Some(gap) = &receipt.gap {
-            self.problem(gap.clone());
+        self.source.gaps = receipt.coverage();
+        for restart in &receipt.restarts {
+            self.problem(restart.problem());
         }
         let h = &receipt.signed.head;
         if !receipt.parts.is_empty() && !real_dir(&sync.data_dir.join(CACHE_DIR)).unwrap_or(false) {
-            return Err(Problem::new(h.origin.seq + 1, "Missing activity archive"));
+            self.problem(Problem::new(h.origin.seq + 1, "Missing activity archive"));
+            return;
         }
         let mut after = Some(h.origin.clone());
         for part in &receipt.parts {
-            let bytes = part.read(&sync.cached_part(part))?;
-            let signed = h
-                .open(keys, part, &bytes)?
-                .ok_or_else(|| Problem::new(part.first, "Unreadable archived activity"))?;
-            if let Some(prev) = &after {
-                if prev.seq == part.first - 1 && prev != &signed.batch.previous {
-                    return Err(Problem::new(part.first, "Broken archived activity chain"));
+            let opened = part
+                .read(&sync.cached_part(part))
+                .and_then(|bytes| h.open(keys, part, &bytes, &receipt.restarts))
+                .and_then(|batch| {
+                    batch.ok_or_else(|| Problem::new(part.first, "Unreadable archived activity"))
+                });
+            let batch = match opened {
+                Ok(b) => b,
+                Err(p) => {
+                    self.problem(p);
+                    after = None;
+                    continue;
                 }
+            };
+            let restart = restart_at(&receipt.restarts, part.first);
+            let previous = restart
+                .filter(|r| r.previous.seq + 1 == part.first)
+                .map_or(&batch.previous, |r| &r.previous);
+            if after
+                .as_ref()
+                .is_some_and(|p| p.seq == part.first - 1 && p != previous)
+            {
+                self.problem(Problem::new(part.first, "Broken archived activity chain"));
+                after = None;
+                continue;
             }
-            after = Some(signed.batch.last);
-            for row in signed.batch.events {
-                self.add(row, filter, limit);
+            after = Some(batch.last);
+            for row in batch.events {
+                let local_seq = restart.and_then(|r| r.local(row.seq)).unwrap_or(row.seq);
+                self.add(row, local_seq, filter, limit);
             }
         }
-        Ok(())
     }
 }
 
@@ -223,21 +271,33 @@ impl Sync {
                 ));
             }
         }
-        if let Some(p) = store.visit_activity(|event, head| {
-            if checkpoint
+        if let Some(h) = &checkpoint {
+            for r in &h.restarts {
+                local.problem(r.problem());
+            }
+        }
+        let local_anchor = checkpoint.as_ref().map(Head::local_through);
+        let restart = checkpoint.as_ref().and_then(|h| h.restarts.last());
+        let mut last_raw = 0;
+        if let Some(p) = store.visit_activity(|mut event, head| {
+            last_raw = head.seq;
+            if let Some(r) = restart.filter(|r| event.seq > r.start.seq) {
+                event.seq = r.project(event.seq).unwrap_or(event.seq);
+            }
+            if local_anchor
                 .as_ref()
-                .is_some_and(|h| h.through.seq == head.seq && h.through != *head)
+                .is_some_and(|h| h.seq == head.seq && *h != *head)
             {
                 local.problem(Problem::new(
-                    head.seq,
+                    event.seq,
                     "The local log differs from the shared checkpoint",
                 ));
             }
-            local.add(event, &filter, limit);
+            local.add(event, head.seq, &filter, limit);
         })? {
             local.problem(p);
         }
-        if checkpoint.is_some_and(|h| h.through.seq > local.source.through) {
+        if local_anchor.is_some_and(|h| h.seq > last_raw) {
             local.problem(Problem::new(
                 local.source.through + 1,
                 "The local log is shorter than the shared checkpoint",
@@ -265,12 +325,14 @@ impl Sync {
             }
         }
         let next = streams.iter().any(|s| !s.rows.is_empty()).then_some(cursor);
-        let devices: Vec<_> = streams.into_iter().map(|s| s.source).collect();
+        let devices: Vec<_> = streams.into_iter().map(Stream::finish).collect();
         let verified = devices
             .iter()
-            .all(|s| s.problem.is_none() && s.sharing.is_some());
+            .all(|s| s.problem.is_none() && s.sharing.is_some() && !s.awaiting);
+        let complete = verified && devices.iter().all(|s| s.gaps.is_empty());
         Ok(Page {
             verified,
+            complete,
             sharing,
             devices,
             entries,
@@ -286,7 +348,8 @@ impl Sync {
         streams: &mut Vec<Stream>,
     ) -> Result<Option<Head>> {
         let auth = self.read_history()?;
-        auth.verify_pin(keys, &self.read_index(keys)?)?;
+        let index = self.read_index(keys)?;
+        auth.verify_pin(keys, &index)?;
         auth.require_member(keys)?;
         let archive = Archive::load(&self.data_dir, keys)?;
         let local = &mut streams[0];
@@ -300,14 +363,24 @@ impl Sync {
                 local.problem(problem);
                 archive.published.map(|s| s.head)
             }
-            Ok(Some(s)) => {
-                if let Err(problem) = self.check_parts(&s.head) {
-                    local.problem(problem);
-                }
-                Some(s.head)
+            Ok(Some(s)) if self.git.is_repo() && !self.git.committed_files(&s.head.paths()) => {
+                local.problem(Problem::new(
+                    s.head.through.seq.max(1),
+                    "Activity checkpoint is not committed",
+                ));
+                archive.published.map(|s| s.head)
             }
+            Ok(Some(s)) => Some(s.head),
             Ok(None) => None,
         };
+        if let Some(h) = &checkpoint {
+            for p in self.check_parts(h) {
+                local.problem(p);
+            }
+            if let Some(p) = h.stalled(index.seen_manifests.get(&keys.machine_id)) {
+                local.problem(p);
+            }
+        }
         if auth.require_owner(&keys.machine_id).is_err() {
             return Ok(checkpoint);
         }
@@ -322,52 +395,52 @@ impl Sync {
                 continue;
             }
             let mut stream = Stream::new(&device.id, &device.label, false, removed);
+            let previous = receipt.map(|r| &r.signed.head);
+            let reported = archive.problems.get(&device.id);
             if !removed {
-                let previous = receipt.map(|r| &r.signed.head);
-                match self.activity_head(&auth, device, previous) {
-                    Err(p) => stream.problem(p),
-                    Ok(Some(signed)) => {
-                        if let Err(p) = self.check_parts(&signed.head) {
-                            stream.problem(p);
-                        } else if Some(&signed.head) != previous {
-                            stream.problem(
-                                archive
-                                    .problems
-                                    .get(&device.id)
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        Problem::new(
-                                            previous
-                                                .map_or(signed.head.origin.seq, |h| h.through.seq)
-                                                + 1,
-                                            "Activity is waiting for a verified pull",
-                                        )
-                                    }),
-                            );
-                        }
+                let current = self.activity_head(&auth, device, previous);
+                let live = match &current {
+                    Err(p) => {
+                        stream.problem(p.clone());
+                        previous
                     }
-                    Ok(None) => {}
+                    Ok(s) => s.as_ref().map(|s| &s.head),
+                };
+                if let Some(h) = live {
+                    for p in self.check_parts(h) {
+                        stream.problem(p);
+                    }
+                    if let Some(p) = h.stalled(index.seen_manifests.get(&device.id)) {
+                        stream.problem(p);
+                    }
+                    if Some(h) != previous {
+                        for p in reported.into_iter().flatten() {
+                            stream.problem(p.clone());
+                        }
+                        stream.source.awaiting = stream.source.problems.is_empty();
+                    }
+                } else if stream.source.problems.is_empty() {
+                    if let Some(p) = missing_report(index.seen_manifests.get(&device.id)) {
+                        stream.problem(p);
+                    } else {
+                        stream.source.awaiting = true;
+                    }
                 }
-            } else if let Some(p) = archive.problems.get(&device.id) {
-                stream.problem(p.clone());
+            } else {
+                for p in reported.into_iter().flatten() {
+                    stream.problem(p.clone());
+                }
             }
             if let Some(r) = receipt {
                 if !r.signed.verify(device, auth.root()) {
                     stream.problem(Problem::new(1, "Invalid archived device signature"));
-                } else if let Err(problem) = stream.load(self, keys, r, filter, limit) {
-                    stream.problem(problem);
+                } else {
+                    stream.load(self, keys, r, filter, limit);
                 }
             }
             streams.push(stream);
         }
         Ok(checkpoint)
-    }
-
-    fn check_parts(&self, h: &Head) -> std::result::Result<(), Problem> {
-        for p in &h.parts {
-            p.read(&self.rel(&p.path(&h.device)))?;
-        }
-        Ok(())
     }
 }
 
@@ -389,6 +462,7 @@ mod tests {
                     actor: "human".into(),
                     fields: Default::default(),
                 },
+                seq,
                 &filter,
                 2,
             );

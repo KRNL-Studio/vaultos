@@ -20,7 +20,7 @@ impl Peer {
     }
 
     fn audit_head(&self, device: &Peer) -> Value {
-        read_json(&self.head_path(device), MAX_SMALL).expect("signed activity head")
+        read_json(&self.head_path(device), activity::MAX_HEAD).expect("signed activity head")
     }
 
     fn segment(&self, device: &Peer, part: &Value) -> PathBuf {
@@ -437,7 +437,73 @@ fn activity_polls_batch_with_heartbeats_and_paused_entries_stay_private() {
         .entries
         .iter()
         .any(|r| r.keys == ["LOCAL_ONLY"]));
-    assert!(owner.history_problem(&server).message.contains("pause"));
+    let source = page
+        .devices
+        .iter()
+        .find(|d| d.id == server.id)
+        .expect("server");
+    assert!(page.verified && !page.complete, "{source:?}");
+    assert!(source.problems.is_empty());
+    assert_eq!(source.gaps.len(), 1);
+    assert!(source.gaps[0].message.contains("paused"));
+    assert!(source.gaps[0].from <= source.gaps[0].to);
+}
+
+// Populate a full, genuinely signed and owner-encrypted window in one
+// fixture commit. The pushes that actually expire segments use normal Git
+// delivery. Avoid hundreds of nearly identical fetch/push cycles in CI.
+fn fill_window(server: &mut Peer, size: usize) -> usize {
+    let keys = server.sync.keys(&server.store).expect("keys");
+    let auth = server.sync.authority(&keys).expect("authority");
+    let owners: Vec<_> = auth
+        .devices
+        .values()
+        .filter(|d| d.role == Role::Owner)
+        .map(|d| {
+            d.age_public_key
+                .parse::<age::x25519::Recipient>()
+                .expect("owner key")
+        })
+        .collect();
+    let recipients: Vec<_> = owners.iter().collect();
+    let mut h = server.audit_head(server);
+    let mut previous = serde_json::from_value(h["head"]["through"].clone()).expect("through");
+    let count = size - h["head"]["parts"].as_array().expect("parts").len();
+    let mut paths = vec![format!("audit/{}.json", server.id)];
+    for i in 1..=count {
+        server.audit(&format!("KEY_{i}"));
+        let signed = server
+            .store
+            .activity_batches(auth.root(), &server.id, &previous, 1)
+            .expect("verified chain")
+            .pop()
+            .expect("signed batch");
+        let bytes = serde_json::to_vec(&signed).expect("batch");
+        let encrypted = Sync::encrypt(&recipients, &bytes).expect("encrypted segment");
+        let first = previous.seq + 1;
+        let path = format!("audit/{}-{first:016x}.age", server.id);
+        fs::write(server.sync.rel(&path), &encrypted).expect("segment");
+        paths.push(path);
+        previous = signed.batch.last;
+        h["head"]["parts"]
+            .as_array_mut()
+            .expect("parts")
+            .push(json!({
+                "first": first, "last": previous.seq, "anchor":previous.hash,
+                "digest":sha256_hex(&encrypted), "authority":auth.head(),
+            }));
+    }
+    h["head"]["through"] = json!(previous);
+    h["head"]["revision"] = json!(h["head"]["revision"].as_u64().expect("revision") + 1);
+    h["signature"] = json!(keys.sign(b"vaultos/v4/sync-audit-head/1\0", &h["head"]));
+    write_json(&server.head_path(server), &h).expect("signed directory");
+    let commit = server
+        .sync
+        .git
+        .commit_paths(&paths, "full activity window", &[]);
+    assert!(commit.ok && commit.committed, "{commit:?}");
+    assert!(server.sync.git.push().ok);
+    count
 }
 
 #[test]
@@ -466,29 +532,45 @@ fn retention_bounds_the_tree_but_never_forgets_received_or_local_history() {
         ..Default::default()
     };
     let initial = owner.page(&q).entries[0].seq;
-    for i in 1..=34 {
+    let digest = sha256_hex(&fs::read(&first).expect("first ciphertext"));
+    let seeded = fill_window(&mut server, activity::RETAIN);
+    owner.pull();
+    let count = activity::RETAIN + 2;
+    for i in seeded + 1..=count {
         server.audit(&format!("KEY_{i}"));
         server.push();
-        if i % 10 == 0 {
-            owner.pull();
-        }
     }
     owner.pull();
     offline.pull();
     let h = server.audit_head(&server);
-    assert_eq!(h["head"]["parts"].as_array().expect("window").len(), 32);
+    assert_eq!(
+        h["head"]["parts"].as_array().expect("window").len(),
+        activity::RETAIN
+    );
     let files = server.sync.git.tracked_paths(&["audit"]).expect("tracked");
     assert_eq!(
         files
             .iter()
             .filter(|path| path.starts_with(&format!("audit/{}-", server.id)))
             .count(),
-        32
+        activity::RETAIN
     );
     assert!(!first.exists());
     // The owner who missed more than a window sees the first missing sequence.
-    let gap = offline.history_problem(&server);
+    let offline_page = offline.page(&q);
+    let device = offline_page
+        .devices
+        .iter()
+        .find(|d| d.id == server.id)
+        .expect("server");
+    assert!(
+        device.problems.is_empty() && !offline_page.complete,
+        "{device:?}"
+    );
+    assert_eq!(device.gaps.len(), 1);
+    let gap = &device.gaps[0];
     assert_eq!(gap.from, initial + 1);
+    assert_eq!(gap.to, initial + 2);
     assert!(gap.message.contains("retained"));
     let p = owner.page(&q);
     assert!(p
@@ -498,39 +580,64 @@ fn retention_bounds_the_tree_but_never_forgets_received_or_local_history() {
         .expect("server")
         .problem
         .is_none());
-    assert_eq!(p.entries[0].keys, ["KEY_34"]);
-    assert_eq!(p.entries[2].keys, ["KEY_32"]);
+    assert_eq!(p.entries[0].keys, [format!("KEY_{count}")]);
+    assert_eq!(p.entries[2].keys, [format!("KEY_{}", count - 2)]);
     let mut seen: Vec<_> = p.entries.into_iter().map(|row| row.seq).collect();
     // A push between pages must not duplicate, reorder, or skip old rows.
     server.audit("NEWER");
     server.push();
     owner.pull();
     let mut cursor = p.next;
+    q.limit = Some(200);
     while let Some(before) = cursor {
-        assert!(seen.len() <= 35, "cursor must advance");
+        assert!(seen.len() <= count + 1, "cursor must advance");
         q.before = before;
         let older = owner.page(&q);
         seen.extend(older.entries.into_iter().map(|row| row.seq));
         cursor = older.next;
     }
-    assert_eq!(seen, (initial..=initial + 34).rev().collect::<Vec<_>>());
+    assert_eq!(
+        seen,
+        (initial..=initial + count as u64).rev().collect::<Vec<_>>()
+    );
     q.before.clear();
     q.key = Some("EARLIEST".into());
     for peer in [&owner, &server] {
         assert_eq!(peer.page(&q).entries[0].seq, initial);
     }
+    // A late owner cannot read the evicted prefix or the retained files.
+    // Exclude both without suggesting an integrity failure or coverage gap.
+    let mut late = Peer::new(root.path(), "Late");
+    late.request(&owner);
+    owner.pull();
+    owner
+        .sync
+        .approve_role(&mut owner.store, &late.id, &late.code, Role::Owner)
+        .expect("late owner");
+    owner.push();
+    late.pull();
+    let page = late.page(&q);
+    let source = page
+        .devices
+        .iter()
+        .find(|d| d.id == server.id)
+        .expect("server");
+    assert!(
+        source.problems.is_empty() && source.gaps.is_empty(),
+        "{source:?}"
+    );
+    let current = server.audit_head(&server);
+    let excluded = current["head"]["through"]["seq"].as_u64().expect("last")
+        - current["head"]["origin"]["seq"].as_u64().expect("first");
+    assert_eq!(source.excluded, excluded);
+    assert!(page.entries.is_empty());
     // A lost local ciphertext is detected even after Git retention expired.
-    let cipher: Vec<_> = fs::read_dir(owner.store.data_dir().join(activity::CACHE_DIR))
-        .expect("cache")
-        .flatten()
-        .filter(|p| {
-            let bytes = fs::read(p.path()).expect("read");
-            age::decrypt(&owner.age(), &bytes)
-                .is_ok_and(|v| String::from_utf8_lossy(&v).contains("EARLIEST"))
-        })
-        .collect();
-    assert_eq!(cipher.len(), 1);
-    fs::remove_file(cipher[0].path()).expect("missing local segment");
+    let cipher = owner
+        .store
+        .data_dir()
+        .join(activity::CACHE_DIR)
+        .join(format!("{digest}.age"));
+    fs::remove_file(cipher).expect("missing local segment");
     assert_eq!(owner.history_problem(&server).from, initial);
     assert_eq!(server.page(&q).entries[0].seq, initial);
 }
@@ -632,17 +739,33 @@ fn even_a_valid_local_fork_cannot_replace_an_accepted_checkpoint() {
         server.store.activity_head().expect("fork").seq
     );
     assert!(server.store.verify_audit().is_ok());
-    for _ in 0..2 {
-        let p = server.history_problem(&server);
-        assert_eq!(p.from, checkpoint.seq);
-        assert!(p.message.contains("differs"));
-        assert!(server.push()["activityWarning"].is_string());
-        server.audit("MORE");
-    }
+    let p = server.history_problem(&server);
+    assert_eq!(p.from, checkpoint.seq);
+    assert!(p.message.contains("differs"));
+    assert!(!server.push()["activityWarning"].is_string());
+    server.audit("MORE");
+    server.push();
     owner.pull();
-    let rows = owner.page(&Query::default()).entries;
-    assert!(rows.iter().any(|r| r.keys == ["ACCEPTED"]));
-    assert!(!rows.iter().any(|r| r.keys == ["REPLACEMENT"]));
+    let page = owner.page(&Query::default());
+    let issue = owner.history_problem(&server);
+    assert_eq!(issue.from, checkpoint.seq + 1);
+    assert!(
+        issue.message.contains("restarted") && issue.at.is_some(),
+        "{issue:?}"
+    );
+    assert!(!page.verified);
+    for (index, key) in ["ACCEPTED", "REPLACEMENT", "MORE"].iter().enumerate() {
+        let row = page
+            .entries
+            .iter()
+            .find(|r| r.keys == [*key])
+            .expect("accepted entry");
+        assert_eq!(row.seq, checkpoint.seq + index as u64);
+    }
+    assert!(server
+        .history_problem(&server)
+        .message
+        .contains("restarted"));
 }
 
 #[test]
@@ -665,12 +788,31 @@ fn git_excluding_activity_never_blocks_a_heartbeat_or_a_secret() {
         .find_item("Example", "DELIVERED")
         .expect("read")
         .is_some());
+    let stopped = owner.history_problem(&server);
+    assert!(
+        stopped.message.contains("Secrets synced") && stopped.at.is_some(),
+        "{stopped:?}"
+    );
+    assert!(!owner.page(&Query::default()).verified);
     fs::write(exclude, b"").expect("allow");
     assert!(!server.push()["activityWarning"].is_string());
     owner.pull();
-    assert!(owner
-        .page(&Query::default())
-        .entries
-        .iter()
-        .any(|r| r.keys == ["LOCAL"]));
+    let repaired = owner.page(&Query::default());
+    assert!(repaired.verified);
+    assert!(repaired.entries.iter().any(|r| r.keys == ["LOCAL"]));
+    server.store.set_activity_sharing(false).expect("pause");
+    server.push();
+    owner.pull();
+    let pause = owner.audit_head(&server);
+    tests::set(&mut server.store, "WHILE_PAUSED", "synthetic");
+    server.push();
+    owner.pull();
+    assert_eq!(owner.audit_head(&server), pause);
+    assert!(
+        owner.page(&Query::default()).verified,
+        "a signed pause permits later secret updates"
+    );
 }
+
+#[path = "recovery_tests.rs"]
+mod recovery_tests;

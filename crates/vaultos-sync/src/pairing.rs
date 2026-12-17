@@ -92,6 +92,7 @@ impl Sync {
             )
             .map_err(|e| SyncError::plain(format!("cannot set aside the old sync index: {e}")))?;
         }
+        self.set_aside_activity()?;
         store.set_sync_keys(keys.to_value())?;
         if fresh {
             write_json(&self.dir(AUTHORITY), &auth.history)?;

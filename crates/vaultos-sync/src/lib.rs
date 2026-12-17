@@ -1987,6 +1987,7 @@ impl Sync {
         if staged.no_git {
             return Ok(staged);
         }
+        self.recover_activity(&keys);
         let msg = message.map_or_else(
             || {
                 format!(
@@ -2186,6 +2187,7 @@ impl Sync {
         // A manual push must not stage new files for a stale audience.
         // Autosync already fetches and verifies immediately before staging.
         if self.git.is_repo() && self.git.remote_head().is_some() {
+            self.recover_activity(&keys);
             let fetched = self.git.fetch();
             if !fetched.ok {
                 if self.read_index(&keys)?.control_pending() {
@@ -2220,6 +2222,11 @@ impl Sync {
     /// until they are committed. They are this device's own output, so the next round commits
     /// them before it fetches, if they verify and nothing else changed.
     pub fn commit_leftovers(&self, store: &Store) -> Result<()> {
+        if self.git.is_repo() {
+            if let Ok(keys) = self.keys(store) {
+                self.recover_activity(&keys);
+            }
+        }
         // Only the authenticated index can hold a pending migration or rotation.
         // A fresh checkout must be able to fetch before it needs device keys.
         if regular_file(&self.index_path(), true, MAX_VAULT_BYTES)?.is_some() {

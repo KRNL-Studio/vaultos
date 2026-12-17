@@ -499,13 +499,20 @@ impl GitRepo {
     /// Each path that differs from HEAD, staged or not. Files in an untracked folder are
     /// listed one by one.
     pub fn changed_paths(&self) -> Result<Vec<String>, String> {
-        let r = self.git(&[
+        self.changed_under(&[])
+    }
+
+    pub(super) fn changed_under(&self, paths: &[&str]) -> Result<Vec<String>, String> {
+        let mut args = vec![
             "status",
             "--porcelain=v1",
             "-z",
             "--no-renames",
             "--untracked-files=all",
-        ]);
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        let r = self.git(&args);
         if !r.ok {
             return Err(r.error);
         }
@@ -514,6 +521,71 @@ impl GitRepo {
             .filter(|s| s.len() > 3)
             .map(|e| e[3..].to_owned())
             .collect())
+    }
+
+    /// Restore only generated paths after the caller has set aside any
+    /// uncommitted files. A staged new path has no worktree version in HEAD.
+    pub(super) fn restore_generated(&self, paths: &[String]) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let files: Vec<_> = paths.iter().map(String::as_str).collect();
+        let mut args = vec!["reset", "--quiet", "--"];
+        args.extend(&files);
+        if !self.git(&args).ok {
+            return false;
+        }
+        let Ok(tracked) = self.tracked_paths(&files) else {
+            return false;
+        };
+        if tracked.is_empty() {
+            return true;
+        }
+        let mut args = vec!["restore", "--worktree", "--source=HEAD", "--"];
+        args.extend(tracked.iter().map(String::as_str));
+        self.git(&args).ok
+    }
+
+    /// Check the bytes *in the commit*, independently of Git's index,
+    /// ignored paths, filters and the worktree's cached timestamps.
+    pub(super) fn committed_files(&self, paths: &[String]) -> bool {
+        if paths.is_empty() {
+            return true;
+        }
+        let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let tree = self.git(&args);
+        if !tree.ok {
+            return false;
+        }
+        let objects: std::collections::HashMap<_, _> = tree
+            .out
+            .split('\0')
+            .filter_map(|e| {
+                let (meta, path) = e.split_once('\t')?;
+                Some((path, meta.strip_prefix("100644 blob ")?))
+            })
+            .collect();
+        if objects.len() != paths.len()
+            || paths.iter().any(|p| {
+                !objects.contains_key(p.as_str())
+                    || !self
+                        .dir
+                        .join(p)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file())
+            })
+        {
+            return false;
+        }
+        let mut args = vec!["hash-object", "--no-filters", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let raw = self.git(&args);
+        let mut hashes = raw.out.split_whitespace();
+        raw.ok
+            && paths
+                .iter()
+                .all(|p| objects.get(p.as_str()).copied() == hashes.next())
     }
 
     pub fn fetch(&self) -> Remote {
