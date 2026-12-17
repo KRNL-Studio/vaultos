@@ -755,11 +755,37 @@ impl Sync {
         checked: &Checked,
         old: BTreeMap<String, String>,
     ) -> Result<u64> {
+        self.stage_control_with_void(keys, checked, old, None, None)
+    }
+
+    /// Stage a control transition (normal access change or planned `Void`) in
+    /// one atomic index write. When `replace_pending` is provided, replacing an
+    /// existing pending control transition with its `Void` and persisting the
+    /// tracked canceling entry happen in that same index write.
+    pub(super) fn stage_control_with_void(
+        &self,
+        keys: &Keys,
+        checked: &Checked,
+        old: BTreeMap<String, String>,
+        void: Option<control::VoidPlan>,
+        replace_pending: Option<(control::AccessChange, Vec<control::AbandonedHead>)>,
+    ) -> Result<u64> {
         let mut idx = self.read_index(keys)?;
-        if idx.transition.is_some() || self.journal_path().exists() {
+        let replacing_superseded = void.is_some()
+            && idx
+                .transition
+                .as_ref()
+                .and_then(|t| t.control.as_ref())
+                .is_some_and(|p| p.superseded);
+        if self.journal_path().exists()
+            || (replace_pending.is_none() && !replacing_superseded && idx.transition.is_some())
+        {
             return Err(scope_error(
                 "Finish the interrupted push before changing sync settings",
             ));
+        }
+        if let Some((change, heads)) = replace_pending {
+            idx.record_discard(change, heads, true, false)?;
         }
         let auth = checked
             .authority
@@ -784,7 +810,7 @@ impl Sync {
             .map(|(p, e)| (p.clone(), e.to_json()))
             .collect();
         let signed = checked.sign(keys, counter, files, self.sync_files("records").len());
-        self.stage_transition(keys, &mut idx, signed, old, Some(auth))?;
+        self.stage_transition(keys, &mut idx, signed, old, Some(auth), void)?;
         Ok(counter)
     }
 
@@ -795,6 +821,7 @@ impl Sync {
         signed: Value,
         old: BTreeMap<String, String>,
         authority: Option<&Authority>,
+        void: Option<control::VoidPlan>,
     ) -> Result<()> {
         if serde_json::to_vec_pretty(&signed).map_or(true, |v| v.len() as u64 >= MAX_MANIFEST) {
             return Err(scope_error("Sync manifest too large"));
@@ -802,7 +829,7 @@ impl Sync {
         // A migration keeps its separate resumable enrollment protocol.
         let control = match authority {
             Some(auth) if !matches!(auth.last_change(), Change::Start { .. }) => {
-                self.control_base()?
+                self.control_base(void)?
             }
             _ => None,
         };
@@ -903,7 +930,7 @@ impl Sync {
                 .map(|(p, e)| (p.clone(), e.to_json()))
                 .collect();
             let signed = checked.sign(keys, counter, files, self.sync_files("records").len());
-            self.stage_transition(keys, &mut idx, signed, old, None)?;
+            self.stage_transition(keys, &mut idx, signed, old, None, None)?;
             self.finish_transition(keys)?;
         }
         Ok(written)
@@ -995,6 +1022,7 @@ impl Sync {
         });
         idx.sync_version = Some(MARKER_VERSION);
         idx.scopes = next.scopes;
+        idx.unverified_pull = None;
         idx.seen_manifests.insert(
             next.id,
             Seen {

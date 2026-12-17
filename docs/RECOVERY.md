@@ -31,14 +31,29 @@ For actual replacement, quit all processes owning that **preview** directory, pr
 ## Recovering a sync group
 
 Keep the vault and its matching sync index together. The index remembers
-verified project policies, abandoned history heads from canceled or dismissed
-access changes, and the latest counters seen from peers. A restored
-vault can still contain records from projects the device can no longer sync.
-Check local grants before giving agents access to those records. Any remaining owner can [remove a lost or compromised device](SYNC.md#remove-a-device)
-and change project lists. When removing a compromised server or device, revoke its Git access at the repository host first so it cannot keep pushing and block delivery of the signed removal. Canceling or dismissing a prepared access change requires reaching the Git remote so VaultOS can publish a signed abandonment (`void` entry); if a withheld change reached the remote first, pulls stop with `CONTROL_DELIVERED` until you acknowledge it with `vaultos sync cancel` or `vaultos sync dismiss`, pull, and undo it with a normal removal or change. A project awaiting re-encryption still needs a
-previous recipient with a readable copy. Preserve that vault until the
-rotation completes. If you lose the last owner, restore a trusted backup
-or start a fresh group. An agent server cannot make itself an owner.
+verified project policies, tracked prepared access changes and abandoned history
+heads from canceled or dismissed access changes, and the latest counters seen
+from peers. A restored vault can still contain records from projects the device
+can no longer sync. Check local grants before giving agents access to those
+records. Any remaining owner can [remove a lost or compromised device](SYNC.md#remove-a-device)
+and change project lists. When removing a compromised server or device, revoke
+its Git access at the repository host first so it cannot keep pushing and block
+delivery of the signed removal. Canceling or dismissing a prepared access change
+requires reaching the Git remote so VaultOS can publish a signed abandonment
+(`void` entry), and the entry remains tracked until either that replacement or
+the entry itself is verified and pinned. A peer that has not received the `void`
+yet can still accept a withheld entry if the host serves it first; when a
+withheld change lands on the remote, `vaultos sync pull` pins the history
+(preserving peer data) and stops with `CONTROL_DELIVERED` naming the normal undo
+command (`vaultos sync untrust`, `vaultos sync role`, `vaultos sync scope set`,
+or re-enrolling a removed device) until you undo it or acknowledge it with
+`vaultos sync cancel` or `vaultos sync dismiss`. If a host temporarily serves
+and later withdraws an unverified or withheld commit, ordinary VaultOS commands
+(`pull`, `cancel`, `dismiss`, `push`) recover back to `IN_SYNC` without manual
+Git commands. A project awaiting re-encryption still needs a previous recipient
+with a readable copy. Preserve that vault until the rotation completes. If you
+lose the last owner, restore a trusted backup or start a fresh group. An agent
+server cannot make itself an owner.
 
 For an existing **sync format 2 or 3** group, [upgrade all clients, migrate
 on one trusted computer and confirm the migration code on every peer](SYNC.md#upgrade-from-sync-format-2-or-3).

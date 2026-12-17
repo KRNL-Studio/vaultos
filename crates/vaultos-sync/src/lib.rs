@@ -671,6 +671,8 @@ struct Index {
     scopes: Scopes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unverified_pull: Option<control::UnverifiedPull>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     abandoned_heads: Vec<control::AbandonedHead>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1261,7 +1263,11 @@ impl Sync {
         excused: &BTreeSet<String>,
         version: u64,
     ) -> Result<Checked> {
-        let mut idx = self.reconcile_control(keys, control::Intent::Observe)?;
+        let mut idx = if remember {
+            self.reconcile_control(keys, control::Intent::Observe)?
+        } else {
+            self.read_index(keys)?
+        };
         if idx.transition.as_ref().is_some_and(|t| t.control.is_none()) {
             return Err(scope_error(
                 "Interrupted sync update. Finish with vaultos sync push",
@@ -1270,7 +1276,6 @@ impl Sync {
         let authority = if version == MARKER_VERSION {
             let auth = self.authority(keys)?;
             auth.require_member(keys)?;
-            idx.check_withheld_delivered(&auth)?;
             Some(auth)
         } else {
             if keys.group.is_some()
@@ -1582,12 +1587,25 @@ impl Sync {
         }
         if problems.is_empty() && remember {
             idx.sync_version = Some(MARKER_VERSION);
+            idx.unverified_pull = None;
             idx.relayed
                 .retain(|_, e| e.epoch == scopes.epoch(&e.project));
             idx.scopes = scopes.clone();
             idx.authority = authority.as_ref().map(|auth| auth.head().to_owned());
+            let mut newly_delivered = Vec::new();
+            let mut retired_transition = None;
             if let Some(auth) = &authority {
                 idx.promote_superseded_discards(auth)?;
+                newly_delivered = idx.mark_delivered_discards(auth);
+                if !newly_delivered.is_empty()
+                    && idx.transition.as_ref().is_some_and(|t| {
+                        t.control.as_ref().is_some_and(|p| p.superseded)
+                            && t.control_history()
+                                .is_ok_and(|h| auth.contains_head(h.head()))
+                    })
+                {
+                    retired_transition = idx.transition.take();
+                }
             }
             for a in &accepted {
                 idx.seen_manifests.insert(
@@ -1600,6 +1618,16 @@ impl Sync {
                 );
             }
             self.write_index(keys, &mut idx)?;
+            if let Some(old_t) = retired_transition {
+                self.cleanup_transition(&old_t);
+            }
+            if !newly_delivered.is_empty() {
+                return Err(control::delivered_error(&newly_delivered));
+            }
+        } else if problems.is_empty() {
+            if let Some(auth) = &authority {
+                idx.check_withheld_delivered(auth)?;
+            }
         }
         // A change to another device's counter alone must not provoke an
         // endless exchange of acknowledgements. Every *new* snapshot still
@@ -1931,6 +1959,11 @@ impl Sync {
         if let Some(staged) = self.prepare_control(store, message)? {
             return Ok(staged);
         }
+        let keys = self.keys(store)?;
+        let idx = self.read_index(&keys)?;
+        if idx.has_unacknowledged_delivery() {
+            return Err(control::unacknowledged_delivery_error(&idx));
+        }
         let wrote = self.push_local(store)?;
         self.commit_push(store, message, wrote)
     }
@@ -2155,6 +2188,7 @@ impl Sync {
                 }
                 return Err(SyncError::new("REMOTE_UNREACHABLE", fetched.error));
             }
+            self.rewind_unverified_pull(store)?;
             self.reconcile_control(&keys, control::Intent::Publish)?;
             if !self.git.divergence().is_ok_and(|d| d.behind == 0) {
                 return Err(SyncError::new(
@@ -2254,20 +2288,33 @@ impl Sync {
         Ok(())
     }
 
-    /// Brings the checkout up to the remote. Network only; returns whether anything arrived.
-    pub fn fetch(&self) -> Result<bool> {
-        let ff = self.git.pull_ff();
-        if !ff.ok {
+    fn remote_result(r: git::Remote) -> Result<bool> {
+        if !r.ok {
             return Err(SyncError::new(
-                if ff.code.is_empty() {
+                if r.code.is_empty() {
                     "REMOTE_UNREACHABLE"
                 } else {
-                    ff.code
+                    r.code
                 },
-                format!("cannot update the sync repo: {}", ff.error),
+                format!("cannot update the sync repo: {}", r.error),
             ));
         }
-        Ok(ff.changed)
+        Ok(r.changed)
+    }
+
+    /// Brings the checkout up to the remote. Network only; returns whether anything arrived.
+    pub fn fetch(&self) -> Result<bool> {
+        Self::remote_result(self.git.pull_ff())
+    }
+
+    /// Fetches remote tracking refs without changing `HEAD` or the working tree.
+    pub fn fetch_refs(&self) -> Result<()> {
+        Self::remote_result(self.git.fetch()).map(|_| ())
+    }
+
+    /// Fast-forwards or rebases onto the already-fetched remote tracking branch.
+    pub fn merge_fetched(&self) -> Result<bool> {
+        Self::remote_result(self.git.merge_fetched())
     }
 
     fn decode(&self, keys: &Keys, checked: &Checked) -> Result<Decoded> {
@@ -2303,8 +2350,10 @@ impl Sync {
     /// backed up before anything changes, in one save.
     pub fn pull(&self, store: &mut Store, apply: bool, accept_conflicts: bool) -> Result<Plan> {
         self.ensure_dirs()?;
-        let checked = self.check(store, true, &BTreeSet::new());
-        self.flush_control_audit(store)?;
+        let checked = self.check(store, apply, &BTreeSet::new());
+        if apply {
+            self.flush_control_audit(store)?;
+        }
         let checked = checked?;
         if !checked.problems.is_empty() {
             return Err(SyncError::refusal(&checked.problems));
@@ -2573,8 +2622,16 @@ impl Sync {
             return Ok(out);
         }
         self.commit_leftovers(store)?;
-        let fetched = self.fetch()?;
-        let plan = self.reload_and_pull(store, accept_conflicts)?;
+        let fetched = match self.fetch_and_prepare(store) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.flush_control_audit(store);
+                return Err(e);
+            }
+        };
+        let plan = self.reload_and_pull(store, accept_conflicts);
+        let _ = self.flush_control_audit(store);
+        let plan = plan?;
         let mut out = plan.summary();
         out["transport"] = json!("ok");
         out["fetched"] = json!(fetched);
@@ -2880,6 +2937,11 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
+        let idx_now = self.keys(store).and_then(|k| self.read_index(&k)).ok();
+        let has_transition = idx_now.as_ref().is_some_and(|i| i.transition.is_some());
+        let has_unverified_pull = idx_now
+            .as_ref()
+            .is_some_and(|i| i.unverified_pull.is_some());
         if out["controlPending"] == true {
             state(
                 &mut out,
@@ -2891,12 +2953,42 @@ impl Sync {
             );
         } else if out["discardedChanges"]
             .as_array()
+            .is_some_and(|a| a.iter().any(|c| c["deliveredOnRemote"] == true))
+        {
+            state(
+                &mut out,
+                "CONTROL_DELIVERED",
+                Some(
+                    "A canceled or discarded access change took effect and is pinned. Review access and run its undo command, or acknowledge it with vaultos sync dismiss / cancel"
+                        .into(),
+                ),
+            );
+        } else if out["discardedChanges"]
+            .as_array()
             .is_some_and(|a| !a.is_empty())
         {
             state(
                 &mut out,
                 "CONTROL_DISCARDED",
                 Some("Access change discarded. Review the current access and retry, or run vaultos sync dismiss DEVICE_ID_OR_PROJECT_TAG".into()),
+            );
+        } else if has_transition {
+            state(
+                &mut out,
+                "CONTROL_PENDING",
+                Some(
+                    "A signed access change is awaiting delivery. Run vaultos sync push, or vaultos sync cancel to abandon it"
+                        .into(),
+                ),
+            );
+        } else if has_unverified_pull {
+            state(
+                &mut out,
+                "RECORDS_OUT_OF_SYNC",
+                Some(
+                    "An interrupted sync pull has not been verified yet. Run vaultos sync pull"
+                        .into(),
+                ),
             );
         } else if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
             state(
@@ -2943,6 +3035,8 @@ pub fn prune_backups(dir: &Path, now: i128) {
 #[cfg(test)]
 mod role_tests;
 
+#[cfg(test)]
+mod control_model_tests;
 #[cfg(test)]
 mod delivery_tests;
 

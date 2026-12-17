@@ -1951,3 +1951,682 @@ fn abandoned_heads_survive_restarts_index_replacements_and_stay_bounded() {
         control::MAX_ABANDONED_HEADS
     );
 }
+
+fn host_main_head(root: &Path) -> String {
+    String::from_utf8(git_out(
+        &root.join("remote.git"),
+        &["rev-parse", "refs/heads/main"],
+    ))
+    .expect("utf8 head")
+    .trim()
+    .to_owned()
+}
+
+fn host_set_main(root: &Path, commit: &str) {
+    git_out(
+        &root.join("remote.git"),
+        &["update-ref", "refs/heads/main", commit],
+    );
+}
+
+/// Build a commit descending from `main` in the bare remote on a hidden ref
+/// without moving `refs/heads/main`, returning the new commit SHA.
+fn host_stage_splice_commit(root: &Path, files: &[(&str, &[u8])], message: &str) -> String {
+    let tag = hex(&random_array::<4>());
+    let scratch = root.join(format!("host-stage-{tag}"));
+    let remote = root.join("remote.git");
+    let remote_str = remote.to_str().expect("remote path");
+    let scratch_str = scratch.to_str().expect("scratch path");
+    git_out(root, &["clone", "--quiet", remote_str, scratch_str]);
+    for (rel, bytes) in files {
+        let dest = scratch.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).expect("parent dir");
+        }
+        std::fs::write(&dest, bytes).expect("write spliced file");
+    }
+    git_out(&scratch, &["add", "-A"]);
+    git_out(&scratch, &["commit", "--quiet", "-m", message]);
+    let sha = String::from_utf8(git_out(&scratch, &["rev-parse", "HEAD"]))
+        .expect("utf8 sha")
+        .trim()
+        .to_owned();
+    git_out(
+        &scratch,
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("HEAD:refs/withheld/{tag}"),
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+    sha
+}
+
+/// Configure `owner`'s `receivepack` hook so that the next push triggers the
+/// malicious host to flip `refs/heads/main` to `replay_sha` right before
+/// `git-receive-pack` checks refs (rejecting the Void push as non-fast-forward
+/// and exposing the withheld entry to the immediately following fetch).
+fn show_withheld_during_push_script(owner: &Peer, root: &Path, replay_sha: &str) {
+    let remote = root.join("remote.git");
+    let script = root.join(format!("show-withheld-{}.sh", hex(&random_array::<4>())));
+    let remote_q = remote.to_str().expect("remote path").replace('\'', "'\\''");
+    std::fs::write(
+        &script,
+        format!(
+            "set -eu\ngit -C '{remote_q}' update-ref refs/heads/main '{replay_sha}'\nexec git-receive-pack \"$@\"\n"
+        ),
+    )
+    .expect("write show-withheld hook");
+    let script_q = script.to_str().expect("script path").replace('\'', "'\\''");
+    owner.git(&[
+        "config",
+        "remote.origin.receivepack",
+        &format!("sh '{script_q}'"),
+    ]);
+}
+
+#[test]
+fn show_then_hide_during_cancel_or_dismiss_keeps_tracking_publishes_void_and_blocks_later_replay() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "BASE", "synthetic-base");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+
+    // Part 1: cancel path under show-then-hide.
+    let mut joining1 = Peer::new(root.path(), "JoiningShowHideCancel");
+    joining1.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let rejected = Action::Approve
+        .run(&mut owner, &joining1)
+        .expect("rejected");
+    assert_eq!(rejected["pending"], true, "{rejected}");
+    let commit1 = str_of(&rejected, "sourceCommit").to_owned();
+    let devices1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:{AUTHORITY}")],
+    );
+    let recipients1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:recipients.txt")],
+    );
+    let head1 = owner
+        .index()
+        .transition
+        .expect("pending approval")
+        .control_history()
+        .expect("staged history")
+        .head()
+        .to_owned();
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    owner.restart();
+
+    let honest_before_cancel = host_main_head(root.path());
+    let replay1 = host_stage_splice_commit(
+        root.path(),
+        &[(AUTHORITY, &devices1), ("recipients.txt", &recipients1)],
+        "host shows withheld approval during cancel",
+    );
+    show_withheld_during_push_script(&owner, root.path(), &replay1);
+    let seen = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel observes withheld entry");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert_eq!(seen["canceled"], false, "{seen}");
+    assert_eq!(seen["cancelPending"], true, "{seen}");
+    assert_eq!(seen["seenOnRemote"], true, "{seen}");
+    assert_eq!(seen["code"], "CONTROL_SEEN_ON_REMOTE", "{seen}");
+    assert_ne!(seen["deliveredOnRemote"], true, "{seen}");
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| (a == "sync_trust" || a == "sync_cancel") && d.contains(&joining1.id)));
+    assert_eq!(owner.index().discarded_changes.len(), 1);
+    assert_eq!(owner.index().discarded_changes[0].heads.len(), 1);
+    assert!(!owner.index().discarded_changes[0].delivered_on_remote);
+    owner.restart();
+
+    // Host hides the withheld commit again. Pull must stay clean, status must
+    // NOT report IN_SYNC while tracked, and Joining is not enrolled.
+    host_set_main(root.path(), &honest_before_cancel);
+    owner.pull();
+    let st = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_eq!(st["state"], "CONTROL_DISCARDED", "{st}");
+    assert!(!owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining1.id));
+    owner.restart();
+
+    // Retrying cancel goes straight back to publishing Void and permanently
+    // records head1 in abandoned_heads.
+    let canceled = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel publishes void after hide");
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["cancelPending"], false, "{canceled}");
+    assert_eq!(canceled["delivered"], true, "{canceled}");
+    assert!(owner.index().discarded_changes.is_empty());
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == head1));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Peer pulls Void, normal syncs proceed, then host replays the withheld
+    // approval: both Owner and Peer refuse it as ROLLBACK.
+    peer.pull();
+    tests::set(&mut owner.store, "AFTER_SHOW_HIDE_1", "synthetic-secret");
+    owner.push();
+    peer.pull();
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices1), ("recipients.txt", &recipients1)],
+        "host replays after show-then-hide cancel",
+    );
+    let owner_err = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("owner refuses replay");
+    assert_eq!(owner_err.code, "SIGNATURE_INVALID", "{owner_err}");
+    assert!(owner_err.message.contains("ROLLBACK"), "{owner_err}");
+    let peer_err = peer
+        .sync
+        .pull_remote(&mut peer.store, false)
+        .expect_err("peer refuses replay");
+    assert_eq!(peer_err.code, "SIGNATURE_INVALID", "{peer_err}");
+    assert!(peer_err.message.contains("ROLLBACK"), "{peer_err}");
+    let _ = joining1.sync.pull_remote(&mut joining1.store, false);
+    assert!(joining1
+        .store
+        .find_item("Example", "AFTER_SHOW_HIDE_1")
+        .ok()
+        .flatten()
+        .is_none());
+
+    // Restore honest remote tip so Part 2 can exercise discard + dismiss under
+    // the same show-then-hide attack (without any manual git on owner/peer!).
+    let honest_after_1 = git_out(owner.sync.repo(), &["rev-parse", "HEAD~1"]);
+    let honest_after_1 = String::from_utf8(honest_after_1)
+        .expect("utf8")
+        .trim()
+        .to_owned();
+    host_set_main(root.path(), &honest_after_1);
+    owner.pull();
+    peer.pull();
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Part 2: discard + dismiss path under show-then-hide.
+    let mut joining2 = Peer::new(root.path(), "JoiningShowHideDismiss");
+    joining2.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    owner
+        .sync
+        .approve(&mut owner.store, &joining2.id, &joining2.code)
+        .expect("stage approval 2");
+    let staged2 = owner
+        .sync
+        .stage_push(&owner.store, None)
+        .expect("prepare 2");
+    let commit2 = staged2
+        .commit
+        .as_ref()
+        .and_then(|c| c.sha.clone())
+        .expect("commit 2");
+    let devices2 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit2}:{AUTHORITY}")],
+    );
+    let recipients2 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit2}:recipients.txt")],
+    );
+    let head2 = owner
+        .index()
+        .transition
+        .expect("pending 2")
+        .control_history()
+        .expect("history 2")
+        .head()
+        .to_owned();
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    assert_eq!(owner.sync.deliver(&staged2)["code"], "REMOTE_CHANGED");
+    owner
+        .sync
+        .flush_control_audit(&mut owner.store)
+        .expect("audit");
+    owner.pull();
+    owner.restart();
+
+    let honest_before_dismiss = host_main_head(root.path());
+    let replay2 = host_stage_splice_commit(
+        root.path(),
+        &[(AUTHORITY, &devices2), ("recipients.txt", &recipients2)],
+        "host shows withheld approval during dismiss",
+    );
+    show_withheld_during_push_script(&owner, root.path(), &replay2);
+    let seen2 = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining2.id)
+        .expect("dismiss observes withheld entry");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert_eq!(seen2["dismissed"], false, "{seen2}");
+    assert_eq!(seen2["dismissPending"], true, "{seen2}");
+    assert_eq!(seen2["seenOnRemote"], true, "{seen2}");
+    assert_eq!(seen2["code"], "CONTROL_SEEN_ON_REMOTE", "{seen2}");
+    assert_ne!(seen2["deliveredOnRemote"], true, "{seen2}");
+    assert_eq!(owner.index().discarded_changes.len(), 1);
+    assert_eq!(owner.index().discarded_changes[0].heads.len(), 1);
+    owner.restart();
+
+    // Host hides replay2 again; pull is clean, status stays CONTROL_DISCARDED,
+    // and retrying dismiss publishes Void and blocks any later replay.
+    host_set_main(root.path(), &honest_before_dismiss);
+    owner.pull();
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "CONTROL_DISCARDED"
+    );
+    owner.restart();
+
+    let dismissed = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &joining2.id)
+        .expect("dismiss publishes void after hide");
+    assert_eq!(dismissed["dismissed"], joining2.id, "{dismissed}");
+    assert_eq!(dismissed["dismissPending"], false, "{dismissed}");
+    assert_eq!(dismissed["delivered"], true, "{dismissed}");
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == head2));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    peer.pull();
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices2), ("recipients.txt", &recipients2)],
+        "host replays after show-then-hide dismiss",
+    );
+    let owner_err2 = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("owner refuses second replay");
+    assert_eq!(owner_err2.code, "SIGNATURE_INVALID", "{owner_err2}");
+    assert!(owner_err2.message.contains("ROLLBACK"), "{owner_err2}");
+    let peer_err2 = peer
+        .sync
+        .pull_remote(&mut peer.store, false)
+        .expect_err("peer refuses second replay");
+    assert_eq!(peer_err2.code, "SIGNATURE_INVALID", "{peer_err2}");
+    assert!(peer_err2.message.contains("ROLLBACK"), "{peer_err2}");
+}
+
+#[test]
+fn show_then_hide_after_control_delivered_or_rejected_pull_recovers_to_in_sync_without_manual_git()
+{
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "BASE", "synthetic-base");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+
+    // Part A: CONTROL_DELIVERED followed by the host hiding the commit.
+    // Ordinary VaultOS commands (no manual git reset) must reach IN_SYNC.
+    let mut joining = Peer::new(root.path(), "JoiningDeliveredHide");
+    joining.request(&owner);
+    owner.pull();
+    peer.pull();
+
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let rejected = Action::Approve.run(&mut owner, &joining).expect("rejected");
+    let commit1 = str_of(&rejected, "sourceCommit").to_owned();
+    let devices1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:{AUTHORITY}")],
+    );
+    let recipients1 = git_out(
+        owner.sync.repo(),
+        &["show", &format!("{commit1}:recipients.txt")],
+    );
+    let pending_cancel = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("pending cancel");
+    assert_eq!(pending_cancel["cancelPending"], true, "{pending_cancel}");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    owner.restart();
+
+    let honest_before = host_main_head(root.path());
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices1), ("recipients.txt", &recipients1)],
+        "host shows withheld approval before pull",
+    );
+    let pull_err = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("pull pins and reports CONTROL_DELIVERED");
+    assert_eq!(pull_err.code, "CONTROL_DELIVERED", "{pull_err}");
+    assert!(
+        pull_err
+            .message
+            .contains(&format!("vaultos sync untrust {}", joining.id)),
+        "{pull_err}"
+    );
+    owner.restart();
+
+    // Host hides the withheld commit again (rewinds main back to honest_before)
+    // and then behaves honestly.
+    host_set_main(root.path(), &honest_before);
+
+    // Status must not be IN_SYNC, and normal push is blocked until acknowledged.
+    let st = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_ne!(st["state"], "IN_SYNC", "{st}");
+    let blocked = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("push blocked while delivery unacknowledged");
+    assert_eq!(blocked.code, "CONTROL_DELIVERED", "{blocked}");
+
+    // Cancel acknowledges the pinned delivery without deadlocking on BEHIND_REMOTE.
+    let ack = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("ack pinned delivery");
+    assert_eq!(ack["canceled"], false, "{ack}");
+    assert_eq!(ack["cancelPending"], false, "{ack}");
+    assert_eq!(ack["deliveredOnRemote"], true, "{ack}");
+    assert_eq!(ack["pinned"], true, "{ack}");
+    assert_eq!(
+        ack["undoCommand"],
+        format!("vaultos sync untrust {}", joining.id),
+        "{ack}"
+    );
+    owner.restart();
+
+    // Ordinary push + untrust reaches IN_SYNC with zero manual Git.
+    let pushed = owner.push();
+    assert_eq!(pushed["delivered"], true, "{pushed}");
+    let undone = owner
+        .sync
+        .untrust_remote(&mut owner.store, &joining.id)
+        .expect("undo with normal removal");
+    assert_eq!(undone["removed"], true, "{undone}");
+    assert_eq!(undone["delivered"], true, "{undone}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Part B: host shows an invalid/unverified commit so pull fast-forwards and
+    // fails verification, then host hides it and Peer pushes a legitimate secret.
+    // Next pull recovers automatically without manual Git and receives Peer's secret.
+    peer.sync.fetch().expect("peer fetch");
+    peer.sync
+        .untrust(&mut peer.store, &joining.id)
+        .expect("peer confirms removal");
+    peer.pull();
+    assert_eq!(
+        peer.sync.status_remote(&mut peer.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+    let honest_base = host_main_head(root.path());
+    // Splice invalid authority (stale devices1 without matching recipients/history).
+    host_splice_onto_main(
+        root.path(),
+        &[(AUTHORITY, &devices1)],
+        "host shows invalid commit",
+    );
+    let bad_pull = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect_err("must reject invalid commit");
+    assert_eq!(bad_pull.code, "SIGNATURE_INVALID", "{bad_pull}");
+    assert!(owner.index().unverified_pull.is_some());
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "SIGNATURE_INVALID"
+    );
+    owner.restart();
+
+    // Host hides the invalid commit and behaves honestly; Peer pushes a secret.
+    host_set_main(root.path(), &honest_base);
+    tests::set(&mut peer.store, "PEER_AFTER_HIDE", "synthetic-peer-secret");
+    peer.push();
+
+    // Owner's next pull resets the unverified fast-forward cleanly, pulls Peer's
+    // secret, and reaches IN_SYNC without any manual Git command.
+    owner.pull();
+    assert!(owner.index().unverified_pull.is_none());
+    assert!(owner
+        .store
+        .find_item("Example", "PEER_AFTER_HIDE")
+        .expect("lookup")
+        .is_some());
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+}
+
+#[test]
+fn atomic_void_staging_eliminates_two_write_crash_window() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "BASE", "synthetic-base");
+    owner.push();
+    peer.pull();
+    peer.push();
+    owner.pull();
+
+    // Helper: stage a Void via the single atomic write `stage_control_with_void`
+    // and simulate an immediate crash before `prepare_control` runs.
+    let stage_crashed_void =
+        |owner: &mut Peer,
+         kind: control::VoidKind,
+         target: &str,
+         replacing: Vec<control::Discarded>,
+         replace_pending: Option<(control::AccessChange, Vec<control::AbandonedHead>)>| {
+            let keys = owner.sync.keys(&owner.store).expect("keys");
+            let mut checked = owner
+                .sync
+                .check(&owner.store, true, &BTreeSet::new())
+                .expect("check")
+                .require_clean()
+                .expect("clean");
+            let live_head = replacing[0].heads[0].head.clone();
+            let auth = checked.authority.as_mut().expect("authority");
+            auth.append(
+                &keys,
+                Change::Void {
+                    abandoned: live_head,
+                },
+            )
+            .expect("append void");
+            owner
+                .sync
+                .stage_control_with_void(
+                    &keys,
+                    &checked,
+                    BTreeMap::new(),
+                    Some(control::VoidPlan {
+                        kind,
+                        target: target.to_owned(),
+                        replacing,
+                    }),
+                    replace_pending,
+                )
+                .expect("atomic void stage");
+            // Immediately after the single atomic write, both Change::Void and
+            // VoidPlan must already be persisted together (no window with void: None).
+            let idx = owner.index();
+            let t = idx.transition.as_ref().expect("void transition");
+            assert!(matches!(
+                t.control_history().expect("history").last_change(),
+                Change::Void { .. }
+            ));
+            let pending = t.control.as_ref().expect("pending");
+            assert!(
+                pending.void.is_some(),
+                "VoidPlan must be written atomically"
+            );
+            assert!(
+                !idx.discarded_changes.is_empty(),
+                "Tracked entry must be persisted atomically with Void"
+            );
+            owner.restart();
+            assert_eq!(
+                owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+                "CONTROL_PENDING"
+            );
+        };
+
+    // Case 1: Crash immediately after atomic Cancel Void staging (replacing a
+    // live Pending entry in one index write) -> recover via cancel_control.
+    let mut j1 = Peer::new(root.path(), "JoinCrashCancel");
+    j1.request(&owner);
+    owner.pull();
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    Action::Approve.run(&mut owner, &j1).expect("rejected 1");
+    let head1 = owner
+        .index()
+        .transition
+        .expect("pending 1")
+        .control_history()
+        .expect("hist 1");
+    let d1 = control::Discarded {
+        change: control::AccessChange::from_history(&head1).expect("change 1"),
+        heads: vec![control::AbandonedHead {
+            head: head1.head().to_owned(),
+            previous: head1.previous_head().to_owned(),
+        }],
+        canceling: true,
+        delivered_on_remote: false,
+    };
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let rp1 = (d1.change.clone(), d1.heads.clone());
+    stage_crashed_void(
+        &mut owner,
+        control::VoidKind::Cancel,
+        &j1.id,
+        vec![d1],
+        Some(rp1),
+    );
+    let done1 = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel recovers cleanly after atomic void crash");
+    assert_eq!(done1["canceled"], true, "{done1}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Case 2: Crash immediately after atomic Dismiss Void staging (replacing a
+    // superseded Pending transition after pull) -> recover via dismiss_discard.
+    peer.pull();
+    let mut j2 = Peer::new(root.path(), "JoinCrashDismiss");
+    j2.request(&owner);
+    owner.pull();
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    Action::Approve.run(&mut owner, &j2).expect("rejected 2");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    peer.pull();
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    owner.pull();
+    let d2 = owner.index().discarded_changes[0].clone();
+    assert_eq!(d2.heads.len(), 1);
+    stage_crashed_void(
+        &mut owner,
+        control::VoidKind::Dismiss,
+        &j2.id,
+        vec![d2],
+        None,
+    );
+    let done2 = owner
+        .sync
+        .dismiss_discard(&mut owner.store, &j2.id)
+        .expect("dismiss recovers cleanly after atomic void crash");
+    assert_eq!(done2["dismissed"], j2.id, "{done2}");
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+
+    // Case 3: Crash immediately after atomic Cancel Void staging -> recover via push_remote.
+    peer.pull();
+    let mut j3 = Peer::new(root.path(), "JoinCrashPush");
+    j3.request(&owner);
+    owner.pull();
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    Action::Approve.run(&mut owner, &j3).expect("rejected 3");
+    let head3 = owner
+        .index()
+        .transition
+        .expect("pending 3")
+        .control_history()
+        .expect("hist 3");
+    let d3 = control::Discarded {
+        change: control::AccessChange::from_history(&head3).expect("change 3"),
+        heads: vec![control::AbandonedHead {
+            head: head3.head().to_owned(),
+            previous: head3.previous_head().to_owned(),
+        }],
+        canceling: true,
+        delivered_on_remote: false,
+    };
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let rp3 = (d3.change.clone(), d3.heads.clone());
+    stage_crashed_void(
+        &mut owner,
+        control::VoidKind::Cancel,
+        &j3.id,
+        vec![d3],
+        Some(rp3),
+    );
+    let pushed = owner.push();
+    assert_eq!(pushed["delivered"], true, "{pushed}");
+    assert!(owner.index().transition.is_none());
+    assert!(owner
+        .index()
+        .abandoned_heads
+        .iter()
+        .any(|a| a.head == head3.head()));
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&j3.id)));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+}

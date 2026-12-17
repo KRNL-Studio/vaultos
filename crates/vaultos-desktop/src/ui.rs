@@ -235,6 +235,9 @@ fn tray_image(attention: bool) -> Option<Image<'static>> {
 }
 
 fn sync_line(status: &Value) -> Option<String> {
+    if status["state"] == json!("CONTROL_DELIVERED") {
+        return Some("Access change took effect: review in Sync".into());
+    }
     if status["state"] == json!("CONTROL_DISCARDED") {
         return Some("Access change discarded: review in Sync".into());
     }
@@ -320,8 +323,10 @@ pub fn refresh_tray(app: &AppHandle) {
         0
     };
     let sync = s.sync_status().unwrap_or(Value::Null);
-    let attention =
-        pending > 0 || sync["halted"] == json!(true) || sync["state"] == json!("CONTROL_DISCARDED");
+    let attention = pending > 0
+        || sync["halted"] == json!(true)
+        || sync["state"] == json!("CONTROL_DISCARDED")
+        || sync["state"] == json!("CONTROL_DELIVERED");
     let _ = tray.set_icon(tray_image(attention));
     #[cfg(target_os = "macos")]
     let _ = tray.set_icon_as_template(true);
