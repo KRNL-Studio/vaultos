@@ -6,8 +6,27 @@ This is an **evaluation preview**. The macOS downloads named `notarized` are sig
 
 - macOS `arm64` (Apple Silicon) ZIPs with **VaultOS.app**. Intel Macs are not supported from preview.5. Deployment target: macOS 13+. The MCP bridge and CLIs are inside it, in `VaultOS.app/Contents/Helpers`.
 - Linux `x64` tarball. Install it per user with `scripts/install-linux.sh --from <tarball>` from a source checkout; it needs the system's WebKitGTK 4.1. See the README.
-- Verify the matching `.sha256` before opening. A CycloneDX JSON inventory of the Rust crates is attached for each build. Each archive and inventory also has signed GitHub build provenance: `gh attestation verify <download> --repo KRNL-Studio/vaultos` checks that the release workflow of this repository built it from the tagged source. That provenance covers the `unsigned` ZIPs, the tarball and the inventories. The `notarized` ZIPs are built and signed on the maintainer's Mac from the same tag, because the signing identity is not in CI: they carry a checksum and Apple's notarization ticket, not GitHub provenance.
+- Linux `x64` **server** tarball, `vaultos-headless-<version>-linux-x64.tar.gz`, without the desktop app. Extract it, run `./install.sh`, then `vaultos server setup`. See docs/LINUX-SERVER.md.
+- Verify the matching `.sha256` before opening. A CycloneDX JSON inventory of the Rust crates is attached for each build. Each archive and inventory also has signed GitHub build provenance: `gh attestation verify <download> --repo KRNL-Studio/vaultos` checks that the release workflow of this repository built it from the tagged source. That provenance covers the `unsigned` ZIPs, the tarballs and the inventories. The `notarized` ZIPs are built and signed on the maintainer's Mac from the same tag, because the signing identity is not in CI: they carry a checksum and Apple's notarization ticket, not GitHub provenance.
 - Builds use a separate preview data, Keychain and Secret Service namespace. Nothing installs a login service or imports another vault on its own.
+
+## Before updating to preview.6
+
+**Sync needs a one-time upgrade.** Preview.6 uses sync format 4 and does not sync with earlier versions. While every device still runs the old version, finish syncing, resolve conflicts, pause automatic sync and back up each vault with its sync index. Then update all devices, run `vaultos sync migrate` on one of them and confirm its code on the others. docs/SYNC.md has the steps. Vaults stay in format v4 and need no upgrade.
+
+## New in preview.6
+
+- **Linux servers.** A package without the desktop app, a guided `vaultos server setup`, optional unattended unlock, and health checks with alerts.
+- **Owner devices and agent servers.** Owners approve devices and choose which projects each one receives. An agent server syncs its projects and cannot administer access.
+- **Approve server changes on your Mac.** A server can ask an owner desktop for a change; review it and confirm with Touch ID or the master password.
+- **Faster sync.** Verified pushes notify your other devices over Tailscale. The default polling interval is 30 seconds.
+- **Conflict review.** Compare both versions with secrets hidden, then keep either one or both, in the app or with `vaultos sync resolve`.
+- **One place to review agents.** `vaultos connect claude` and `vaultos connect codex` set up an agent and request its projects. **Needs your review** collects access requests and pending keys.
+- **Project environments and linked keys.** Override values per environment, protect production values, and link one approved value into another project.
+- **A fuller CLI.** `vaultos admin` asks for the password once per session. Long-running agent jobs, `.env` imports and `vaultos render --watch` work while the app is running.
+- **Activity.** Filter and verify the signed log, including activity from paired devices.
+
+The changelog has the full list.
 
 ## New in 0.3
 

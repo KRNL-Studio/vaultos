@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-preview.6 (2026-12-18)
 
 - **Needs your review** brings agent access requests and pending keys together. Agent edits now need fresh injection approval, including edits to delegated keys. Confirm one batch in the desktop or use `vaultos pending approve ID...` and `vaultos pending decline ID...`. Version IDs replace project and key arguments. Changed keys are skipped and reported.
 - **Settings → Sync → Review conflicts**, `vaultos sync conflicts` and `vaultos sync resolve` compare both versions with secrets hidden. Keep either version, both, or the newer one for each item. Confirm once to save and sync. When a review changes, selections for unchanged items carry forward.

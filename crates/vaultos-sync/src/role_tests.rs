@@ -480,6 +480,49 @@ fn removal_preserves_the_departing_writers_last_record_and_remote_only_tombstone
 }
 
 #[test]
+fn a_new_device_can_read_old_deletion_markers_while_their_writer_is_offline() {
+    let root = tempfile::tempdir().expect("test root");
+    let mut a = Peer::new(root.path(), "A");
+    let mut b = Peer::new(root.path(), "B");
+    a.add(&mut b, Role::Owner);
+    a.put("Shared");
+    a.push();
+    b.pull();
+    // B creates and deletes an item and a whole project that A never receives while they exist.
+    b.put("Gone");
+    b.vault
+        .delete_item("Gone", "EXAMPLE", "human")
+        .expect("trash");
+    b.vault
+        .purge_item("Gone", "EXAMPLE", "human")
+        .expect("purge");
+    b.vault.delete_project("Gone", "human").expect("project");
+    b.push();
+    a.pull();
+    assert!(a.vault.tombstones().expect("markers").is_empty());
+    let markers = a.sync.sync_files("tombstones");
+    assert_eq!(markers.len(), 2);
+
+    // B stays offline from here on.
+    for (n, role) in [Role::AgentServer, Role::Owner].into_iter().enumerate() {
+        let mut new = Peer::new(root.path(), &format!("New{n}"));
+        a.add(&mut new, role);
+        a.push();
+        let keys = new.keys();
+        for file in &markers {
+            let bytes = std::fs::read(a.sync.dir("tombstones").join(file)).expect("marker");
+            assert!(age::decrypt(&keys.age, &bytes).is_ok());
+        }
+        new.pull();
+        assert_eq!(new.readable(), 1);
+        assert!(new.vault.find_project("Gone").expect("projects").is_none());
+        new.push();
+        a.pull();
+    }
+    assert_eq!(a.sync.sync_files("tombstones"), markers);
+}
+
+#[test]
 fn two_owners_can_rotate_an_opaque_project_without_receiving_its_contents() {
     let root = tempfile::tempdir().expect("test root");
     let mut a = Peer::new(root.path(), "A");
