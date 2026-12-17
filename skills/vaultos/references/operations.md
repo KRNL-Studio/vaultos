@@ -12,7 +12,7 @@ bridge tool names; a client may prefix them with a server namespace.
 | `list_projects` | `{}`; approved projects | `read` |
 | `list_secrets` | `{project}`; names and metadata, no values | `read` |
 | `search` | `{query}`; approved project/key/provider matches | `read` |
-| `list_pending` | `{}`; records awaiting human injection approval | `read` |
+| `list_pending` | `{}`; this agent's records awaiting human injection approval | `read` |
 | `create_project` | `{name}`; creates and grants this agent the new project | `add` |
 | `set_secret` | `{project,key,value,kind?,tags?,...}`; add/update a record | `add`, `edit:own`, or `edit:delegated` as applicable |
 | `import_env` | `{project,env_path,createProject?}`; reads a file inside approved roots into an approved project; `createProject:true` creates a missing project | `add`; applicable edit scope for existing records |
@@ -26,7 +26,8 @@ bridge tool names; a client may prefix them with a server namespace.
 | `job_status` | `{job_id}` returns state, stop reason and exit code | Starting agent with current access |
 | `job_output` | `{job_id,offset?}` reads a page of combined, masked stdout and stderr | Starting agent with current access |
 | `job_stop` | `{job_id}` requests termination of the whole process group | Starting agent with current access |
-| `request_access` | `{project,scopes,minutes?,reason}`; asks the human for temporary scopes on one project, or on a new project it creates once confirmed (1-60 minutes) | Enrolled identity; the human confirms |
+| `request_access` | `{project,scopes,minutes?,reason}`; asks the human for scopes on one project, creating the project if needed | Enrolled identity and human approval |
+| `request_status` | `{id}` from a pending request or the `approval` field of a key write | Same requesting credential |
 
 For commands that need secrets, use `run_with_secrets` or `start_job` with an
 absolute approved `cwd` and the smallest useful `keys` list. The owner supplies
@@ -39,8 +40,8 @@ it in a shell to get around a denial or try to print or encode values.
 
 Use `request_access` only when the user's task needs access you lack, with a
 reason the human can judge; one request, then tell the user if it is refused.
-Granted scopes cover that project for the minutes granted and end when the vault
-locks. Do not ask repeatedly or for more scopes or time than the task needs.
+A local desktop grant covers that project for 1 to 60 minutes and ends when
+the vault locks. Do not ask repeatedly or for more access than the task needs.
 
 Existing projects must be approved for this agent. `edit:delegated` additionally
 requires explicit record delegation; scope alone does not grant ownership.
@@ -51,8 +52,8 @@ undo remain human operations. MCP tools cannot self-approve access.
 
 For Claude Code or Codex, follow [the connect workflow](setup.md#connect-claude-code-or-codex).
 The human can repeat `vaultos connect TOOL --project P` to request more projects.
-Check `whoami` again after approval. These permanent requests are separate
-from temporary `request_access` grants and pending keys.
+Check `whoami` again after approval. Enrollment, additional scopes and
+approval of agent-created keys are separate permissions.
 
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
@@ -63,6 +64,28 @@ public reports. Expiry fields are reminders, not automatic provider rotation.
 Items the human archived or moved to the Trash are absent for agents, so a key
 that disappeared may be there: ask the human rather than recreating it. Concealed
 and one-time code custom fields are never sent to agents.
+
+## Remote requests
+
+On a paired agent server with automatic sync enabled, `request_access`
+can return `{"status":"pending","id":"…","expiresAt":…}`. Agent key writes
+may include an `approval` object with the same fields. Check only that ID
+with `request_status` or `vaultos-agent request-status REQUEST_ID`.
+Wait between checks. A final receipt can be collected once. A denial,
+expiry or unavailable review is a reason to stop and tell the human.
+
+Use `vaultos-agent --remote --wait 60 request-access --project Demo --scope read --reason "Inspect key names"`
+when remote review is intended. Keep reasons free of values, tokens and
+private data. `--wait` runs from 0 to 600 seconds and defaults to 120.
+For approval requests, exit 0 means approved, 6 unavailable, 7 denied,
+8 expired or canceled, 9 still pending and 10 changed or failed. An
+interrupted write may have completed. Avoid replaying it.
+
+Only an owner can choose **Once**, **1 hour** or **Until revoked** for
+agent access. A one-use grant can be spent by the next applicable call,
+including a listing. Check `whoami` for `oneUse`, `credentialExpiresAt`,
+`grants` and `projectAccess`. Use the one call for the intended task.
+An hour runs from the decision and does not restart on reconnect.
 
 ## Shell client
 
@@ -268,8 +291,9 @@ do not put real passwords into chat, tool arguments, or shell pipelines.
 With an unlocked headless owner, the human can use `projects`, `project`,
 `keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
 `approve`, `deny`, `pending` and `job` without stopping service.
-Each command requires the master password and any Secret Key, which only the
-human supplies. Never use these commands to grant your own access or approve
+With a paired agent server and automatic sync, the human reviews supported
+changes on an owner desktop or presses Enter to authorize locally. Only
+the human supplies the master password and any required Secret Key. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
 the password with `rotate-password` still require exclusive access. With the
 Linux user unit stopped, `vaultos rotate-password` refreshes that vault's

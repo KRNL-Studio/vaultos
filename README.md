@@ -52,7 +52,7 @@ The menu bar item shows whether the vault is locked, how many agent records awai
 
 ### Manage a running vault from the CLI
 
-Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. Each command asks for your master password and, if configured, your Secret Key. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
+Once you run `vaultos start` and `vaultos unlock`, you can add keys and change grants without interrupting agents. On a paired agent server with automatic sync, [review changes on your Mac](docs/REMOTE-APPROVALS.md) with Touch ID. Press Enter on the server to use the master password and any required Secret Key instead. Other local administration keeps the password prompt. When the desktop is serving the vault, it reviews enrollment requests. With no running owner the CLI opens the vault directly.
 
 ```sh
 vaultos projects

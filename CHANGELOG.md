@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [Remote approvals](docs/REMOTE-APPROVALS.md) let a paired agent server ask an owner desktop for a change. Review the device, agent, projects, scopes and key names, then confirm with Touch ID or the master password. Press Enter on the server for local password authorization. Scripts can use `--remote --wait SECONDS` with JSON results.
+- Owners can answer access requests once, for one hour or until revoked. `vaultos approvals list`, `approve` and `deny` work on owner devices. `vaultos-agent request-status` and MCP `request_status` check only the requesting agent's own request.
+- Remote approvals use the existing signed sync manifests and Tailscale nudge. Secret values and pending operations stay out of approval messages. A lock, server restart, sync halt, changed target or expired decision prevents execution.
+
 - `vaultos connect claude` and `vaultos connect codex` set up MCP and the agent CLI, save a private token and request access to each `--project`. Preview changes with `--dry-run`. Reconnecting preserves the credential and backs up any config it changes. Safe symlinks stay in place, config errors identify the path and `.claude.json` can be up to 64 MiB.
 - Review each agent's projects and permissions in **Projects** or with `vaultos requests`. Select several requests in the desktop, or use `vaultos approve ID...` or `vaultos approve --all`. The CLI displays the selection before acting. `--all` requires terminal confirmation. With `--password-stdin`, supply explicit IDs. New desktop enrollments and their grants take one decision.
 - Import a `.env` without stopping the owner. **Import .env…** and `vaultos import PROJECT /absolute/file.env` show new and overwritten key names without values and save the reviewed snapshot after confirmation. With `--password-stdin`, use `--expect DIGEST` from a dry run or list the exact replacements with `--overwrite KEY,...`.
@@ -23,7 +27,7 @@
 - A nudge-triggered pull updates received counts while preserving any undelivered push warning and the time of the last full sync.
 - Idle devices still poll every 30 seconds by default. They commit a signed heartbeat only when its contents change or 15 minutes have elapsed.
 
-- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Headless administration requires the master password and any Secret Key on each command. Desktop enrollment still requires approval.
+- The human CLI can list projects and keys, store keys, manage agents and decide pending approvals through the unlocked owner without stopping agents. New commands include `vaultos project show/create/rename/delete` and `vaultos show`, `edit` and `remove`. Local password authorization checks the master password and any Secret Key on each command. Desktop enrollment still requires approval.
 - Explicit key selections fail before running a command or changing a file if any requested key is missing or unapproved. Errors name the unavailable keys or references. Human `vaultos inject` now accepts `--keys A,B`.
 - `vaultos-agent exec` and `vaultos run` mask short values on stdout and stderr, including key file contents. Values under four bytes use word boundaries that recognize Unicode punctuation, ANSI formatting and punctuation in the value. Short whitespace-only values trigger a warning naming the keys.
 - `vaultos agents grant NAME` accepts repeatable `--add-project P` and `--remove-project P`. `--projects` replaces the entire list. Every grant prints the resulting projects.
