@@ -220,7 +220,12 @@ fn split_keys(k: &str) -> Vec<String> {
         .collect()
 }
 
-fn run(command: Command, client: &Client, options: &remote::Options, values: project_values::Options) -> Result<()> {
+fn run(
+    command: Command,
+    client: &Client,
+    options: &remote::Options,
+    values: project_values::Options,
+) -> Result<()> {
     options.validate()?;
     let wait = if options.remote {
         if !matches!(

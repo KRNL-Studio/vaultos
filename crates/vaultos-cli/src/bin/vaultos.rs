@@ -4,16 +4,16 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
-#[path = "vaultos/conflicts.rs"]
-mod conflicts;
-#[path = "vaultos/audit.rs"]
-mod audit;
 #[path = "vaultos/admin.rs"]
 mod admin;
+#[path = "vaultos/audit.rs"]
+mod audit;
 #[path = "vaultos/authorization.rs"]
 mod authorization;
 #[path = "vaultos/confirmation.rs"]
 mod confirmation;
+#[path = "vaultos/conflicts.rs"]
+mod conflicts;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/environments.rs"]
@@ -39,7 +39,7 @@ mod session;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -943,18 +943,7 @@ impl Ctx {
         if self.password_stdin {
             return writeln!(std::io::stderr().lock(), "{details}").map_err(display_error);
         }
-        let mut tty = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .map_err(|_| Fail::new("Cannot open the terminal for confirmation"))?;
-        write!(tty, "{details}\n{question} [y/N] ")
-            .and_then(|()| tty.flush())
-            .map_err(display_error)?;
-        let mut answer = String::new();
-        BufReader::new(tty)
-            .read_line(&mut answer)
-            .map_err(|_| Fail::new("Cannot read confirmation from the terminal"))?;
+        let answer = session::choice(&format!("{details}\n{question} [y/N] "))?;
         if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
             return Err(Fail::new("Canceled. Nothing changed."));
         }
@@ -1495,28 +1484,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     cli.remote.validate()?;
     if cli.remote.remote
-        && (cli.password_stdin
-            || cli.stop_backend
-            || !matches!(
-                &cli.command,
-                Command::Add(_)
-                    | Command::Edit(_)
-                    | Command::Remove { .. }
-                    | Command::Import { dry_run: false, .. }
-                    | Command::Project(
-                        ProjectCommand::Create { .. }
-                            | ProjectCommand::Rename { .. }
-                            | ProjectCommand::Delete { .. }
-                    )
-                    | Command::Agents(
-                        AgentsCommand::Grant { .. }
-                            | AgentsCommand::Revoke { .. }
-                            | AgentsCommand::Enroll(_)
-                    )
-                    | Command::Approve { .. }
-                    | Command::Pending { command: Some(pending::Command::Approve(_)) }
-                    | Command::Connect(connect::Connect { dry_run: false, .. })
-            ))
+        && (cli.password_stdin || cli.stop_backend || !admin::supports_remote(&cli.command))
     {
         return Err(Fail::usage("--remote requires a supported change and a running agent server. Omit --password-stdin and --stop-backend."));
     }

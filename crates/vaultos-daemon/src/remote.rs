@@ -62,6 +62,7 @@ struct Pending {
     operation: Operation,
     target: Option<Target>,
     requester: Option<String>,
+    subjects: Vec<String>,
     caller: String,
 }
 
@@ -267,9 +268,10 @@ impl State {
             {
                 status(&id, "expired")
             } else if answer.choice() == Choice::Deny {
-                if let Some(agent) = p.requester.as_deref().or_else(|| p.operation.requester()) {
+                for agent in p.subjects.iter().chain(&p.requester) {
                     shared.access.decline(agent);
                 }
+                let _ = store.pause_agent_reviews(&p.subjects);
                 let _ = audit(store, "remote_denied", &id, answer.owner(), answer.choice());
                 status(&id, "denied")
             } else if let Some(prepared) = p
@@ -292,9 +294,19 @@ impl State {
                     Ok(result) => Reply::ok(
                         json!({"id": id, "status": "approved", "choice": answer.choice(), "result": result}),
                     ),
-                    Err(_) => status(&id, "failed"),
+                    Err(_) => {
+                        let _ = audit(store, "remote_failed", &id, answer.owner(), answer.choice());
+                        status(&id, "failed")
+                    }
                 }
             } else {
+                let _ = audit(
+                    store,
+                    "remote_changed",
+                    &id,
+                    answer.owner(),
+                    answer.choice(),
+                );
                 status(&id, "changed")
             };
             self.finish(id, p.claim, reply);
@@ -445,6 +457,14 @@ impl Remote {
             }
             invalid()
         })?;
+        let subjects = operation.affected_agents(store).map_err(|_| invalid())?;
+        for agent in store
+            .agent_records()?
+            .iter()
+            .filter(|agent| subjects.contains(&agent.id) || requester.as_ref() == Some(&agent.id))
+        {
+            shared.access.check_request(agent)?;
+        }
         let target = operation.target(&prepared.description);
         let replacing = state.pending.iter().position(|p| {
             target.is_some()
@@ -481,6 +501,7 @@ impl Remote {
         state.pending.push(Pending {
             target,
             requester,
+            subjects,
             sent,
             claim,
             deadline: Instant::now() + Duration::from_secs(REQUEST_SECONDS),
@@ -554,7 +575,10 @@ fn channel(shared: &Shared, store: &Store, role: Role) -> Result<Channel, Reply>
             "Sync is not configured. Pair an owner first, or use the password.",
         ));
     }
-    let c = sync.approval_channel(store).map_err(|_| {
+    let c = sync.approval_channel(store).map_err(|e| {
+        if e.code == "VERIFYING_PULL" {
+            return Reply::error(425, e.message);
+        }
         unavailable(
             "No verified owner is paired. Complete pairing and sync first, or use the password.",
         )
@@ -581,7 +605,12 @@ pub(crate) fn owner(
     decision: Option<(&str, Choice)>,
 ) -> Result<Value, Reply> {
     api::ready(store)?;
-    let channel = channel(shared, store, Role::Owner)?;
+    let channel = match channel(shared, store, Role::Owner) {
+        // A nudge can arrive between polls. While the checkout is being
+        // verified, return no reviews and never sign a decision.
+        Err(r) if decision.is_none() && r.status == 425 => return Ok(json!([])),
+        result => result?,
+    };
     let mut state = shared.remote.state();
     state.prune();
     let Some((id, choice)) = decision else {
@@ -607,6 +636,11 @@ enum Submission {
         command: Admin,
         overwrite: Option<Vec<String>>,
     },
+    ApproveKeys {
+        ids: Vec<String>,
+        all: bool,
+        project: Option<String>,
+    },
     Approve {
         ids: Vec<String>,
         all: bool,
@@ -622,12 +656,15 @@ impl Submission {
             } => {
                 if let Admin::ImportEnv {
                     project,
+                    environment,
                     contents,
                     expect,
                 } = &mut command
                 {
                     let mut preview = EnvImport::parse(contents)
-                        .and_then(|import| import.preview(store, project))
+                        .and_then(|import| {
+                            import.preview_in(store, project, environment.as_deref())
+                        })
                         .map_err(|_| invalid())?;
                     let digest = store
                         .env_import_digest(&preview, contents)
@@ -643,10 +680,43 @@ impl Submission {
                         }
                     }
                     *expect = Some(digest);
-                } else if overwrite.is_some() || matches!(command, Admin::DecideAccess { .. }) {
+                } else if overwrite.is_some()
+                    || matches!(
+                        command,
+                        Admin::DecideAccess { .. } | Admin::DecidePending { .. }
+                    )
+                {
                     return Err(invalid());
                 }
                 Ok(command)
+            }
+            Self::ApproveKeys {
+                mut ids,
+                all,
+                project,
+            } => {
+                if all != ids.is_empty() || (!all && project.is_some()) {
+                    return Err(invalid());
+                }
+                if all {
+                    let project = project
+                        .map(|p| {
+                            store
+                                .find_project(&p)
+                                .map_err(|_| invalid())?
+                                .map(|p| p.0)
+                                .ok_or_else(invalid)
+                        })
+                        .transpose()?;
+                    ids = store
+                        .pending_reviews()
+                        .map_err(|_| invalid())?
+                        .into_iter()
+                        .filter(|r| project.as_ref().is_none_or(|id| *id == r.project_id))
+                        .map(|r| r.id)
+                        .collect();
+                }
+                Ok(Admin::DecidePending { ids, approve: true })
             }
             Self::Approve { ids, all } => {
                 if all != ids.is_empty() {
@@ -809,14 +879,16 @@ pub(crate) fn added(
         };
         (project, vec![key.to_owned()])
     };
+    let (Ok(Some((id, _))), Ok(rows)) = (store.find_project(&project), store.pending_reviews())
+    else {
+        return;
+    };
+    let actor = agent.reference();
     let keys: Vec<_> = keys
         .into_iter()
         .filter(|key| {
-            store
-                .find_item(&project, key)
-                .ok()
-                .flatten()
-                .is_some_and(|i| !i.inject_approved && i.owner == agent.reference())
+            rows.iter()
+                .any(|r| r.project_id == id && r.key == *key && r.modified_by == actor)
         })
         .collect();
     if !keys.is_empty() {

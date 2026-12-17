@@ -104,7 +104,42 @@ impl Agent {
     }
 }
 
+impl Agent {
+    pub fn review_paused(&self) -> bool {
+        self.extra
+            .get("reviewDeclinedAt")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::model::parse_iso)
+            .is_some_and(|at| {
+                let age = time::OffsetDateTime::now_utc() - at;
+                age >= time::Duration::ZERO && age < time::Duration::minutes(1)
+            })
+    }
+
+    fn pause_reviews(&mut self) {
+        self.extra
+            .insert("reviewDeclinedAt".into(), now_iso().into());
+    }
+}
+
 impl Store {
+    /// Keep the one-minute pause across offline decisions, owner restarts
+    /// and relay requests. Agent records are local to this encrypted vault.
+    pub fn pause_agent_reviews(&mut self, ids: &[String]) -> Result<()> {
+        let mut agents = self.agent_records()?;
+        let mut changed = false;
+        for a in &mut agents {
+            if ids.contains(&a.id) {
+                a.pause_reviews();
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_agents(&agents)?;
+        }
+        Ok(())
+    }
+
     /// Password-authorized CLI only. Never reissue on a name match: the private
     /// file must already hold this active (or awaiting review) credential.
     pub(crate) fn connect_agent(
@@ -188,6 +223,9 @@ impl Store {
             return Err(Error::invalid("Too many project grants"));
         }
         if !out.requested.is_empty() {
+            if existing.as_ref().is_some_and(Agent::review_paused) {
+                return Err(Error::forbidden("The human declined this agent's last request. Wait a minute before asking again."));
+            }
             // A changed selection gets a new id on commit. A preview should
             // never offer the old id for approval of the new list.
             out.request_id = None;
@@ -282,8 +320,11 @@ impl Store {
                     agent.token_hash = hash;
                 }
                 agent.projects.extend(pending.projects);
-            } else if pending.enrollment_hash.is_some() {
-                agent.revoked_at = Some(now_iso());
+            } else {
+                agent.pause_reviews();
+                if pending.enrollment_hash.is_some() {
+                    agent.revoked_at = Some(now_iso());
+                }
             }
         }
         self.batch(|s| {

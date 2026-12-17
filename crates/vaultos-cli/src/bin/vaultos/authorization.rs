@@ -182,8 +182,14 @@ impl Authorized {
     pub(super) fn send(&mut self, command: Admin) -> Result<Value> {
         match self {
             Self::Direct { open, first } => {
-                // Keep the existing one-shot cleanup, except for previews.
-                if *first && !matches!(&command, Admin::Connect { dry_run: true, .. }) {
+                // Reading evidence cannot trigger a save or reset a damaged log.
+                if let Admin::Activity(query) = command {
+                    return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
+                }
+                if command.decides_review() {
+                    vaultos_sync::approvals::require_review_owner(&open.store)?;
+                }
+                if *first && command.changes_store() {
                     let _ = open.store.purge_expired_trash(HUMAN);
                     *first = false;
                 }
@@ -213,6 +219,20 @@ impl Authorized {
 }
 
 impl Owner {
+    pub(super) fn remote<'a>(&'a self, ctx: &Ctx) -> Result<Option<remote::Wait<'a>>> {
+        if ctx.password_stdin || ctx.stop_backend {
+            return Ok(None);
+        }
+        let client = match self {
+            Self::Running(live) if live.desktop_enrollment && !ctx.remote.remote => {
+                return Ok(None)
+            }
+            Self::Running(live) => Some(&live.client),
+            Self::Direct(_) => None,
+        };
+        ctx.remote.prepare(client)
+    }
+
     pub(super) fn desktop(&self) -> Option<&Client> {
         match self {
             Self::Running(live) if live.desktop_enrollment => Some(&live.client),

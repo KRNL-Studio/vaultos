@@ -85,7 +85,7 @@ function reviewReveal(parent, label, request) {
             const lines = [];
             if (result.value) lines.push("Value · " + result.value);
             if (result.password) lines.push("Password · " + result.password);
-            for (const field of result.fields || []) lines.push((field.label || "Concealed field") + " · " + field.value);
+            for (const field of result.fields || []) lines.push((field.label || (field.id?.startsWith("Environment ") ? field.id : "Concealed field")) + " · " + field.value);
             value.textContent = lines.join("\n") || "No value stored.";
             value.hidden = false;
             button.textContent = "Hide";
@@ -159,7 +159,7 @@ function renderKeyReviews(target, keys) {
         context.textContent = key.project + " / ";
         row.querySelector("strong").textContent = key.key;
         row.querySelector("strong").prepend(context);
-        row.querySelector(".note").textContent = [action, agent, reviewedTime(key.updatedAt), key.device].filter(Boolean).join(" · ");
+        row.querySelector(".note").textContent = [action, agent, reviewedTime(key.updatedAt), key.device, key.environments?.length && "Overrides · " + key.environments.join(", ")].filter(Boolean).join(" · ");
         reviewReveal(row, key.project + " / " + key.key, () => human("revealPending", key.id));
         body.appendChild(row);
         return { key, checkbox: row.querySelector("input") };

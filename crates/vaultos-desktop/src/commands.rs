@@ -2,9 +2,9 @@
 //! accepted only from its own window at its own page, so Quick Access cannot reach settings,
 //! agents or sync. Every non-public call needs the human's unlock and resets the idle timer.
 
-mod reviews;
 #[path = "project_values.rs"]
 mod project_values;
+mod reviews;
 
 use crate::app::{blocking, lock, App};
 use crate::{export, items, keyring, login, platform, prefs, search, settings, ui, update};
@@ -705,12 +705,13 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
                 .map_err(|_| "Invalid access requests")?;
             let approve = a.get(1).as_bool().ok_or("Invalid access decision")?;
             let generation = app.generation();
-            app.gate("decide agent access requests").await?;
+            app.confirm_review("decide agent access requests", a.opt_str(2)).await?;
             let me = app.clone();
             store(app, move |s| {
                 if !me.human_unlocked() || me.generation() != generation {
                     return Err(Error::Locked);
                 }
+                vaultos_sync::approvals::require_review_owner(s)?;
                 s.decide_access(&reviews, approve, "desktop")
             }).await?;
             Ok(json!({ "ok": true }))

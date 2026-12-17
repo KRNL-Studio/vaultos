@@ -21,7 +21,7 @@ const remoteFields = new Map([
     [ "keys", "Keys" ], [ "scopes", "Scopes" ], [ "folders", "Folders" ],
     [ "allowedCommands", "Allowed commands" ], [ "allProjects", "All projects" ],
     [ "anyFolder", "Any folder" ], [ "metadata", "Change" ], [ "reason", "Reason given" ],
-    [ "caller", "Local process" ], [ "requestedMinutes", "Requested minutes" ]
+    [ "environments", "Environments" ], [ "caller", "Local process" ], [ "requestedMinutes", "Requested minutes" ]
 ]);
 
 // The signed protocol rejects controls, invisible direction overrides and

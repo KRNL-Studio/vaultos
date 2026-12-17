@@ -18,6 +18,8 @@ pub struct PendingReview {
     pub updated_at: String,
     pub replaces_existing: bool,
     pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -64,6 +66,19 @@ pub(super) fn record_change(st: &State, r: &mut Record, replaces: bool) {
             "replaces": replaces,
         }),
     );
+}
+
+impl Record {
+    /// Keep the author of an unapproved value without restoring the former
+    /// owner, editable agents, link permissions or any other historical grant.
+    pub fn retain_pending_author(&mut self, version: &Record) {
+        if !version.inject_approved {
+            self.inject_approved = false;
+            if let Some(change) = version.extra.get(CHANGE) {
+                self.extra.insert(CHANGE.into(), change.clone());
+            }
+        }
+    }
 }
 
 type Position = (usize, usize);
@@ -115,9 +130,22 @@ impl Store {
                         .unwrap_or_else(|| m.updated_at.clone()),
                     replaces_existing: change["replaces"].as_bool().unwrap_or(i.rev > 1),
                     device: label("device"),
+                    environments: p
+                        .environments()
+                        .iter()
+                        .filter(|e| m.override_ids.contains(&e.id))
+                        .map(|e| e.name.clone())
+                        .collect(),
                 };
-                let bytes = serde_json::to_vec(&(&row, &i.id, i.rev, m, &i.secret))
-                    .map_err(|_| Error::invalid("Cannot prepare the key review"))?;
+                let bytes = serde_json::to_vec(&(
+                    &row,
+                    &i.id,
+                    i.rev,
+                    m,
+                    &i.secret,
+                    &p.meta.environment_catalog,
+                ))
+                .map_err(|_| Error::invalid("Cannot prepare the key review"))?;
                 row.id = hex(&hmac_sha256(&key, &bytes)[..16]);
                 rows.push(((pi, ii), row));
             }
@@ -150,7 +178,18 @@ impl Store {
             return Err(Error::Conflict("Ambiguous item ID".into()));
         }
         let item_id = item.id.clone();
-        self.reveal(&row.project_id, &item_id, HUMAN)
+        let mut result = self.reveal(&row.project_id, &item_id, HUMAN)?;
+        for name in &row.environments {
+            let lookup = Lookup {
+                environment: Some(name.clone()),
+                strict: true,
+            };
+            let slot = self.reveal_in(&row.project_id, &item_id, &lookup, HUMAN)?;
+            result
+                .fields
+                .push((format!("Environment {name}"), slot.value));
+        }
+        Ok(result)
     }
 
     /// Only unchanged selections participate in the single audited save, in
@@ -207,6 +246,14 @@ impl Store {
                 }
                 Ok(())
             })?;
+            if !approve {
+                let agents = out
+                    .decided
+                    .iter()
+                    .filter_map(|r| r.modified_by.strip_prefix("agent:").map(str::to_owned))
+                    .collect::<Vec<_>>();
+                s.pause_agent_reviews(&agents)?;
+            }
             let action = if approve {
                 "approve_inject"
             } else {

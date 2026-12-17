@@ -383,10 +383,28 @@ fn an_expired_terminal_cannot_accept_a_key_queued_while_suspended() {
     assert_ne!(env.admin(&["project", "show", "Expired"]).code, 0);
 }
 
+fn add_pending(env: &Env) -> String {
+    let mut store = Store::new(&env.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    store
+        .set_item(
+            "Example App",
+            &vaultos_core::Fields {
+                key: "REVIEW_ME".into(),
+                value: Some(SecretString::new(VALUE)),
+                ..Default::default()
+            },
+            "agent:review-test",
+        )
+        .unwrap();
+    store.pending_reviews().unwrap().remove(0).id
+}
+
 #[test]
 fn access_changes_require_fresh_terminal_confirmation_after_flushing_queued_answers() {
     let env = fixture();
     let requested = super::onboarding::connect(&env, &["codex", "--project", "Example App"]).json();
+    let key = add_pending(&env);
     let mut cmd = command_for(&env, &env.path("tools with spaces/vaultos"));
     cmd.arg("admin");
     let mut tty = Pty::start(cmd);
@@ -411,7 +429,7 @@ fn access_changes_require_fresh_terminal_confirmation_after_flushing_queued_answ
     for line in [
         "agents grant helper --all-projects",
         "connect claude",
-        "pending approve 'Example App' HUMAN_KEY",
+        &format!("pending approve {key}"),
         "pending approve --all",
     ] {
         tty.line(line);
@@ -582,7 +600,7 @@ fn access_batches_require_the_reviewed_digest_and_check_it_before_input_or_mutat
     for command in [
         "agents enroll helper",
         "agents grant helper --all-projects",
-        "pending approve P ITEM",
+        &format!("pending approve {}", add_pending(&env)),
         "approve abc",
     ] {
         fs::write(&file, format!("project create First\n{command}\n")).unwrap();

@@ -157,14 +157,25 @@ impl Access {
         lock(&self.declined).insert(agent_id.into(), Instant::now());
     }
 
+    pub(crate) fn check_request(&self, agent: &Agent) -> Result<(), Reply> {
+        if agent.review_paused() {
+            return Err(Self::paused());
+        }
+        self.check_declined(&agent.id)
+    }
+
+    fn paused() -> Reply {
+        Reply::error(
+            429,
+            "The human declined this agent's last request. Wait a minute before asking again",
+        )
+    }
+
     pub(crate) fn check_declined(&self, agent_id: &str) -> Result<(), Reply> {
         let mut declined = lock(&self.declined);
         declined.retain(|_, at| at.elapsed() < DECLINED_PAUSE);
         if declined.contains_key(agent_id) {
-            return Err(Reply::error(
-                429,
-                "The human declined this agent's last request; wait a minute before asking again",
-            ));
+            return Err(Self::paused());
         }
         Ok(())
     }
@@ -304,12 +315,13 @@ pub(crate) async fn request(
                 }
             };
             let found = store.find_project(&project).ok().flatten();
-            Ok((agent, found, store.lock_count()))
+            let local_review = s.autosync.sync(store).require_review_owner(store).is_ok();
+            Ok((agent, found, store.lock_count(), local_review))
         })
     })
     .await
     .unwrap_or_else(|_| Err(Reply::error(500, "Internal error")));
-    let (agent, found, locks) = match found {
+    let (agent, found, locks, local_review) = match found {
         Ok(f) => f,
         Err(r) => return r,
     };
@@ -320,10 +332,12 @@ pub(crate) async fn request(
         Some((id, name)) => (Some(id), name),
         None => (None, ask.project.clone()),
     };
-    if let Err(reply) = shared.access.check_declined(&agent.id) {
+    if let Err(reply) = shared.access.check_request(&agent) {
         return reply;
     }
-    let confirm = lock(&shared.access.confirm).clone();
+    let confirm = lock(&shared.access.confirm)
+        .clone()
+        .filter(|_| local_review);
     let Some(confirm) = confirm else {
         return tokio::task::spawn_blocking(move || {
             crate::remote::access(&shared, agent, ask, pid)
@@ -355,6 +369,24 @@ pub(crate) async fn request(
         .flatten();
     if answer != Some(true) {
         shared.access.decline(&agent.id);
+        let s = shared.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            s.with_store(|store| {
+                if store.lock_count() == locks && store.is_unlocked() {
+                    let _ = store.pause_agent_reviews(std::slice::from_ref(&agent.id));
+                    let _ = store.audit_event(
+                        "deny_access",
+                        HUMAN,
+                        &vaultos_core::activity::Fields {
+                            agent: Some(agent.name),
+                            outcome: vaultos_core::activity::Outcome::Denied,
+                            ..Default::default()
+                        },
+                    );
+                }
+            })
+        })
+        .await;
         return not_granted();
     }
     let ttl = Duration::from_secs(ask.minutes * 60);
@@ -365,6 +397,7 @@ pub(crate) async fn request(
             if store.lock_count() != locks || !store.is_unlocked() {
                 return None;
             }
+            s.autosync.sync(store).require_review_owner(store).ok()?;
             // Created by the human's confirmation, unless someone made it meanwhile.
             let (project_id, project) = match project_id {
                 Some(id) => (id, project),

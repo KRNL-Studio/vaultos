@@ -17,7 +17,7 @@ Admin commands (use help COMMAND for options):
   projects, project show|create|rename|delete, keys, show
   add, edit, remove, import
   agents list|enroll|grant|revoke, connect, requests, approve, deny
-  pending list|approve|deny, job list|status|logs|stop
+  pending [list|approve|decline], job list|status|logs|stop
 Quote names with spaces. Enter values only at the hidden Value prompt.
 No command history is saved. Type exit or press Ctrl-D to finish.";
 
@@ -85,12 +85,18 @@ fn parse(ctx: &Ctx, words: &[String], mode: Mode) -> Result<Plan> {
     // clap's normal errors may quote a value mistakenly supplied as an argument.
     let cli = Cli::try_parse_from(std::iter::once("vaultos").chain(words.iter().map(String::as_str)))
         .map_err(|_| Fail::usage("Invalid admin command or options. See vaultos help COMMAND. Never pass a value as an argument."))?;
-    if cli.password_stdin || cli.secret_key_file.is_some() || cli.stop_backend {
+    if cli.password_stdin
+        || cli.secret_key_file.is_some()
+        || cli.stop_backend
+        || cli.remote.remote
+        || cli.remote.wait.is_some()
+    {
         return Err(Fail::usage(
             "Do not put global flags on an admin command line",
         ));
     }
-    Plan::prepare(ctx, cli.command, mode)
+    let lookup = environments::options(cli.values, &cli.command)?;
+    Plan::prepare(ctx, cli.command, mode, &lookup)
 }
 
 fn interactive(ctx: &Ctx, auth: &mut Authorized, line: &str, timeout: Duration) -> Result<bool> {

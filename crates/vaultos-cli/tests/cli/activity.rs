@@ -1,6 +1,6 @@
 //! Exercise the actual human command with a private temporary vault.
 use super::*;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::channel;
 use vaultos_core::activity::{Fields as ActivityFields, Outcome};
 

@@ -32,6 +32,9 @@ function conflictCard(parent, item, choices, update) {
     body.appendChild(sides);
     const differences = el('<p class="note"></p>');
     const fields = [...item.differences, ...item.changedCustomFields];
+    for (const env of item.environments || []) {
+        fields.push(env.name + " (this device " + env.local + ", other device " + env.remote + ")");
+    }
     differences.textContent = fields.length ? "Changed fields · " + fields.join(", ") : "Other fields match.";
     const secrets = el('<p class="note"></p>');
     secrets.textContent = `Value ${item.value} · Password ${item.password} · Concealed fields ${item.concealedFields}`;

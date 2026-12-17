@@ -99,7 +99,9 @@ impl Watch {
     fn at(d: &Device, reference: &str, dest: &str, seconds: &str, script: &str) -> Result<Self> {
         fs::write(d.home.join("input"), format!("{{{{ {reference} }}}}"))?;
         let mut child = d
-            .command(&[
+            .command()
+            .arg("--password-stdin")
+            .args([
                 "render",
                 "input",
                 "--watch",
@@ -114,6 +116,9 @@ impl Watch {
                 "-c",
                 script,
             ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()?;
         writeln!(child.stdin.take().ok_or("no input")?, "{PASSWORD}")?;
         Ok(Self(Some(child)))

@@ -50,7 +50,7 @@ function renderAccessReviews(target, requests) {
         all.disabled = deny.disabled = approve.disabled = true;
         for (const row of rows) row.checkbox.disabled = true;
         try {
-            await human("decideAccess", selected, grant);
+            await confirmReview("decideAccess", selected, grant);
             if (target.isConnected) {
                 announce(`${grant ? "Approved" : "Denied"} ${selected.length} access request(s).`);
                 render();

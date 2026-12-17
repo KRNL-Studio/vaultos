@@ -2,10 +2,10 @@
 
 use super::*;
 
-#[path = "delivery_tests/approvals.rs"]
-mod approvals;
 #[path = "activity/git_tests.rs"]
 mod activity_tests;
+#[path = "delivery_tests/approvals.rs"]
+mod approvals;
 
 struct Peer {
     store: Store,

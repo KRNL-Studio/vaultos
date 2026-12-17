@@ -40,6 +40,7 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
                 if !current() {
                     return Err(Error::Locked);
                 }
+                vaultos_sync::approvals::require_review_owner(s)?;
                 Ok(json!(s.decide_pending(&ids, approve, "desktop")?))
             })
             .await

@@ -116,7 +116,8 @@ impl Device {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn().expect("start CLI");
+            .spawn()
+            .expect("start CLI");
         writeln!(child.stdin.take().expect("stdin"), "{PASSWORD}\n{value}").expect("send input");
         let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while child.try_wait().expect("poll CLI").is_none() {
@@ -808,7 +809,14 @@ fn interrupt_at_the_password_prompt_restores_terminal_echo() {
     let root = group();
     let device = Device::unconfigured(root.path(), "Owner");
     let out = terminal::interact(device.command().args(["sync", "resolve"]), "\x03", |_| {});
-    assert_eq!(out.status.signal(), Some(libc::SIGINT));
+    // The common terminal editor handles Ctrl-C in noncanonical mode and
+    // exits with shell status 130 after restoring the terminal.
+    assert_eq!(
+        out.status
+            .code()
+            .or_else(|| out.status.signal().map(|s| 128 + s)),
+        Some(130)
+    );
 }
 
 #[test]

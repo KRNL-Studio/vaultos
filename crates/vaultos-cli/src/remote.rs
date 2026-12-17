@@ -16,6 +16,7 @@ const POLL: Duration = Duration::from_millis(200);
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, clap::Args)]
+#[group(id = "RemoteApprovalOptions")]
 pub struct Options {
     /// Request approval on a paired owner device, with JSON output and no password prompt
     #[arg(long, visible_alias = "request-approval", global = true)]
@@ -190,6 +191,18 @@ impl Wait<'_> {
 
     pub fn approve(self, ids: &[String], all: bool) -> Result<Option<Value>> {
         self.submit(json!({"approve":{"ids":ids,"all":all}}), false)
+    }
+
+    pub fn approve_keys(
+        self,
+        ids: &[String],
+        all: bool,
+        project: Option<&str>,
+    ) -> Result<Option<Value>> {
+        self.submit(
+            json!({"approveKeys":{"ids":ids, "all":all, "project":project}}),
+            false,
+        )
     }
 
     fn submit(self, mut body: Value, credential: bool) -> Result<Option<Value>> {

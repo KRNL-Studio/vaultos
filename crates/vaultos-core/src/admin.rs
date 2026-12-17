@@ -317,6 +317,12 @@ impl Admin {
         }
     }
 
+    /// Signed remote decisions use the separate verified channel. This is
+    /// the boundary for decisions initiated by a locally authenticated human.
+    pub fn decides_review(&self) -> bool {
+        matches!(self, Self::DecidePending { .. } | Self::DecideAccess { .. })
+    }
+
     pub fn changes_store(&self) -> bool {
         !matches!(
             self,

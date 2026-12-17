@@ -4,7 +4,6 @@
 //! only for this particular pending operation.
 
 use crate::access::{Access, Revocations};
-use vaultos_core::secret::encode_json as try_encode;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -14,6 +13,7 @@ use vaultos_core::agents::{AccessReview, Agent, DurationGrant, EnrollmentPlan};
 use vaultos_core::crypto::{hex, hmac_sha256_parts};
 use vaultos_core::env::EnvImport;
 use vaultos_core::model::HUMAN;
+use vaultos_core::secret::encode_json as try_encode;
 use vaultos_core::secret::Key32;
 use vaultos_core::{Error, Result, Store};
 use vaultos_sync::approvals::{now, Answer, Choice, Command, Description, Field};
@@ -45,7 +45,7 @@ pub(super) enum Target {
     Project(String),
     Agent(String),
     Access(String, String),
-    Pending(Option<String>),
+    Pending(Vec<String>),
     Requests(Vec<String>),
 }
 
@@ -57,6 +57,21 @@ impl Operation {
                 Some(&reviews[0].agent_id)
             }
             _ => None,
+        }
+    }
+
+    pub(super) fn affected_agents(&self, store: &Store) -> Result<Vec<String>> {
+        match self {
+            Self::Admin(Admin::DecideAccess { reviews, .. }) => {
+                Ok(reviews.iter().map(|r| r.agent_id.clone()).collect())
+            }
+            Self::Admin(Admin::DecidePending { ids, .. }) => Ok(store
+                .pending_reviews()?
+                .into_iter()
+                .filter(|r| ids.contains(&r.id))
+                .filter_map(|r| r.modified_by.strip_prefix("agent:").map(str::to_owned))
+                .collect()),
+            _ => Ok(self.requester().map(str::to_owned).into_iter().collect()),
         }
     }
 
@@ -72,7 +87,7 @@ impl Operation {
         Some(match self {
             Self::Access { agent_id, .. } => Target::Access(agent_id.clone(), project()?),
             Self::Admin(cmd) => match cmd {
-                Admin::Set { key, .. } | Admin::Remove { key, .. } | Admin::Approve { key, .. } => {
+                Admin::Set { key, .. } | Admin::Remove { key, .. } => {
                     Target::Key(project()?, key.clone())
                 }
                 Admin::ImportEnv { .. } => Target::Import(project()?),
@@ -83,8 +98,10 @@ impl Operation {
                 | Admin::Grant { .. }
                 | Admin::Revoke { .. }
                 | Admin::Connect { .. } => Target::Agent(name(&[Field::Agent])?),
-                Admin::ApproveAll { project: filter } => {
-                    Target::Pending(filter.as_ref().and_then(|_| project()))
+                Admin::DecidePending { ids, .. } => {
+                    let mut ids = ids.clone();
+                    ids.sort();
+                    Target::Pending(ids)
                 }
                 Admin::DecideAccess { reviews, .. } => {
                     let mut ids: Vec<_> = reviews.iter().map(|r| r.id.clone()).collect();
@@ -108,6 +125,32 @@ fn agent_by_id(store: &Store, id: &str) -> Result<Agent> {
         .into_iter()
         .find(|a| a.id == id)
         .ok_or_else(changed)
+}
+
+fn key_reviews(
+    store: &Store,
+    agent: &Agent,
+    project: &str,
+    keys: &[String],
+) -> Result<Vec<String>> {
+    let actor = agent.reference();
+    let mut current: std::collections::HashMap<_, _> = store
+        .pending_reviews()?
+        .into_iter()
+        .filter(|r| r.project_id == project && r.modified_by == actor)
+        .map(|r| (r.key, r.id))
+        .collect();
+    keys.iter()
+        .map(|k| current.remove(k).ok_or_else(changed))
+        .collect()
+}
+
+fn approve_keys(store: &mut Store, ids: &[String]) -> Result<()> {
+    let decision = store.decide_pending(ids, true, "remote approval")?;
+    if !decision.stale.is_empty() {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 fn projects(store: &Store, ids: &[String]) -> Result<Vec<String>> {
@@ -220,21 +263,36 @@ impl Preview {
         Ok(())
     }
 
-    fn pending(&mut self, store: &Store, project: &str, key: &str) -> Result<()> {
-        let id = self.project(store, project, false)?.ok_or_else(changed)?;
-        let item = store
-            .find_item(&id, key)?
-            .filter(|i| !i.inject_approved && i.trashed_at.is_empty())
-            .ok_or_else(changed)?;
-        let name = store
-            .agent_records()?
+    fn pending(&mut self, store: &Store, ids: &[String]) -> Result<()> {
+        let mut rows: std::collections::HashMap<_, _> = store
+            .pending_reviews()?
             .into_iter()
-            .find(|a| a.reference() == item.owner)
-            .map_or_else(|| item.owner.clone(), |a| a.name);
-        self.field(Field::Agent, &name);
-        self.field(Field::Keys, &item.key);
-        self.targets
-            .push(json!(store.approval_targets(&id, Some(&[item.key]))?));
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        if ids.is_empty() {
+            return Err(changed());
+        }
+        for id in ids {
+            let row = rows.remove(id).ok_or_else(changed)?;
+            self.projects.insert(row.project_id.clone());
+            self.field(Field::Projects, &row.project);
+            self.field(
+                Field::Agent,
+                row.agent.as_deref().unwrap_or(&row.modified_by),
+            );
+            self.field(Field::Keys, &row.key);
+            if !row.environments.is_empty() {
+                self.list(Field::Environments, &row.environments);
+            }
+            self.targets.push(json!(row));
+        }
+        Ok(())
+    }
+
+    fn environment(&mut self, store: &Store, project: &str, name: &str) -> Result<()> {
+        let environment = store.environment(project, name)?;
+        self.field(Field::Environments, &environment.name);
+        self.targets.push(json!(environment));
         Ok(())
     }
 
@@ -271,6 +329,7 @@ impl Preview {
         Ok(match command {
             Admin::Set {
                 project,
+                environment,
                 key,
                 value,
                 edit,
@@ -281,6 +340,9 @@ impl Preview {
                     return Err(changed());
                 }
                 let found = self.project(store, project, !edit)?;
+                if let Some(env) = environment {
+                    self.environment(store, found.as_deref().ok_or_else(changed)?, env)?;
+                }
                 let mut existing = false;
                 if let Some(id) = found {
                     let (names, state) =
@@ -325,8 +387,28 @@ impl Preview {
                     Command::Add
                 }
             }
-            Admin::Remove { project, key } => {
+            Admin::Remove {
+                project,
+                key,
+                environment,
+                confirmed,
+            } => {
                 let id = self.project(store, project, false)?.ok_or_else(changed)?;
+                if let Some(env) = environment {
+                    self.environment(store, &id, env)?;
+                    self.field(Field::Metadata, "Clear this override only");
+                }
+                let links = store.linked_from(&id, Some(key), HUMAN)?;
+                if !links.is_empty() {
+                    if !confirmed {
+                        return Err(changed());
+                    }
+                    self.field(
+                        Field::Metadata,
+                        &format!("Affects {} linked keys", links.len()),
+                    );
+                    self.targets.push(json!(links));
+                }
                 let (names, state) =
                     store.approval_targets(&id, Some(std::slice::from_ref(key)))?;
                 if names.len() != 1 {
@@ -338,10 +420,18 @@ impl Preview {
             }
             Admin::ImportEnv {
                 project,
+                environment,
                 contents,
                 expect: Some(expected),
             } => {
-                let preview = EnvImport::parse(contents)?.preview(store, project)?;
+                let preview = EnvImport::parse(contents)?.preview_in(
+                    store,
+                    project,
+                    environment.as_deref(),
+                )?;
+                if let Some(env) = environment {
+                    self.environment(store, project, env)?;
+                }
                 let digest = store.env_import_digest(&preview, contents)?;
                 if &digest != expected {
                     return Err(changed());
@@ -393,10 +483,27 @@ impl Preview {
             Admin::Grant {
                 scopes,
                 projects: change,
+                environments,
                 ..
             } => {
                 let plan = command.grant_plan(store)?;
                 self.enrollment(store, plan)?;
+                for change in environments {
+                    let id = self
+                        .project(store, &change.project, false)?
+                        .ok_or_else(changed)?;
+                    self.field(
+                        Field::Metadata,
+                        "Replace environment access for this project",
+                    );
+                    for name in &change.names {
+                        if name == vaultos_core::environments::NORMAL {
+                            self.field(Field::Environments, name);
+                        } else {
+                            self.environment(store, &id, name)?;
+                        }
+                    }
+                }
                 if let Some(ProjectChange::Edit { remove, .. }) = change {
                     let ids = store.grant_project_ids(remove)?;
                     if !ids.is_empty() {
@@ -435,23 +542,8 @@ impl Preview {
                 self.agent(a);
                 Command::Revoke
             }
-            Admin::Approve { project, key } => {
-                self.pending(store, project, key)?;
-                Command::ApproveKeys
-            }
-            Admin::ApproveAll { project } => {
-                let project = project
-                    .as_ref()
-                    .map(|p| store.find_project(p)?.map(|v| v.1).ok_or_else(changed))
-                    .transpose()?;
-                for k in store.pending_approvals()? {
-                    if project.as_ref().is_none_or(|name| name == &k.project) {
-                        self.pending(store, &k.project, &k.key)?;
-                    }
-                }
-                if self.targets.is_empty() {
-                    return Err(changed());
-                }
+            Admin::DecidePending { ids, approve: true } => {
+                self.pending(store, ids)?;
                 Command::ApproveKeys
             }
             Admin::DecideAccess {
@@ -551,15 +643,8 @@ impl Operation {
             } => {
                 let agent = agent_by_id(store, agent_id)?;
                 let id = review.project(store, project, false)?.ok_or_else(changed)?;
-                for key in keys {
-                    if store.find_item(&id, key)?.is_none_or(|i| {
-                        i.inject_approved
-                            || i.owner != agent.reference()
-                            || !i.trashed_at.is_empty()
-                    }) {
-                        return Err(changed());
-                    }
-                }
+                let ids = key_reviews(store, &agent, &id, keys)?;
+                review.targets.push(json!(ids));
                 review.agent(agent);
                 review.list(Field::Keys, keys);
                 if !other_callers.is_empty() {
@@ -643,10 +728,14 @@ impl Operation {
                 return Err(changed());
             }
             let mut result = match self {
-                Self::Keys { project, keys, .. } => {
-                    for key in &keys {
-                        s.approve_pending(&project, key, "remote approval")?;
-                    }
+                Self::Keys {
+                    agent_id,
+                    project,
+                    keys,
+                    ..
+                } => {
+                    let ids = key_reviews(s, &agent_by_id(s, &agent_id)?, &project, &keys)?;
+                    approve_keys(s, &ids)?;
                     json!({"approved": keys})
                 }
                 Self::Access {
@@ -690,9 +779,9 @@ impl Operation {
                     }
                     json!({"approved": true, "count": reviews.len()})
                 }
-                Self::Admin(command @ Admin::ApproveAll { .. }) => {
-                    let result = command.execute(s)?;
-                    json!({"approved":true, "count":result.as_array().ok_or_else(changed)?.len()})
+                Self::Admin(Admin::DecidePending { ids, approve: true }) => {
+                    approve_keys(s, &ids)?;
+                    json!({"approved":true, "count":ids.len()})
                 }
                 Self::Admin(command @ Admin::Connect { .. }) => {
                     let mut out = command.execute_for_owner(s, true)?;
@@ -923,6 +1012,7 @@ mod tests {
         let bind = |store: &mut Store, key: &Key32, value: &str, note: &str| {
             Operation::Admin(Admin::Set {
                 project: project.into(),
+                environment: None,
                 key: "KEY".into(),
                 value: SecretString::new(value),
                 edit: true,

@@ -39,8 +39,8 @@ mod items;
 mod leak;
 mod links;
 mod passkeys;
-mod reviews;
 mod remove_environment;
+mod reviews;
 mod run;
 mod ssh;
 mod sync;
@@ -1402,7 +1402,7 @@ impl Store {
             }
         }
         let bytes = Zeroizing::new(
-            serde_json::to_vec(&(&p.id, &p.meta.name, targets))
+            serde_json::to_vec(&(&p.id, &p.meta.name, &p.meta.environment_catalog, targets))
                 .map_err(|_| Error::invalid("Cannot bind the approval targets"))?,
         );
         Ok((names, sha256_hex(&bytes)))

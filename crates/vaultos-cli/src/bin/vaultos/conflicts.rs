@@ -54,6 +54,12 @@ fn summary(c: &Conflict) -> String {
     if fields.is_empty() {
         fields.push_str("None");
     }
+    for slot in &c.environments {
+        fields.push_str(&format!(
+            ", {} (here {}, other {})",
+            slot["name"], slot["local"], slot["remote"]
+        ));
+    }
     for name in &c.changed_custom_fields {
         fields.push_str(&format!(", {name:?}"));
     }

@@ -15,8 +15,8 @@ mod connection;
 mod environments;
 mod remote;
 pub use connection::{AccessReview, Connection};
-pub use remote::{DurationGrant, ProjectAccess};
 pub use environments::{EnvironmentChange, EnvironmentGrant};
+pub use remote::{DurationGrant, ProjectAccess};
 use std::collections::BTreeMap;
 
 pub const ALL_SCOPES: [&str; 8] = [

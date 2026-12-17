@@ -179,11 +179,11 @@ fn stamp(ctx: &Ctx) -> Vec<Option<(u64, std::time::SystemTime)>> {
 
 pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
     if let Some(mode) = args.sharing {
-        let result = ctx.execute(ctx.admin_owner()?, None, || {
-            Ok(Admin::ShareActivity {
+        let result = ctx
+            .authorize(ctx.admin_owner()?, None)?
+            .send(Admin::ShareActivity {
                 enabled: mode == "on",
-            })
-        })?;
+            })?;
         return if args.json {
             emit(&result)
         } else {

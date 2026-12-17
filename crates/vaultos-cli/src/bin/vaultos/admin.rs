@@ -26,6 +26,7 @@ fn agents(cmd: AgentsCommand) -> Result<Admin> {
             access,
             add_projects,
             remove_projects,
+            environments,
             no_projects,
             no_roots,
             run_commands,
@@ -53,13 +54,20 @@ fn agents(cmd: AgentsCommand) -> Result<Admin> {
                 "Use either --any-root or --roots/--no-roots",
             )?;
             let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
-            if projects.is_none() && roots.is_none() && scopes.is_none() && commands.is_none() {
+            let environments = environments::grants(&environments)?;
+            if projects.is_none()
+                && roots.is_none()
+                && scopes.is_none()
+                && commands.is_none()
+                && environments.is_empty()
+            {
                 return Err(Fail::usage(
-                    "Specify --scopes, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
+                    "Specify --scopes, --environments, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
                 ));
             }
             Ok(Admin::Grant {
                 name,
+                environments,
                 scopes,
                 projects,
                 roots,
@@ -68,27 +76,6 @@ fn agents(cmd: AgentsCommand) -> Result<Admin> {
         }
         AgentsCommand::Revoke { name } => Ok(Admin::Revoke { name }),
     }
-}
-
-fn pending(cmd: PendingCommand) -> Result<Admin> {
-    let usage = "usage: vaultos pending approve PROJECT KEY | --all [--project P]";
-    Ok(match cmd {
-        PendingCommand::List => Admin::Pending,
-        PendingCommand::Approve {
-            all: true,
-            only,
-            project_name: None,
-            key: None,
-        } => Admin::ApproveAll { project: only },
-        PendingCommand::Approve {
-            project_name: Some(project),
-            key: Some(key),
-            all: false,
-            ..
-        } => Admin::Approve { project, key },
-        PendingCommand::Approve { .. } => return Err(Fail::usage(usage)),
-        PendingCommand::Deny { project, key } => Admin::Deny { project, key },
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -127,8 +114,10 @@ impl Mode {
 
 pub(super) enum Plan {
     Ready(Task),
-    Set(SetItem, bool),
+    Set(SetItem, bool, Option<String>),
+    Keys(pending::Selection, bool),
     Import {
+        environment: Option<String>,
         project: String,
         contents: SecretString,
         keys: std::collections::BTreeSet<String>,
@@ -145,6 +134,7 @@ pub(super) enum Plan {
 
 pub(super) enum Task {
     Send(Admin),
+    Keys(pending::Review),
     Enroll(Enrollment, PathBuf),
     Connect(Box<connect::Plan>),
     Report(Value),
@@ -158,6 +148,7 @@ impl Plan {
     pub(super) fn access_change(&self) -> Option<Value> {
         match self {
             Self::Ready(task) => task.access_change(),
+            Self::Keys(selection, approve) => Some(selection.describe(*approve)),
             Self::Decide {
                 ids, approve: true, ..
             } => Some(json!({"approve": ids})),
@@ -165,7 +156,12 @@ impl Plan {
         }
     }
 
-    pub(super) fn prepare(ctx: &Ctx, command: Command, mode: Mode) -> Result<Self> {
+    pub(super) fn prepare(
+        ctx: &Ctx,
+        command: Command,
+        mode: Mode,
+        lookup: &Lookup,
+    ) -> Result<Self> {
         let batch = matches!(mode, Mode::Batch);
         let command = match command {
             Command::Projects => Admin::Projects,
@@ -184,11 +180,23 @@ impl Plan {
                     confirmed: yes,
                 },
             },
-            Command::Keys { project } => Admin::Keys { project },
-            Command::Show { project, key } => Admin::Show { project, key },
-            Command::Remove { project, key } => Admin::Remove { project, key },
-            Command::Add(item) => return Self::set(item, false, mode),
-            Command::Edit(item) => return Self::set(item, true, mode),
+            Command::Keys { project } => Admin::Keys {
+                project,
+                lookup: lookup.clone(),
+            },
+            Command::Show { project, key } => Admin::Show {
+                project,
+                key,
+                lookup: lookup.clone(),
+            },
+            Command::Remove { project, key, yes } => Admin::Remove {
+                project,
+                key,
+                environment: lookup.environment.clone(),
+                confirmed: yes,
+            },
+            Command::Add(item) => return Self::set(item, false, mode, lookup),
+            Command::Edit(item) => return Self::set(item, true, mode, lookup),
             Command::Import {
                 project,
                 file,
@@ -213,6 +221,7 @@ impl Plan {
                     Default::default()
                 };
                 return Ok(Self::Import {
+                    environment: lookup.environment.clone(),
                     project,
                     contents,
                     keys,
@@ -258,10 +267,21 @@ impl Plan {
                     approve: false,
                 })
             }
-            Command::Pending(PendingCommand::Approve { all: true, .. }) if batch => {
-                return Err(Fail::usage("Use pending approve PROJECT KEY in a batch"))
+            Command::Pending { command: None } => Admin::Reviews,
+            Command::Pending {
+                command: Some(pending::Command::List),
+            } => Admin::Pending,
+            Command::Pending {
+                command: Some(command),
+            } => {
+                let (selection, approve) = match command {
+                    pending::Command::Approve(s) => (s, true),
+                    pending::Command::Decline(s) => (s, false),
+                    pending::Command::List => unreachable!(),
+                };
+                selection.validate(ctx.password_stdin || batch)?;
+                return Ok(Self::Keys(selection, approve));
             }
-            Command::Pending(cmd) => pending(cmd)?,
             Command::Job(_) if ctx.stop_backend => {
                 return Err(Fail::usage(
                     "Jobs require the running owner. Omit --stop-backend",
@@ -291,10 +311,7 @@ impl Plan {
                         commands.as_deref(),
                     )?;
                 }
-                Admin::Approve { project, key }
-                | Admin::Deny { project, key }
-                | Admin::Show { project, key }
-                | Admin::Remove { project, key } => {
+                Admin::Show { project, key, .. } | Admin::Remove { project, key, .. } => {
                     validate::text(project, "project name", 256, false)?;
                     validate::key_name(key)?;
                 }
@@ -304,7 +321,7 @@ impl Plan {
         Ok(Self::Ready(Task::Send(command)))
     }
 
-    fn set(item: SetItem, edit: bool, mode: Mode) -> Result<Self> {
+    fn set(item: SetItem, edit: bool, mode: Mode, lookup: &Lookup) -> Result<Self> {
         if !item.extra.is_empty() {
             return Err(Fail::usage(
                 "The value is read from stdin or a hidden prompt; never pass it as an argument",
@@ -328,7 +345,7 @@ impl Plan {
         }
         validate::text(&item.project, "project name", 256, false)?;
         validate::key_name(&item.key)?;
-        Ok(Self::Set(item, edit))
+        Ok(Self::Set(item, edit, lookup.environment.clone()))
     }
 
     /// Complete all read-only review work before the first batch mutation.
@@ -352,38 +369,37 @@ impl Plan {
                 ));
             }
             Self::Ready(task) => return Ok(task),
-            Self::Set(item, edit) => {
+            Self::Keys(selection, approve) => {
+                let review = selection.review(auth, approve)?;
+                if matches!(mode, Mode::Batch) && !review.stale.is_empty() {
+                    return Err(Fail::new(
+                        "Some keys changed. Review vaultos pending again.",
+                    ));
+                }
+                if !review.rows.is_empty() && (!approve || ctx.password_stdin) {
+                    let action = if approve { "Approve" } else { "Decline" };
+                    let effect = if approve {
+                        ""
+                    } else {
+                        " Restore approved versions where available, otherwise move to Trash."
+                    };
+                    mode.confirm(
+                        ctx,
+                        auth,
+                        &review.rows,
+                        &format!("{action} these {} key(s)?{effect}", review.rows.len()),
+                    )?;
+                }
+                return Ok(Task::Keys(review));
+            }
+            Self::Set(item, edit, environment) => {
                 let value = match (value, mode) {
                     (Some(v), _) => v,
                     (None, Mode::Prompt(timeout)) => session::value(Some((auth, timeout)))?,
                     (None, Mode::Once) => session::value(None)?,
                     (None, Mode::Batch) => return Err(Fail::usage("Missing --value-stdin line")),
                 };
-                if value.is_empty() {
-                    return Err(Fail::usage("No value was received"));
-                }
-                let SetItem {
-                    project,
-                    key,
-                    note,
-                    provider,
-                    ..
-                } = item;
-                validate::fields(&vaultos_core::Fields {
-                    key: key.clone(),
-                    value: Some(value.clone()),
-                    note: note.clone(),
-                    provider: provider.clone(),
-                    ..Default::default()
-                })?;
-                Admin::Set {
-                    project,
-                    key,
-                    value,
-                    note,
-                    provider,
-                    edit,
-                }
+                set_command(item, edit, environment, value)?
             }
             Self::Decide { ids, all, approve } => {
                 let mut reviews: Vec<AccessReview> =
@@ -421,6 +437,7 @@ impl Plan {
                 Admin::DecideAccess { reviews, approve }
             }
             Self::Import {
+                environment,
                 project,
                 contents,
                 dry_run,
@@ -432,6 +449,8 @@ impl Plan {
                 #[serde(rename_all = "camelCase")]
                 struct Review {
                     project: String,
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    environment: Option<String>,
                     created_project: bool,
                     new_keys: Vec<String>,
                     overwritten_keys: Vec<String>,
@@ -439,6 +458,7 @@ impl Plan {
                     digest: String,
                 }
                 let preview = auth.preview(Admin::ImportEnv {
+                    environment: environment.clone(),
                     project: project.clone(),
                     contents: contents.clone(),
                     expect: None,
@@ -469,6 +489,7 @@ impl Plan {
                 }
                 mode.confirm(ctx, auth, &review, "Import these keys?")?;
                 Admin::ImportEnv {
+                    environment,
                     project,
                     contents,
                     expect: Some(review.digest),
@@ -483,13 +504,7 @@ impl Task {
     fn access_change(&self) -> Option<Value> {
         match self {
             Self::Send(command @ Admin::Grant { .. }) => Some(json!(command)),
-            Self::Send(Admin::Approve { project, key }) => Some(json!({
-                "approveForInjection": { "project": project, "key": key },
-            })),
-            Self::Send(Admin::ApproveAll { project }) => Some(json!({
-                "approveAllForInjection": "Every key pending when this command runs, including new arrivals.",
-                "inProject": project.as_deref().unwrap_or("(all projects)"),
-            })),
+            Self::Keys(review) => review.change(),
             Self::Send(Admin::DecideAccess {
                 reviews,
                 approve: true,
@@ -516,37 +531,190 @@ impl Task {
     pub(super) fn run(self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
         match self {
             Self::Send(command) => auth.send(command),
+            Self::Keys(review) => review.run(auth),
             Self::Report(value) => Ok(value),
             Self::Connect(plan) => plan.run(ctx, auth),
             Self::Enroll(request, file) => {
                 prepare_private_file(&file, "--token-file")?;
-                let (token, mut out) = if let Some(client) = auth.desktop() {
+                let (token, out) = if let Some(client) = auth.desktop() {
                     client.request_enrollment(&request)?
                 } else {
                     Client::take_enrollment(auth.send(Admin::Enroll(request))?)?
                 };
-                write_token(&file, &token).map_err(unsaved_token)?;
-                let reissued = out
-                    .as_object_mut()
-                    .and_then(|obj| obj.shift_remove("reissued"));
-                out["tokenFile"] = json!(file);
-                if let Some(reissued) = reissued {
-                    out["reissued"] = reissued;
-                }
-                Ok(out)
+                save_enrollment(file, token, out)
             }
         }
     }
 }
 
+pub(super) fn supports_remote(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Add(_)
+            | Command::Edit(_)
+            | Command::Remove { .. }
+            | Command::Import { dry_run: false, .. }
+            | Command::Project(
+                ProjectCommand::Create { .. }
+                    | ProjectCommand::Rename { .. }
+                    | ProjectCommand::Delete { .. }
+            )
+            | Command::Agents(
+                AgentsCommand::Grant { .. }
+                    | AgentsCommand::Revoke { .. }
+                    | AgentsCommand::Enroll(_)
+            )
+            | Command::Approve { .. }
+            | Command::Pending {
+                command: Some(pending::Command::Approve(_))
+            }
+            | Command::Connect(connect::Connect { dry_run: false, .. })
+    )
+}
+
+fn set_command(
+    item: SetItem,
+    edit: bool,
+    environment: Option<String>,
+    value: SecretString,
+) -> Result<Admin> {
+    if value.is_empty() {
+        return Err(Fail::usage("No value was received"));
+    }
+    let SetItem {
+        project,
+        key,
+        note,
+        provider,
+        ..
+    } = item;
+    validate::fields(&vaultos_core::Fields {
+        key: key.clone(),
+        value: Some(value.clone()),
+        note: note.clone(),
+        provider: provider.clone(),
+        ..Default::default()
+    })?;
+    Ok(Admin::Set {
+        environment,
+        project,
+        key,
+        value,
+        note,
+        provider,
+        edit,
+    })
+}
+
+fn save_enrollment(file: PathBuf, token: SecretString, mut out: Value) -> Result<Value> {
+    write_token(&file, &token).map_err(unsaved_token)?;
+    let reissued = out
+        .as_object_mut()
+        .and_then(|obj| obj.shift_remove("reissued"));
+    out["tokenFile"] = json!(file);
+    if let Some(reissued) = reissued {
+        out["reissued"] = reissued;
+    }
+    Ok(out)
+}
+
+impl Plan {
+    // A local fallback is safe only after a definite rejection or successful cancellation.
+    // Retain the exact submitted value, so falling back never reads a second secret.
+    fn offer_remote(
+        mut self,
+        ctx: &Ctx,
+        wait: remote::Wait<'_>,
+        value: &mut Option<SecretString>,
+    ) -> Result<Option<Self>> {
+        if let Self::Set(item, edit, env) = self {
+            let value = match value.take() {
+                Some(v) => v,
+                None => session::value(None)?,
+            };
+            self = Self::Ready(Task::Send(set_command(item, edit, env, value)?));
+        }
+        let reply = match self {
+            Self::Ready(Task::Enroll(request, file)) => {
+                prepare_private_file(&file, "--token-file")?;
+                let command = Admin::Enroll(request);
+                if let Some(reply) = wait.command(&command, None)? {
+                    let (token, result) = Client::take_enrollment(reply)?;
+                    emit(&save_enrollment(file, token, result)?)?;
+                    return Ok(None);
+                }
+                let Admin::Enroll(request) = command else {
+                    unreachable!()
+                };
+                return Ok(Some(Self::Ready(Task::Enroll(request, file))));
+            }
+            Self::Ready(Task::Connect(plan)) => {
+                if let Some(reply) = wait.command(plan.request(), None)? {
+                    emit(&plan.finish(ctx, true, reply)?)?;
+                    return Ok(None);
+                }
+                return Ok(Some(Self::Ready(Task::Connect(plan))));
+            }
+            Self::Ready(Task::Send(ref command)) => wait.command(command, None)?,
+            Self::Keys(ref selection, true) => selection.remote(wait)?,
+            Self::Decide {
+                ref ids,
+                all,
+                approve: true,
+            } => wait.approve(ids, all)?,
+            Self::Import {
+                ref project,
+                ref environment,
+                ref contents,
+                ref expect,
+                ref overwrite,
+                dry_run: false,
+                ..
+            } => {
+                let command = Admin::ImportEnv {
+                    project: project.clone(),
+                    environment: environment.clone(),
+                    contents: contents.clone(),
+                    expect: expect.clone(),
+                };
+                wait.command(
+                    &command,
+                    (!overwrite.is_empty()).then_some(overwrite.as_slice()),
+                )?
+            }
+            _ => return Err(Fail::usage("This command cannot be approved remotely.")),
+        };
+        if let Some(result) = reply {
+            emit(&result)?;
+            return Ok(None);
+        }
+        Ok(Some(self))
+    }
+}
+
 pub(super) fn once(ctx: &Ctx, command: Command) -> Result<()> {
-    let plan = Plan::prepare(ctx, command, Mode::Once)?;
-    let (password, value) = if matches!(plan, Plan::Set(..)) {
+    let can_remote = supports_remote(&command);
+    let mut plan = Plan::prepare(ctx, command, Mode::Once, &ctx.lookup)?;
+    let (password, mut value) = if matches!(plan, Plan::Set(..)) {
         ctx.add_input()?
     } else {
         (None, None)
     };
-    let owner = ctx.admin_owner()?;
+    let owner = ctx.admin_owner().map_err(|e| {
+        if ctx.remote.remote {
+            remote::unavailable(&e.message)
+        } else {
+            e
+        }
+    })?;
+    if can_remote {
+        if let Some(wait) = owner.remote(ctx)? {
+            let Some(local) = plan.offer_remote(ctx, wait, &mut value)? else {
+                return Ok(());
+            };
+            plan = local;
+        }
+    }
     if let Plan::Ready(Task::Enroll(request, file)) = &plan {
         prepare_private_file(file, "--token-file")?;
         if let Some(client) = owner.desktop() {
@@ -561,5 +729,7 @@ pub(super) fn once(ctx: &Ctx, command: Command) -> Result<()> {
     if !ctx.password_stdin {
         task.confirm(&auth, None)?;
     }
-    emit(&task.run(ctx, &mut auth)?)
+    let result = task.run(ctx, &mut auth)?;
+    emit(&result)?;
+    pending::check_result(&result)
 }

@@ -68,9 +68,25 @@ fn prepare(keys: &Keys, state: &State, history_id: &str, lookup: &Lookup) -> Res
     let action = match (&before, target) {
         (Some(cur), Some(env)) => {
             next.overrides.retain(|v| v.id != env.id);
-            let old = version.overrides.iter().find(|v| v.id == env.id);
+            let old = version
+                .overrides
+                .iter()
+                .find(|v| v.id == env.id)
+                .or_else(|| {
+                    // A rejected conflict version can contain a concurrently
+                    // retired slot. Only a reviewed restore can move that exact
+                    // value to a freshly created environment of the same name.
+                    let c = p.meta.environment_catalog.as_ref()?;
+                    version.overrides.iter().find(|v| {
+                        c.merged.get(&v.id) == Some(&env.name)
+                            || (entry.action == "conflict_version"
+                                && c.retired.get(&v.id) == Some(&env.name))
+                    })
+                });
             if let Some(v) = old {
-                next.overrides.push(v.clone());
+                let mut restored = v.clone();
+                restored.id.clone_from(&env.id);
+                next.overrides.push(restored);
                 next.overrides.sort_by(|a, b| a.id.cmp(&b.id));
                 if cur.overrides == next.overrides {
                     "This override is already current.".to_owned()
@@ -152,7 +168,7 @@ fn prepare(keys: &Keys, state: &State, history_id: &str, lookup: &Lookup) -> Res
         _ => return Err(Error::invalid("Restore the original item first")),
     };
     // Restoring a historical agent edit must not release an unreviewed value.
-    next.inject_approved &= version.inject_approved;
+    next.retain_pending_author(&version);
     // The binding also detects same-revision concurrent edits. Never send
     // a raw hash of a secret or its old value to the renderer.
     let identity = json!([

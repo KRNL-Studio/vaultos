@@ -39,6 +39,7 @@ function page(vault = {}) {
         announce() {},
         render() {},
         human: async (...args) => { actions.push(args); },
+        confirmReview: async (...args) => { actions.push(args); },
         openModal(modal, cancel) {
             context.modal = modal;
             context.escape = cancel;
@@ -275,7 +276,7 @@ test("a new popup defers an older review but never swaps an active password or T
         const original = shown;
         const previous = original.querySelector(".remote-actions").children[0];
         let finish;
-        context.human = (...args) => {
+        context.confirmReview = (...args) => {
             actions.push(args);
             return new Promise(resolve => { finish = resolve; });
         };

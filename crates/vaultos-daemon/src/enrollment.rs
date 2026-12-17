@@ -133,6 +133,7 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
     let snapshot = tokio::task::spawn_blocking(move || {
         let snapshot = s.with_store(|store| {
             api::ready(store)?;
+            s.autosync.sync(store).require_review_owner(store)?;
             Ok((store.lock_count(), prepare(store, &ask, &caller, &pid)))
         });
         (ask, caller, pid, snapshot)
@@ -183,6 +184,9 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
             }
             if let Err(reply) = api::ready(store) {
                 return reply;
+            }
+            if let Err(e) = s.autosync.sync(store).require_review_owner(store) {
+                return Reply::from_error(&e);
             }
             let current = match prepare(store, &ask, &caller, &pid) {
                 Ok(current) if current == approval => current,

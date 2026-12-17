@@ -166,18 +166,30 @@ impl Plan {
         }
     }
 
-    pub(super) fn run(self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
+    pub(super) fn run(mut self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
+        let live = auth.running();
+        let reply = auth.send(self.take_request())?;
+        self.finish(ctx, live, reply)
+    }
+
+    fn take_request(&mut self) -> Admin {
+        std::mem::replace(&mut self.request, Admin::Projects)
+    }
+
+    pub(super) fn request(&self) -> &Admin {
+        &self.request
+    }
+
+    pub(super) fn finish(self, ctx: &Ctx, live: bool, reply: Value) -> Result<Value> {
         let Self {
             tool,
             file,
             mcp,
             cli,
             edits,
-            request,
             dry_run,
+            ..
         } = self;
-        let live = auth.running();
-        let reply = auth.send(request)?;
         let mut summary = if reply.get("token").is_some() {
             let (token, out) = Client::take_enrollment(reply)?;
             if dry_run {

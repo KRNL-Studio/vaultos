@@ -4,8 +4,8 @@
 //! Only the originating writer can authorize a new ciphertext. See `scope` for the
 //! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
-pub mod approvals;
 pub mod activity;
+pub mod approvals;
 mod authority;
 mod conflicts;
 mod control;
@@ -826,6 +826,8 @@ struct Merge {
     local: BTreeMap<String, SyncRecord>,
     local_tombs: BTreeMap<String, String>,
     disputes: Vec<Dispute>,
+    value_choices: BTreeMap<String, (Record, Record)>,
+    catalogs: BTreeMap<String, vaultos_core::environments::Catalog>,
     plan: Plan,
 }
 
@@ -2543,7 +2545,11 @@ impl Sync {
         };
         // Only deliver approvals after a verified pull at the advertised tip.
         // Status, preview, push preflights and ahead checkouts carry no inbox.
-        if self.git.head().is_some_and(|head| Some(head) == self.git.remote_head()) {
+        if self
+            .git
+            .head()
+            .is_some_and(|head| Some(head) == self.git.remote_head())
+        {
             merge.plan.approvals = Some(merge.checked.inbox(&merge.keys));
         }
         self.apply_merge(store, merge, reviewed)
@@ -2712,8 +2718,31 @@ impl Sync {
                 }
             }
         }
+        // One review per item, even if multiple value slots are disputed.
+        // The plan retains the individual environment and removal details.
+        for (reference, _) in &values.choices {
+            if disputes.iter().any(|d| d.reference == *reference) {
+                continue;
+            }
+            let details = plan
+                .conflicts
+                .iter()
+                .find(|row| row["ref"] == *reference)
+                .ok_or_else(|| SyncError::plain("Missing value conflict"))?;
+            disputes.push(Dispute {
+                reference: reference.clone(),
+                local_creation: None,
+                remote_deleted: false,
+                remote_wins: details["resolution"] == "remote",
+            });
+        }
+        let value_choices = values.choices;
+        let catalogs = values.catalogs;
         for dispute in &disputes {
             let reference = &dispute.reference;
+            if value_choices.contains_key(reference) {
+                continue;
+            }
             let lo = local.get(dispute.local_reference());
             let rp = remote.get(reference).filter(|_| !dispute.remote_deleted);
             plan.conflicts.push(json!({
@@ -2759,6 +2788,8 @@ impl Sync {
             local,
             local_tombs,
             disputes,
+            value_choices,
+            catalogs,
             plan,
         })
     }

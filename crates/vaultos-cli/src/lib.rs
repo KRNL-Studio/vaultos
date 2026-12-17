@@ -12,8 +12,8 @@ use vaultos_core::{fs_safe, SecretString};
 use zeroize::Zeroizing;
 
 pub mod exec;
-pub mod remote;
 pub mod project_values;
+pub mod remote;
 pub mod terminal_output;
 
 #[derive(Debug, clap::Subcommand)]

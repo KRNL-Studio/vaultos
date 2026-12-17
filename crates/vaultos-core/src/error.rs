@@ -73,7 +73,7 @@ impl Error {
 
     pub fn secret_name_collision(project: &str, key: &str) -> Error {
         Error::Conflict(format!(
-            "Two items in project {project:?} are named {key:?}. Rename or move the item on this device, then review again."
+            "Secret name collision. Two items in project {project:?} are named {key:?}. Rename or move the item on this device, then review again."
         ))
     }
 

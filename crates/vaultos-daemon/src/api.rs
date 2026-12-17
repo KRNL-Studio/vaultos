@@ -306,7 +306,7 @@ pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<
 }
 
 pub fn handle(store: &mut Store, req: &Request) -> Reply {
-    handle_with(store, req, |_, _, _| {})
+    handle_with(store, req, None, |_, _, _| {})
 }
 
 /// Let the owning daemon queue a value-free key review for the actual
@@ -314,6 +314,7 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
 pub(crate) fn handle_with(
     store: &mut Store,
     req: &Request,
+    autosync: Option<&crate::autosync::AutoSync>,
     applied: impl FnOnce(&mut Store, &Agent, &mut Reply),
 ) -> Reply {
     if let Err(r) = ready(store) {
@@ -339,7 +340,13 @@ pub(crate) fn handle_with(
         Err(r) => return r,
     };
     let result = match &agent {
-        None => relay_request(store, req, &body),
+        None => {
+            let owner = match autosync {
+                Some(auto) => auto.sync(store).require_review_owner(store),
+                None => vaultos_sync::approvals::require_review_owner(store),
+            };
+            owner.and_then(|()| relay_request(store, req, &body))
+        }
         Some(a) => route(store, a, req, &body, &req.grants),
     };
     match result {
@@ -756,9 +763,12 @@ impl RunGrant {
             && (agent.any_root || agent.roots.iter().any(|r| self.cwd.starts_with(r)))
             && ((agent.has_scope("run")
                 && agent.allows_lookup(store, &self.project_id, &self.lookup))
-                || (self.lookup.is_normal() && (agent.scoped(Some(&self.project_id), Some("run"))
-                 || self.credit.is_some()
-                 || grants.iter().any(|g| !g.once && g.belongs_to(agent) && g.allows(&self.project_id, "run")))))
+                || (self.lookup.is_normal()
+                    && (agent.scoped(Some(&self.project_id), Some("run"))
+                        || self.credit.is_some()
+                        || grants.iter().any(|g| {
+                            !g.once && g.belongs_to(agent) && g.allows(&self.project_id, "run")
+                        }))))
             && store.run_binding(
                 &self.project_id,
                 &self.keys,

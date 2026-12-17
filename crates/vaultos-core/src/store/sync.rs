@@ -474,16 +474,6 @@ impl Store {
                     }
                 }
             }
-            // Check final names, including renames of existing IDs, after all
-            // moves. This also permits two items to exchange names in one save.
-            for p in &st.projects {
-                let mut names = std::collections::HashSet::new();
-                for item in &p.items {
-                    if !names.insert(&item.meta.key) {
-                        return Err(Error::secret_name_collision(&p.meta.name, &item.meta.key));
-                    }
-                }
-            }
             for previous in &recovery.versions {
                 let p = st
                     .projects
@@ -514,7 +504,14 @@ impl Store {
             // IDs share the lookup namespace with names.
             for pi in touched {
                 let mut used = std::collections::HashSet::new();
+                let mut names = std::collections::HashSet::new();
                 for item in &st.projects[pi].items {
+                    if !names.insert(&item.meta.key) {
+                        return Err(Error::secret_name_collision(
+                            &st.projects[pi].meta.name,
+                            &item.meta.key,
+                        ));
+                    }
                     if !used.insert(&item.id)
                         || (item.id != item.meta.key && !used.insert(&item.meta.key))
                     {

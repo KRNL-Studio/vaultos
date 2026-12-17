@@ -94,7 +94,7 @@ fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)
     let mut tty = super::terminal::Pty::redirected(command, b"y\n");
     tty.until("Master password: ");
     tty.line(PW);
-    let approves = args.first() == Some(&"approve");
+    let approves = matches!(args, ["approve", ..] | ["pending", "approve", ..]);
     tty.until(if approves { " to confirm: " } else { "[y/N] " });
     review(tty.output());
     if approves && answer == "yes" {
@@ -933,7 +933,7 @@ fn pending_review_with_a_live_owner_rechecks_all_and_reports_stale_ids() {
         assert_ne!(cancel.code, 0);
         assert_eq!(env.admin(&["pending"]).json(), rows);
 
-        let partial = interactive(&env, &["pending", "approve", "--all"], "y", |review| {
+        let partial = interactive(&env, &["pending", "approve", "--all"], "yes", |review| {
             assert!(review.contains("ONE") && review.contains("TWO") && review.contains("THREE"));
             add("Example App", "ONE");
             add("Other", "LATE");

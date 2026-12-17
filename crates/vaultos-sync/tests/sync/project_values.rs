@@ -407,3 +407,153 @@ fn same_name_additions_do_not_extend_either_devices_grant_or_link() {
     }
     assert_eq!(a.fingerprint(), b.fingerprint());
 }
+
+fn choose_value(d: &mut Dev, which: vaultos_sync::Choice, slot: &str) {
+    use vaultos_sync::{ConflictChoice, Resolution, Side};
+    let review = d.sync.conflicts(&mut d.store).unwrap();
+    assert_eq!(review.conflicts.len(), 1);
+    let row = &review.conflicts[0];
+    assert_eq!(row.environments.len(), 1);
+    assert_eq!(row.environments[0]["name"], slot);
+    assert!(!serde_json::to_string(&review)
+        .unwrap()
+        .contains("synthetic"));
+    let revealed = d
+        .sync
+        .reveal_conflict(&mut d.store, &row.id, Side::Local)
+        .unwrap();
+    assert!(revealed.open()["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| {
+            field["label"] == format!("Environment {slot}") && field["value"] == "synthetic-here"
+        }));
+    let choice = ConflictChoice {
+        id: row.id.clone(),
+        choice: which,
+    };
+    assert!(matches!(
+        d.sync
+            .resolve_conflicts(&mut d.store, &review.digest, &[choice])
+            .unwrap(),
+        Resolution::Saved { resolved: 1, .. }
+    ));
+}
+
+#[test]
+fn guided_choices_merge_independent_slots_preserve_links_and_restore_the_other_version() {
+    use vaultos_sync::Choice;
+    for choice in [Choice::Local, Choice::Remote, Choice::Both] {
+        let (_root, _repo, mut a, mut b) = pair();
+        a.set("App", "HOST", "initial");
+        a.set("Alias", "ONE", "other");
+        for project in ["App", "Alias"] {
+            for slot in ["prod", "staging"] {
+                a.store
+                    .configure_environment(project, slot, None, HUMAN)
+                    .unwrap();
+            }
+        }
+        override_value(&mut a, "HOST", "prod", "synthetic-original");
+        a.store
+            .link_item("Alias", "LIVE", "App", "HOST", false, HUMAN)
+            .unwrap();
+        a.push();
+        b.pull();
+        override_value(&mut a, "HOST", "prod", "synthetic-here");
+        override_value(&mut a, "HOST", "staging", "synthetic-independent");
+        override_value(&mut b, "HOST", "prod", "synthetic-there");
+        b.set("App", "HOST", "synthetic-normal");
+        b.push();
+        assert_eq!(
+            a.sync.pull(&mut a.store, true, false).unwrap_err().code,
+            "CONFLICTS_PENDING"
+        );
+        choose_value(&mut a, choice, "prod");
+        a.push();
+        b.pull();
+        let (kept, other) = if choice == Choice::Remote {
+            ("synthetic-there", "synthetic-here")
+        } else {
+            ("synthetic-here", "synthetic-there")
+        };
+        let prod = Lookup::named("prod");
+        for d in [&mut a, &mut b] {
+            assert!(d.value("App", "HOST") == "synthetic-normal");
+            expect_override(d, "HOST", "prod", kept);
+            expect_override(d, "HOST", "staging", "synthetic-independent");
+            assert!(
+                d.store
+                    .reveal_in("Alias", "LIVE", &prod, HUMAN)
+                    .unwrap()
+                    .value
+                    .expose()
+                    == kept
+            );
+            if choice == Choice::Both {
+                expect_override(d, "HOST_COPY", "prod", other);
+                expect_override(d, "HOST_COPY", "staging", "synthetic-independent");
+                assert!(d
+                    .store
+                    .linked_from("App", Some("HOST_COPY"), HUMAN)
+                    .unwrap()
+                    .is_empty());
+            }
+        }
+        if choice != Choice::Both {
+            let history = a.store.item_history("App", "HOST", HUMAN).unwrap();
+            let id = &history
+                .iter()
+                .find(|h| h.entry.action == "conflict_version" && h.restorable)
+                .unwrap()
+                .entry
+                .id;
+            let review = a.store.preview_version(id, &prod, HUMAN).unwrap();
+            assert!(!review.to_string().contains("synthetic"));
+            a.store
+                .restore_version_reviewed(id, &prod, &review, HUMAN)
+                .unwrap();
+            expect_override(&mut a, "HOST", "prod", other);
+            expect_override(&mut a, "HOST", "staging", "synthetic-independent");
+            assert!(a.value("App", "HOST") == "synthetic-normal");
+            assert!(
+                a.store
+                    .reveal_in("Alias", "LIVE", &prod, HUMAN)
+                    .unwrap()
+                    .value
+                    .expose()
+                    == other
+            );
+        }
+    }
+}
+
+#[test]
+fn keeping_a_new_local_override_after_remote_removal_creates_a_fresh_protected_identity() {
+    let (_root, _repo, mut a, mut b) = pair();
+    a.set("App", "EXISTING", "synthetic-base");
+    let former = a
+        .store
+        .configure_environment("App", "stage", None, HUMAN)
+        .unwrap();
+    a.push();
+    b.pull();
+    remove(&mut b, "stage");
+    b.push();
+    a.set("App", "LOCAL", "synthetic-local");
+    override_value(&mut a, "LOCAL", "stage", "synthetic-here");
+    let before = a.fingerprint();
+    assert_eq!(
+        a.sync.pull(&mut a.store, true, false).unwrap_err().code,
+        "CONFLICTS_PENDING"
+    );
+    assert_eq!(a.fingerprint(), before);
+    choose_value(&mut a, vaultos_sync::Choice::Local, "stage");
+    let restored = a.store.environment("App", "stage").unwrap();
+    assert!(restored.id != former.id && restored.protected);
+    a.push();
+    b.pull();
+    expect_override(&mut b, "LOCAL", "stage", "synthetic-here");
+    assert_eq!(a.fingerprint(), b.fingerprint());
+}

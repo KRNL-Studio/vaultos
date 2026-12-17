@@ -174,7 +174,13 @@ impl State {
                     .first()
                     .is_some_and(|a| a.agent == agent && a.project == project)
             });
-            if !self.has_capacity(Some(&agent), active) || access.check_declined(&agent).is_err() {
+            let paused = store
+                .agent_records()
+                .is_ok_and(|agents| agents.iter().any(|a| a.id == agent && a.review_paused()));
+            if !self.has_capacity(Some(&agent), active)
+                || paused
+                || access.check_declined(&agent).is_err()
+            {
                 self.queued.extend(group);
                 continue;
             }
@@ -246,6 +252,7 @@ fn prepare_batch(store: &mut Store, channel: &Channel, items: &[Addition]) -> Op
         claim: Claim::Detached,
         target: None,
         requester: Some(first.agent.clone()),
+        subjects: vec![first.agent.clone()],
         caller,
         sent,
         key,

@@ -2,7 +2,7 @@
 //! checkouts and CLI processes. No dependency on an installed VaultOS.
 use super::*;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::Child;

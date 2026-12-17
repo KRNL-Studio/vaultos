@@ -618,6 +618,9 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         .headers()
         .get("x-vault-agent-token")
         .map(|value| value.to_str().unwrap_or_default().to_owned());
+    if agent_token.is_some() && matches!(target.as_str(), "/human/values" | "/human/watch") {
+        return Reply::error(403, "Agents cannot use the human's own route");
+    }
     if method == "POST" && target == "/shutdown" {
         if agent_token.is_some() {
             return Reply::error(403, "Agents cannot stop the daemon");
@@ -721,7 +724,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             }
             request.grants = s.access.live(store.lock_count());
             let Some(reply) = api::owner(store, &request) else {
-                return api::handle_with(store, &request, |store, agent, reply| {
+                return api::handle_with(store, &request, Some(&s.autosync), |store, agent, reply| {
                     remote::added(&s, store, agent, &request, reply, pid);
                 });
             };
@@ -972,6 +975,9 @@ fn human_admin(
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if command.decides_review() {
+                shared.autosync.sync(store).require_review_owner(store)?;
+            }
             if matches!(command, Admin::RemoteApprovals) {
                 return remote::owner(shared, store, None).map(Reply::ok);
             }

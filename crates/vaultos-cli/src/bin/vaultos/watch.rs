@@ -44,7 +44,7 @@ pub(super) fn admin(ctx: &Ctx, command: Command) -> Result<()> {
         Command::List => WatchQuery::List,
         Command::Stop { id } => WatchQuery::Stop { id },
     };
-    emit(&ctx.execute(owner, None, || Ok(Admin::Watch(query)))?)
+    emit(&ctx.authorize(owner, None)?.send(Admin::Watch(query))?)
 }
 
 #[derive(Debug, clap::Args)]

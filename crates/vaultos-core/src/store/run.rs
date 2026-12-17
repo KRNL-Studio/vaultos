@@ -155,7 +155,11 @@ impl Store {
         for r in refs {
             match resolve_ref(st, k, r, actor) {
                 Ok((project, key, value, origin)) => {
-                    let label = if origin.explicit() { origin.description() } else { key.clone() };
+                    let label = if origin.explicit() {
+                        origin.description()
+                    } else {
+                        key.clone()
+                    };
                     local_refs.push(format!("{project}/{label}/{}", r.field));
                     named.entry(project).or_default().push(key);
                     if origin.explicit() {
@@ -199,7 +203,10 @@ impl Store {
                 &evidence,
             )?;
         }
-        Ok(Resolved { values: out, origins })
+        Ok(Resolved {
+            values: out,
+            origins,
+        })
     }
 
     /// A project's approved values, chosen as [`Store::inject`] chooses them, for a

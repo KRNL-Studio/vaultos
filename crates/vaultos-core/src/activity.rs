@@ -164,7 +164,10 @@ impl Fields {
             return fields;
         }
         f.outcome = match e.action.as_str() {
-            "deny_inject" | "deny_access" => Denied,
+            "deny_inject" | "deny_access" | "remote_denied" => Denied,
+            "remote_decision" if d.ends_with(", Deny") => Denied,
+            "remote_decision" | "remote_approved" => Success,
+            "remote_failed" | "remote_changed" => Failed,
             "sync_halted" | "sync_discard" | "audit_log_reset" => Failed,
             "request_access" => Pending,
             "job-exit" => match d.split_once(": ").map(|(_, state)| state) {
@@ -317,6 +320,14 @@ impl Event {
             "attachment" => format!("opened an attachment for {what}"),
             "approve_inject" => format!("approved {what} for injection"),
             "deny_inject" => format!("denied injection of {what}"),
+            "remote_decision" if self.fields.outcome == Outcome::Denied => {
+                "denied a remote request".into()
+            }
+            "remote_decision" => "approved a remote request".into(),
+            "remote_approved" => "received remote approval".into(),
+            "remote_denied" => "received a remote denial".into(),
+            "remote_failed" => "could not apply a remote approval".into(),
+            "remote_changed" => "discarded an approval for a changed request".into(),
             "enrol_agent" => format!("enrolled {target}"),
             "grant_agent" => format!("granted access to {target}"),
             "revoke_agent" => format!("revoked access for {target}"),

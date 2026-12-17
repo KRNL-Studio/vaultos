@@ -260,12 +260,10 @@ impl Batch {
                         Admin::CreateProject { name } => same(name),
                         Admin::RenameProject { project, name } => same(project) || same(name),
                         Admin::DeleteProject { project, .. } => same(project),
-                        Admin::Remove { project, key }
-                        | Admin::Approve { project, key }
-                        | Admin::Deny { project, key } => same(project) && changed(key)?,
+                        Admin::Remove { project, key, .. } => same(project) && changed(key)?,
                         _ => false,
                     },
-                    Plan::Set(item, edit) => {
+                    Plan::Set(item, edit, _) => {
                         same(&item.project) && (missing && !edit || changed(&item.key)?)
                     }
                     Plan::Import {
@@ -296,6 +294,7 @@ fn item_names(auth: &mut Authorized, project: &str) -> Result<BTreeMap<String, S
     }
     let items: Vec<Item> = serde_json::from_value(auth.preview(Admin::Keys {
         project: project.to_owned(),
+        lookup: Lookup::default(),
     })?)
     .map_err(|_| Fail::new("Invalid key list from the owner"))?;
     Ok(items.into_iter().map(|item| (item.id, item.key)).collect())

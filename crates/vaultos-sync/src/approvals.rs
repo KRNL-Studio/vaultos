@@ -74,6 +74,7 @@ pub enum Field {
     RenameTo,
     NewKeys,
     ReplaceKeys,
+    Environments,
     Keys,
     Scopes,
     Folders,
@@ -292,7 +293,32 @@ pub struct Channel {
     auth: Authority,
 }
 
+/// An unpaired local vault is administered by its human. Once sync is
+/// configured, a role must come from the verified, pinned control history.
+pub fn require_review_owner(store: &Store) -> vaultos_core::Result<()> {
+    if store.sync_keys()?.is_none() {
+        return Ok(());
+    }
+    let repo =
+        default_repo(store.data_dir()).map_err(|e| vaultos_core::Error::Invalid(e.message))?;
+    Sync::new(store.data_dir(), &repo).require_review_owner(store)
+}
+
 impl Sync {
+    pub fn require_review_owner(&self, store: &Store) -> vaultos_core::Result<()> {
+        if store.sync_keys()?.is_none()
+            || self
+                .approval_channel(store)
+                .is_ok_and(|ch| ch.role() == Role::Owner)
+        {
+            return Ok(());
+        }
+        Err(vaultos_core::Error::Forbidden(
+            "Only a verified owner device can decide requests. Sync the owner and review there."
+                .into(),
+        ))
+    }
+
     /// A read-only check for requests between rounds. A verified pull must
     /// already have pinned this exact history. Staging checks it again.
     pub fn approval_channel(&self, store: &Store) -> Result<Channel> {
@@ -302,8 +328,17 @@ impl Sync {
         auth.verify_pin(&keys, &index)?;
         auth.require_member(&keys)?;
         index.check_withheld_delivered(&auth)?;
-        if index.authority.as_deref() != Some(auth.head()) || index.transition.is_some() {
+        if index.authority.as_deref() != Some(auth.head())
+            || index.transition.is_some()
+            || index.has_unacknowledged_delivery()
+        {
             return Err(unavailable());
+        }
+        if index.unverified_pull.is_some() {
+            return Err(SyncError::new(
+                "VERIFYING_PULL",
+                "Sync is verifying an incoming change. Retry after the sync round.",
+            ));
         }
         Ok(Channel { keys, auth })
     }

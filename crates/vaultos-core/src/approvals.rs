@@ -39,6 +39,8 @@ pub struct RelayReview {
     pub updated_at: String,
     pub device: Option<String>,
     pub replaces_existing: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub environments: Vec<String>,
 }
 
 fn is_hash(s: &str) -> bool {
@@ -121,6 +123,7 @@ impl Store {
                 updated_at: r.updated_at,
                 device: r.device,
                 replaces_existing: r.replaces_existing,
+                environments: r.environments,
             })
             .collect())
     }

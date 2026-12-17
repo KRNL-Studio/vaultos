@@ -1,5 +1,5 @@
 //! Key decisions and permanent access requests share a listing, never a blanket grant.
-use super::{emit, json, Admin, Ctx, Fail, Result};
+use super::{authorization::Authorized, json, Admin, Fail, Result, Value};
 use std::collections::HashSet;
 use vaultos_core::store::PendingReview;
 
@@ -31,53 +31,85 @@ pub(super) struct Selection {
     project: Option<String>,
 }
 
-pub(super) fn run(ctx: &Ctx, command: Option<Command>) -> Result<()> {
-    let (approve, selection) = match command {
-        None => return ctx.admin(Admin::Reviews),
-        Some(Command::List) => return ctx.admin(Admin::Pending),
-        Some(Command::Approve(s)) => (true, s),
-        Some(Command::Decline(s)) => (false, s),
-    };
-    let Selection { ids, all, project } = selection;
-    if all && ctx.password_stdin {
-        return Err(Fail::usage(
-            "Cannot use --all with --password-stdin. Pass explicit key IDs from vaultos pending.",
-        ));
+impl Selection {
+    pub(super) fn validate(&self, noninteractive: bool) -> Result<()> {
+        if self.all && noninteractive {
+            return Err(Fail::usage(
+                "Cannot use --all with --password-stdin or a batch. Pass explicit key IDs from vaultos pending.",
+            ));
+        }
+        let mut wanted = HashSet::new();
+        if self.ids.iter().any(|id| {
+            id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) || !wanted.insert(id)
+        }) {
+            return Err(Fail::usage("Pass unique key IDs from vaultos pending. For agent access, use vaultos approve or vaultos deny."));
+        }
+        Ok(())
     }
-    let mut wanted = HashSet::new();
-    if ids.iter().any(|id| {
-        id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) || !wanted.insert(id)
-    }) {
-        return Err(Fail::usage("Pass unique key IDs from vaultos pending. For agent access, use vaultos approve or vaultos deny."));
+
+    pub(super) fn describe(&self, approve: bool) -> Value {
+        json!({"approveForInjection":approve, "ids":self.ids, "all":self.all, "project":self.project})
     }
-    let result = ctx.with_admin(ctx.admin_owner()?, None, |send| {
-        let mut rows: Vec<PendingReview> = serde_json::from_value(send(Admin::Pending)?)
+
+    pub(super) fn remote(&self, wait: vaultos_cli::remote::Wait<'_>) -> Result<Option<Value>> {
+        wait.approve_keys(&self.ids, self.all, self.project.as_deref())
+    }
+
+    pub(super) fn review(self, auth: &mut Authorized, approve: bool) -> Result<Review> {
+        let mut rows: Vec<PendingReview> = serde_json::from_value(auth.preview(Admin::Pending)?)
             .map_err(|_| Fail::new("Cannot read key reviews. Update the running owner."))?;
-        if let Some(name) = project {
-            let p = send(Admin::Project { project: name })?;
+        if let Some(name) = self.project {
+            let p = auth.preview(Admin::Project { project: name })?;
             rows.retain(|r| p["id"] == r.project_id);
         }
-        if !all {
+        let mut wanted: HashSet<_> = self.ids.into_iter().collect();
+        if !self.all {
             rows.retain(|r| wanted.remove(&r.id));
         }
-        let stale = ids.iter().filter(|id| wanted.contains(id));
-        let mut out = if rows.is_empty() {
-            json!({"approved": approve, "decided": [], "restored": [], "stale": []})
+        let mut stale: Vec<_> = wanted.into_iter().collect();
+        stale.sort();
+        Ok(Review {
+            rows,
+            approve,
+            stale,
+        })
+    }
+}
+
+pub(super) struct Review {
+    pub(super) rows: Vec<PendingReview>,
+    pub(super) approve: bool,
+    pub(super) stale: Vec<String>,
+}
+
+impl Review {
+    pub(super) fn change(&self) -> Option<Value> {
+        (self.approve && !self.rows.is_empty()).then(|| {
+            json!({
+                "action": format!("Approve these {} key(s) for injection", self.rows.len()),
+                "keys": self.rows,
+            })
+        })
+    }
+
+    pub(super) fn run(self, auth: &mut Authorized) -> Result<Value> {
+        let mut out = if self.rows.is_empty() {
+            json!({"approved": self.approve, "decided": [], "restored": [], "stale": []})
         } else {
-            let action = if approve { "Approve" } else { "Decline" };
-            let consequence = if approve {
-                "Allow injection of the selected versions."
-            } else {
-                "Restore previous approved versions where available. Other selected keys go to Trash."
-            };
-            ctx.confirm_review(&rows, &format!("{consequence}\n{action} these {} key(s)?", rows.len()))?;
-            send(Admin::DecidePending { ids: rows.into_iter().map(|r| r.id).collect(), approve })?
+            auth.send(Admin::DecidePending {
+                ids: self.rows.into_iter().map(|r| r.id).collect(),
+                approve: self.approve,
+            })?
         };
-        out["stale"].as_array_mut().ok_or_else(|| Fail::new("Invalid decision result"))?
-            .extend(stale.map(|id| json!(id)));
+        out["stale"]
+            .as_array_mut()
+            .ok_or_else(|| Fail::new("Invalid decision result"))?
+            .extend(self.stale.into_iter().map(Value::String));
         Ok(out)
-    })?;
-    emit(&result)?;
+    }
+}
+
+pub(super) fn check_result(result: &Value) -> Result<()> {
     if result["stale"]
         .as_array()
         .is_some_and(|ids| !ids.is_empty())

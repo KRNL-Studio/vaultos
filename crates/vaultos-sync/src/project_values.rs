@@ -202,7 +202,9 @@ pub(super) struct Merge<'a> {
     keys: &'a Keys,
     index: &'a Index,
     bases: Bases,
-    catalogs: BTreeMap<String, Catalog>,
+    pub(super) catalogs: BTreeMap<String, Catalog>,
+    // Both choices include every independent edit. Only disputed slots differ.
+    pub(super) choices: BTreeMap<String, (Record, Record)>,
 }
 
 impl<'a> Merge<'a> {
@@ -248,6 +250,7 @@ impl<'a> Merge<'a> {
             index,
             bases: index.bases(keys)?,
             catalogs,
+            choices: BTreeMap::new(),
         })
     }
 
@@ -304,16 +307,23 @@ impl<'a> Merge<'a> {
             base.as_ref().map(|p| &p.normal),
             remote_wins,
         );
+        let initial = plan.conflicts.len();
         if clash {
             plan.conflicts
                 .push(dispute(lo, rp, NORMAL, remote_wins, "normal", "normal"));
         }
-        let mut result = if take_right {
+        let mut here = if !clash && take_right {
             right.clone()
         } else {
             left.clone()
         };
-        result.overrides.clear();
+        let mut there = if !clash && !take_right {
+            left.clone()
+        } else {
+            right.clone()
+        };
+        here.overrides.clear();
+        there.overrides.clear();
         for e in &catalog.environments {
             let l = a.overrides.get(&e.id);
             let r = b.overrides.get(&e.id);
@@ -334,9 +344,12 @@ impl<'a> Merge<'a> {
                     state(r.is_some()),
                 ));
             }
-            let winner = if use_right { &right } else { &left };
-            if let Some(v) = winner.overrides.iter().find(|v| v.id == e.id) {
-                result.overrides.push(v.clone());
+            for (result, prefer_right) in [(&mut here, false), (&mut there, true)] {
+                let take = if disputed { prefer_right } else { use_right };
+                let winner = if take { &right } else { &left };
+                if let Some(v) = winner.overrides.iter().find(|v| v.id == e.id) {
+                    result.overrides.push(v.clone());
+                }
             }
         }
         for (id, name) in &catalog.retired {
@@ -348,9 +361,35 @@ impl<'a> Merge<'a> {
             let old = base.as_ref().map(|p| p.overrides.get(id));
             if old != Some(l.or(r)) {
                 plan.conflicts.push(removal(lo, rp, name, l.is_some()));
+                for (side, original) in [(&mut here, &left), (&mut there, &right)] {
+                    if let Some(v) = original.overrides.iter().find(|v| &v.id == id) {
+                        side.overrides.push(v.clone());
+                    }
+                }
             }
         }
-        result.overrides.sort_by(|a, b| a.id.cmp(&b.id));
+        for side in [&mut here, &mut there] {
+            side.overrides.sort_by(|a, b| a.id.cmp(&b.id));
+            // An approval for a complete record cannot authorize slots imported
+            // from an unapproved version of the other side.
+            if side.overrides != right.overrides {
+                side.retain_pending_author(&left);
+            }
+            if side.overrides != left.overrides {
+                side.retain_pending_author(&right);
+            }
+        }
+        let mut result = if remote_wins {
+            there.clone()
+        } else {
+            here.clone()
+        };
+        if plan.conflicts.len() != initial {
+            self.choices.insert(rp.reference.clone(), (here, there));
+            result
+                .overrides
+                .retain(|v| !catalog.retired.contains_key(&v.id));
+        }
         let mut merged = rp.clone();
         if result == rp.record && rp.record.rev > lo.record.rev {
             plan.updated.push(merged);
@@ -371,7 +410,7 @@ impl<'a> Merge<'a> {
     /// Also normalize single-sided updates, new keys and retained local
     /// records. A concurrent addition in a removed environment needs review.
     pub(super) fn reconcile(
-        &self,
+        &mut self,
         local: &BTreeMap<String, SyncRecord>,
         remote: &BTreeMap<String, Payload>,
         plan: &mut Plan,
@@ -389,7 +428,14 @@ impl<'a> Merge<'a> {
                 .get(&p.reference)
                 .cloned()
                 .unwrap_or_else(|| as_local(p));
-            reconcile_row(p, &original, c, false, &mut plan.conflicts)?;
+            reconcile_row(
+                p,
+                &original,
+                c,
+                false,
+                &mut plan.conflicts,
+                &mut self.choices,
+            )?;
         }
         for (reference, lo) in local {
             let Some(c) = self.catalogs.get(&lo.project_id) else {
@@ -408,8 +454,94 @@ impl<'a> Merge<'a> {
                 pushed_at: lo.record.updated_at.clone(),
             });
             p.record = lo.record.clone();
-            reconcile_row(&mut p, lo, c, true, &mut plan.conflicts)?;
+            reconcile_row(&mut p, lo, c, true, &mut plan.conflicts, &mut self.choices)?;
             plan.updated.push(p);
+        }
+        Ok(())
+    }
+}
+
+impl super::Merge {
+    /// Recovering a concurrently removed environment must never re-enable
+    /// grants or links to its old identity.
+    pub(super) fn restore_selected_environments(&mut self) -> Result<()> {
+        let mut restored = BTreeMap::new();
+        let mut changed = BTreeSet::new();
+        for item in self.plan.added.iter_mut().chain(&mut self.plan.updated) {
+            if item.record.overrides.is_empty() {
+                continue;
+            }
+            let c = self
+                .catalogs
+                .get_mut(&item.project_id)
+                .ok_or_else(invalid)?;
+            if !needs_remap(&item.record, c) {
+                continue;
+            }
+            remap(&mut item.record, c)?;
+            for slot in &mut item.record.overrides {
+                let Some(name) = c.retired.get(&slot.id) else {
+                    continue;
+                };
+                let key = (item.project_id.clone(), slot.id.clone());
+                let id = restored.entry(key).or_insert_with(|| {
+                    let id = vaultos_core::crypto::random_id();
+                    let mut recovered = name.clone();
+                    for n in 1.. {
+                        if !c.environments.iter().any(|e| e.name == recovered) {
+                            break;
+                        }
+                        let suffix = format!("-recovered-{n}");
+                        recovered =
+                            format!("{}{}", &name[..name.len().min(48 - suffix.len())], suffix);
+                    }
+                    c.environments.push(Environment {
+                        id: id.clone(),
+                        name: recovered,
+                        protected: true,
+                    });
+                    changed.insert(item.project_id.clone());
+                    id
+                });
+                slot.id.clone_from(id);
+            }
+            item.record.overrides.sort_by(|a, b| a.id.cmp(&b.id));
+            item.hash = record_hash(&item.record);
+        }
+        for pid in changed {
+            let mut catalog = self.catalogs.remove(&pid).ok_or_else(invalid)?;
+            catalog.rev = next_rev(catalog.rev)?;
+            catalog.updated_at = vaultos_core::model::now_iso();
+            let update = self
+                .plan
+                .updated
+                .iter_mut()
+                .chain(&mut self.plan.added)
+                .find(|p| p.project_id == pid && p.record.environment_catalog.is_some());
+            let payload = if let Some(p) = update {
+                p
+            } else {
+                let (reference, original) = self
+                    .local
+                    .iter()
+                    .find(|(_, r)| r.project_id == pid && r.record.environment_catalog.is_some())
+                    .ok_or_else(invalid)?;
+                self.plan.updated.push(Payload {
+                    reference: reference.clone(),
+                    project_id: pid.clone(),
+                    project_name: original.project_name.clone(),
+                    record: original.record.clone(),
+                    hash: original.hash.clone(),
+                    pushed_by: self.keys.machine_id.clone(),
+                    pushed_at: catalog.updated_at.clone(),
+                });
+                self.plan.updated.last_mut().ok_or_else(invalid)?
+            };
+            payload.record.rev = catalog.rev;
+            payload.record.updated_at.clone_from(&catalog.updated_at);
+            payload.record.environment_catalog = Some(catalog);
+            check_record(&payload.record)?;
+            payload.hash = record_hash(&payload.record);
         }
         Ok(())
     }
@@ -457,8 +589,10 @@ fn reconcile_row(
     c: &Catalog,
     local_value: bool,
     conflicts: &mut Vec<Value>,
+    choices: &mut BTreeMap<String, (Record, Record)>,
 ) -> Result<()> {
     remap(&mut p.record, c)?;
+    let before = p.record.clone();
     for name in p
         .record
         .overrides
@@ -470,6 +604,17 @@ fn reconcile_row(
     p.record
         .overrides
         .retain(|v| !c.retired.contains_key(&v.id));
+    if before.overrides != p.record.overrides {
+        let after = p.record.clone();
+        choices.insert(
+            p.reference.clone(),
+            if local_value {
+                (before, after)
+            } else {
+                (after, before)
+            },
+        );
+    }
     p.record.rev = next_rev(p.record.rev.max(lo.record.rev))?;
     p.hash = record_hash(&p.record);
     Ok(())

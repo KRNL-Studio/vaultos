@@ -45,6 +45,8 @@ pub struct Conflict {
     pub remote: ConflictSide,
     pub differences: Vec<&'static str>,
     pub changed_custom_fields: Vec<String>,
+    /// Disputed value slots only. No contents, fingerprints or source IDs.
+    pub environments: Vec<Value>,
     pub value: &'static str,
     pub password: &'static str,
     pub concealed_fields: &'static str,
@@ -116,6 +118,9 @@ fn differences(a: Option<&Record>, b: Option<&Record>) -> Vec<&'static str> {
         ("Trash", a.trashed_at != b.trashed_at),
         ("Custom fields", a.fields != b.fields),
         ("Attachments", a.attachments != b.attachments),
+        ("Environment values", a.overrides != b.overrides),
+        ("Linked key", a.link != b.link),
+        ("Link approvals", a.shares != b.shares),
         (
             "Last value change",
             a.secret_changed_at != b.secret_changed_at,
@@ -247,10 +252,38 @@ impl Merge {
                 writer = Some((entry.by.as_str(), label.as_str()));
             }
         }
+        if writer.is_none()
+            && self.value_choices.contains_key(&d.reference)
+            && !self.remote.contains_key(&d.reference)
+            && !d.remote_deleted
+        {
+            // A local-only key can conflict with a signed remote catalog
+            // removal. Authenticate and attribute that catalog, not the key.
+            let pid = d.reference.split_once(':').ok_or_else(denied)?.0;
+            let catalog = self
+                .remote
+                .values()
+                .find(|p| p.project_id == pid && p.record.environment_catalog.is_some())
+                .ok_or_else(denied)?;
+            if catalog.reference == d.reference {
+                return Err(denied());
+            }
+            return self.writer(&Dispute {
+                reference: catalog.reference.clone(),
+                local_creation: None,
+                remote_deleted: false,
+                remote_wins: true,
+            });
+        }
         writer.ok_or_else(denied)
     }
 
     fn records(&self, d: &Dispute) -> (Option<&Record>, Option<&Record>) {
+        if d.local_creation.is_none() && !d.remote_deleted {
+            if let Some((here, there)) = self.value_choices.get(&d.reference) {
+                return (Some(here), Some(there));
+            }
+        }
         let local = self.local.get(d.local_reference()).map(|r| &r.record);
         let remote = self
             .remote
@@ -329,6 +362,10 @@ impl Merge {
             both_name: copy_name(&copy.key, used),
             copy_omits_attachments: d.local_creation.is_none() && !copy.attachments.is_empty(),
             changed_custom_fields: changed_custom_fields(a, b),
+            environments: self.plan.conflicts.iter()
+                .filter(|v| v["ref"] == d.reference && v["environment"].is_string())
+                .map(|v| json!({"name": v["environment"], "local": v["localState"], "remote": v["remoteState"]}))
+                .collect(),
             local,
             remote,
             differences: fields,
@@ -341,8 +378,16 @@ impl Merge {
         // cannot be used to guess a password from a low-entropy difference.
         let epoch = self.checked.scopes.epoch(&scope::tomb_tag(&d.reference)?);
         let bytes = Zeroizing::new(
-            serde_json::to_vec(&(&d.reference, epoch, a, b, &row))
-                .map_err(|_| SyncError::plain("Cannot prepare the conflict review"))?,
+            serde_json::to_vec(&(
+                &d.reference,
+                epoch,
+                a,
+                b,
+                here.map(|l| &l.hash),
+                there.map(|r| &r.hash),
+                &row,
+            ))
+            .map_err(|_| SyncError::plain("Cannot prepare the conflict review"))?,
         );
         row.id = hex(&hmac_sha256(key, &bytes)[..16]);
         Ok(row)
@@ -544,6 +589,8 @@ impl Merge {
                         record.created_by = HUMAN.to_owned();
                         // Attachment boxes are bound to the original ID.
                         record.attachments.clear();
+                        // Source grants are bound to the original item ID.
+                        record.shares.clear();
                     }
                     copy = Some(payload(record));
                 } else if keep.is_some() {
@@ -572,6 +619,7 @@ impl Merge {
                 self.plan.added.push(copy);
             }
         }
+        self.restore_selected_environments()?;
         Ok(recovery)
     }
 }
@@ -622,13 +670,32 @@ impl Sync {
             &format!("{}/{} (sync review)", row.local.project, r.key),
             HUMAN,
         )?;
-        let fields = r
+        let mut fields: Vec<Value> = r
             .fields
             .iter()
             .filter(|f| f.is_secret())
             .map(|f| json!({"label": f.label, "value": f.value}))
             .collect();
         let mut values = json!({"value": r.value, "password": r.password});
+        let pid = d
+            .reference
+            .split_once(':')
+            .ok_or_else(|| SyncError::plain("Invalid reference"))?
+            .0;
+        if let Some(catalog) = merge.catalogs.get(pid) {
+            for v in &r.overrides {
+                let name = catalog
+                    .environments
+                    .iter()
+                    .find(|e| e.id == v.id)
+                    .map(|e| &e.name)
+                    .or_else(|| catalog.retired.get(&v.id))
+                    .or_else(|| catalog.merged.get(&v.id));
+                if let Some(name) = name {
+                    fields.push(json!({"label": format!("Environment {name}"), "value": v.value}));
+                }
+            }
+        }
         values["fields"] = Value::Array(fields);
         Ok(SecretValue::new(values))
     }
