@@ -253,10 +253,14 @@ fn read_json(file: &Path, max: u64) -> Result<Value> {
         .map_err(|_| SyncError::plain(format!("{} is not valid JSON", file.display())))
 }
 
-fn write_json(file: &Path, v: &impl Serialize) -> Result<()> {
+fn json_bytes(v: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(v).map_err(|e| SyncError::plain(e.to_string()))?;
     bytes.push(b'\n');
-    Ok(atomic_write(file, &bytes)?)
+    Ok(bytes)
+}
+
+fn write_json(file: &Path, v: &impl Serialize) -> Result<()> {
+    Ok(atomic_write(file, &json_bytes(v)?)?)
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
