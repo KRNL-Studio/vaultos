@@ -271,21 +271,28 @@ With an unlocked headless owner, the human can use `projects`, `project`,
 Have the human run `vaultos admin` on a trusted terminal for multiple commands
 with one hidden password prompt and any required Secret Key. The prompt has
 no history. `exit`, Ctrl-D, a lock or ten idle minutes end the session. Values
-belong only at the hidden prompt. For multiline secrets use bracketed paste
-or have the human pipe a private file into standalone `vaultos add` or `edit`.
+belong only at the hidden prompt. A bracketed paste drops one trailing
+line ending and preserves interior line breaks as LF. Unmarked pastes
+with long pauses can be truncated or echoed as commands. For multiline
+values use bracketed paste or have the human pipe a private file into
+standalone `vaultos add` or `edit`. Ctrl-C stops waiting for a command.
+The owner may still complete it. Check before retrying.
 
-The CLI keeps authorization in memory. Another process with terminal access
-can still type ordinary commands. Before an enrollment, grant, connection
-or approval, the human reviews the changes and types a fresh local code
-after queued input is discarded. This protects against blind input. A
-process that can see the screen can also see that code. In tmux and screen
-the CLI asks for the password again for these changes. A compromised
-terminal can capture keystrokes. Never drive a human session, grant your
-own access or approve your own records.
+The CLI keeps authorization in memory. Another process with terminal
+access can still type ordinary commands. A standalone grant shows the
+edit before its one password prompt. In a session, widening a grant,
+enrolling or connecting an agent, approving access or pending keys, or
+issuing a relay token with `approver set` requires a fresh confirmation.
+Removing access alone needs no code. The CLI discards queued answers
+and displays a code to guard against blind input. A process that sees
+the screen can also read the code. Detected tmux, screen and Zellij
+sessions require the password again. A multiplexer on the other side
+of SSH is invisible to local checks. A compromised terminal can capture
+keystrokes. Never drive a human session, grant your own access or
+approve your own records.
 
-Configuring the approval relay with `approver` and rotating
-the password with `rotate-password` still require exclusive access. With the
-Linux user unit stopped, `vaultos rotate-password` refreshes that vault's
+Rotating the password with `rotate-password` requires exclusive access.
+With the Linux user unit stopped, `vaultos rotate-password` refreshes that vault's
 managed startup credential using the configured storage method. A preparation
 failure leaves the old password active. The CLI defers termination signals
 while replacing the files, so an interrupted command may have completed.
@@ -296,23 +303,31 @@ before restarting.
 ### Owner-reviewed admin batches
 
 For an explicitly requested batch, prepare a value-free file of commands,
-one per line. Preview it with `vaultos admin --batch PLAN --dry-run`. Show
-the human the whole plan and its `planDigest` before they authorize it.
-Have the trusted launcher retain the reviewed digest. Never recompute it
-from the file at execution time. Use
-`vaultos admin --batch PLAN --expect-plan DIGEST --password-stdin --json`
-only with a trusted
-password box that pipes directly to VaultOS without sending its input to the
-agent. Supply a Secret Key by private file if required. Never put values in
-the plan. For `add` or `edit`, specify `--value-stdin` and have the same
-trusted input source supply one additional hidden line per item in order.
+one per line. The human can run `vaultos admin --batch PLAN` in a trusted
+terminal, enter one password and confirm the resolved plan once if it
+widens access. Never answer the confirmation for them.
 
-Changes to access require `--expect-plan`. Use explicit access request IDs
-and exact import reviews. No bulk approvals. An import can create a project.
-Run it before changes to its target or keys, or review it in a separate batch.
-The JSON report lists attempted lines. Execution stops on the first error,
-and earlier successes remain. Review results before retrying. For full
-details see the [batch guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/AGENTS.md#one-shot-admin-batches).
+For automated execution use a trusted password box that pipes directly
+to VaultOS. Keep the password out of agent tools, logs and chat. Run
+`vaultos admin --batch PLAN --dry-run --password-stdin --json` with one
+password line and any required `--secret-key-file PATH`. Only a resolved
+plan has a `planDigest`. Show the human the whole plan, including project
+IDs and names, current and proposed grants, enrollment or reissue, and
+new and overwritten key names.
+
+Have the trusted launcher retain that reviewed digest. Never recompute
+it at execution time. Run
+`vaultos admin --batch PLAN --expect-plan DIGEST --password-stdin --json`
+with a fresh password pipe. The digest is required when access widens.
+It binds the resolved plan and import contents, excluding value lines.
+For `add` or `edit`, specify `--value-stdin` and have the trusted input
+source provide one additional hidden line per item in order.
+
+Use explicit request IDs and exact import reviews. Decide each ID once.
+An import can create a project. Run it before changes to its target or
+keys, or review it separately. The JSON report lists attempted lines.
+Execution stops on the first error, and earlier successes remain. Check
+results before retrying. See the [batch guide](https://github.com/KRNL-Studio/vaultos/blob/main/docs/AGENTS.md#one-shot-admin-batches).
 
 ### Human imports
 

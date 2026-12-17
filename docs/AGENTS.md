@@ -32,7 +32,7 @@ vaultos deny ID1 ID2        # decline selected requests
 
 The CLI shows the selected requests before applying a decision. Review the
 grants and enter the fresh confirmation code on the controlling terminal
-(`/dev/tty`). In tmux or screen, approvals ask for the master password
+(`/dev/tty`). In tmux, screen or Zellij, approvals ask for the master password
 again. Press Enter to cancel. With `--password-stdin`, pass the exact request IDs. The CLI prints
 those requests to stderr and applies the decision without another prompt.
 `approve --all` requires interactive confirmation and rejects `--password-stdin`.
@@ -264,7 +264,7 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 `vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. Run `vaultos admin` for one password prompt across several commands. Standalone commands ask at a hidden prompt or read the password with `--password-stdin`. If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
 
-The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
+The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection and one-time codes. Lock or close the desktop first for those commands.
 
 ```sh
 vaultos projects
@@ -351,32 +351,46 @@ vaultos> help agents grant
 vaultos> exit
 ```
 
-Enter values only at the hidden `Value` prompt. For a multiline value such
-as a PEM key, use a terminal with bracketed paste. Paste the whole block,
-then press Enter to submit it. Pasted line breaks become LF. If the terminal
-doesn't mark pastes, the CLI discards a burst of multiple lines but cannot
-distinguish slowly arriving lines from separate keystrokes. Use a private
-file outside the session in that case, for example
-`vaultos add "Example App" SIGNING_KEY < /absolute/private-file`. The file
-input path removes one trailing line ending.
+Enter values only at the hidden `Value: ` prompt. For PEM keys and other
+multiline values, paste the whole block in a terminal with bracketed paste,
+then press Enter. Hidden pastes drop exactly one final LF, CRLF or CR,
+including when pasting a password. Interior line breaks become LF.
+
+With no paste markers, the CLI keeps echo off while input settles. It
+discards a stray key after Enter and rejects detected multiline pastes.
+A gap of 300 ms or more can look like the end of input. Later lines could
+appear at the command prompt and the first line could be saved on its own.
+If unsure, use a private file outside the session, for example
+`vaultos add "Example App" SIGNING_KEY < /absolute/private-file`.
+File input also removes one trailing line ending.
 
 Use quotes around names with spaces, left and right arrows to edit,
-Ctrl-A or Ctrl-E to move to
-the ends, and Ctrl-U to erase back to the start. There is no history or
-shell expansion. The session ends on `exit`, Ctrl-D, a vault lock, owner
-shutdown or ten minutes without input, including time asleep on Linux and
-macOS. `--idle-timeout SECONDS` also
-applies while entering a value or reviewing a change. A timeout exits 124.
+Ctrl-A or Ctrl-E to move to the ends, and Ctrl-U to erase back to the
+start. Ordinary commands can be typed ahead. There is no command history
+or shell expansion. Ctrl-C while waiting for the owner returns to the
+prompt. The owner may still finish that command, so check the result
+before retrying. The session ends on `exit`, Ctrl-D, a vault lock, owner
+shutdown or ten minutes without input, including sleep on Linux and
+macOS. `--idle-timeout SECONDS` also applies during value entry and review.
+A timeout exits 124.
 
-For enrollments, grants, connections and approvals (including pending
-items), check the displayed changes, then type the fresh six-character
-code. Queued input is discarded before the challenge appears. This helps
-against a process that can type blindly into your terminal. It can still
-issue ordinary commands. A process that can also read the terminal could
-copy the code. In detected tmux and screen sessions the CLI asks for the
-master password again for these changes. Neither check protects against a
-compromised terminal or a program that can capture your keystrokes. Never
-let an agent operate an open human session. Exit when you finish.
+For a standalone `vaultos agents grant`, review the requested edit and
+enter your password once to confirm it. Inside a session, check the
+current and proposed grants. Removing access needs no code. Any new
+access, even alongside a removal, requires the fresh six-character code
+shown on the terminal. Enrolling or reissuing an agent, connecting a
+tool, approving requests or pending keys, and issuing an approval relay
+token with `approver set` also require confirmation.
+
+The CLI discards queued answers before displaying a challenge. This
+helps against a process that can type blindly into your terminal. It can
+still issue ordinary commands. A process that can read the screen could
+copy the code. For detected tmux, screen and Zellij sessions, the CLI
+asks for the master password again instead. It checks local parent
+processes and environment markers. A multiplexer on another machine
+across SSH is invisible to this check. Neither method protects against
+a compromised terminal or a keystroke recorder. Use a trusted terminal,
+keep agents out of the session and exit when you finish.
 
 The session holds its authorization in this process only. A running owner
 checks every operation and rejects the session after a lock, even if unlocked
@@ -397,47 +411,63 @@ agents grant codex --add-project "Example App"
 pending list
 ```
 
+On a trusted terminal run `vaultos admin --batch review.txt`. Enter
+the password once, then review the resolved plan. It shows project
+names and IDs, current and proposed access, new versus existing agents,
+and the names of imported and overwritten keys. A new project or agent
+is identified by the line that creates it. For a batch that widens
+access, confirm the entire plan with one fresh code, or with the
+password in a detected multiplexer. There is no digest to copy for this
+interactive flow. Enter any values at the hidden prompts.
+
+For automation, use a trusted local password box that pipes directly to
+VaultOS. The agent should never receive the password. This example uses
+Linux's `systemd-ask-password` for two separate invocations.
+
 ```sh
-vaultos admin --batch review.txt --dry-run
-# After reviewing every line, enter the plan digest you saw.
+systemd-ask-password "Vault master password for review" |
+  vaultos admin --batch review.txt --dry-run --password-stdin --json
+# After reviewing the resolved plan, enter the planDigest you saw.
 read -r PLAN_DIGEST
-systemd-ask-password "Vault master password" |
+systemd-ask-password "Vault master password for execution" |
   vaultos admin --batch review.txt --password-stdin --json --expect-plan "$PLAN_DIGEST"
 ```
 
-Use a trusted local password box that pipes its reply directly to the CLI.
-The agent should never receive the password. The example uses Linux's
-`systemd-ask-password`. For a keyed vault supply `--secret-key-file PATH`.
-For `add` or `edit`, include `--value-stdin` on that command. Have the
-trusted input source write **one additional nonempty line per value**,
-in order after the password. Use [a reviewed env import](#import-a-env-file)
-for files. No command can take a literal secret value as an argument.
+For a keyed vault supply `--secret-key-file PATH`. A dry run takes only the
+password. Without a terminal or `--password-stdin`, `--dry-run` checks
+syntax only and returns `resolved: false` with no digest. To supply values
+on the real run, include `--value-stdin` on each `add` or `edit` and have
+the trusted input source write **one additional nonempty line per value**
+after the password, in order. Use [a reviewed env import](#import-a-env-file)
+for files. Never put secret values in command arguments.
 
-The CLI checks each command, reads referenced import files once and displays
-the plan on stderr before reading the password. Terminal controls and
-invisible formatting appear as escapes. `--dry-run` stops there. Its
-`planDigest` is a SHA-256 digest of the ordered plan, including line numbers,
-arguments and access changes. Pass the digest you reviewed with
-`--expect-plan DIGEST`. It is required when `requiresExpectPlan` is true,
-including for enrollment, grant, connect and approval commands. A mismatch
-stops execution before the CLI reads stdin. Keep the reviewed digest in
-the trusted launcher. Recomputing it from an agent-editable file at execution
-time defeats the check. The digest covers neither stdin values nor the
-contents of import files.
+The owner resolves the plan against the unlocked vault before execution.
+Terminal controls and invisible formatting appear as escapes. The
+vault-keyed `planDigest` binds command order, targets, relevant current
+grants and credentials, proposed changes and the exact imported file
+contents. It excludes separately supplied value lines. With
+`--password-stdin`, pass the reviewed digest using `--expect-plan DIGEST`
+when `requiresExpectPlan` is true. Reductions alone need no digest.
+Keep the digest in the trusted launcher. Recomputing it from an
+agent-editable file at execution time defeats the check. A mismatch
+after unlocking stops the run before the first change.
 
-The real run also checks input counts, access request IDs and import reviews
-before executing. Use explicit
-IDs from `requests` for `approve` or `deny`, and `pending approve PROJECT KEY`
-for a pending item. A saving import needs `--expect DIGEST` from a reviewed
-preview or an exact `--overwrite KEY,...` list. An import can create its own
-project. Avoid creating, renaming or deleting its target first, or changing
-an imported key earlier in the batch. These invalidate the review and are
-rejected before execution. Approvals and imports recheck the reviewed state
-when applied. A later change can invalidate a review.
+Use explicit IDs from `requests` for `approve` or `deny` and use
+`pending approve PROJECT KEY` for a pending item. Each request can be
+decided once. A preceding grant can satisfy some or all of a request.
+A project rename keeps the original project ID. The CLI rejects
+conflicting decisions and requests expanded by earlier commands.
+
+With `--password-stdin`, a saving import needs `--expect DIGEST` from a
+reviewed import preview or an exact `--overwrite KEY,...` list. An import
+can create its own project. Creating, renaming or deleting its target
+first, or changing an imported key earlier in the batch, can invalidate
+the review. The owner checks for those conflicts before execution and
+rechecks the reviewed state when applying changes.
 
 Stdout is one JSON report with `ok`, `dryRun`, `plan` and `results`. Each
 attempted command has a source `line`, `ok` and a `result` or `error`.
-`--json` also prints the initial plan as JSON on stderr. An error identifies
+With `--password-stdin`, `--json` also prints the plan as JSON on stderr. An error identifies
 the phase and line when known. Commands execute in order and stop at the
 first failure. Earlier successful changes remain. Check the report before
 retrying. Batches are limited to 100 commands, a 256 KiB plan, 8 MiB of

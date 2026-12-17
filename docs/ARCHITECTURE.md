@@ -47,9 +47,18 @@ The admin editor in `terminal.rs` reads a controlling terminal with echo off.
 It checks the idle deadline and the pinned unlock generation between reads.
 Interactive access reviews in `confirmation.rs` discard queued input before
 displaying a fresh code or prompting for the password in a multiplexer.
-Batch preflight compares the SHA-256 digest of the public plan with the
-reviewed digest before reading credentials or values. The owner still
-checks access request and import snapshots under the store lock.
+Signal handlers and a panic hook restore terminal settings even when
+the CLI cannot unwind. Ctrl-C during a command interrupts owner I/O
+without keeping a background copy of the credentials.
+
+After authentication, `store/admin_review.rs` projects commands in order
+on a disposable copy of the store. Writes stay in memory and no audit
+entries, tokens or configuration files are installed. The owner binds
+resolved targets, effective grants, current credentials and keyed import
+proofs with a domain-separated HMAC. The CLI compares the reviewed digest
+before execution or confirms the whole plan interactively. Live requests
+carry the revision returned by the previous step. The owner checks it
+and the unlock generation under the same lock as execution.
 
 The [headless Linux service](LINUX-SERVER.md) runs `vaultosd` directly. It starts
 locked by default. With unattended unlock enabled, `unlock.rs` checks for

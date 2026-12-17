@@ -174,6 +174,14 @@ impl EnvImport {
     }
 
     pub fn preview(&self, store: &Store, project: &str) -> Result<ImportPreview> {
+        Self::preview_keys(store, project, self.keys())
+    }
+
+    pub(crate) fn preview_keys<'a>(
+        store: &Store,
+        project: &str,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Result<ImportPreview> {
         crate::validate::text(project, "project name", 256, false)?;
         let found = store.find_project(project.trim())?;
         let mut preview = ImportPreview {
@@ -187,20 +195,20 @@ impl EnvImport {
             overwritten_keys: Vec::new(),
             versions: Vec::new(),
         };
-        for field in &self.0 {
-            preview.keys.push(field.key.clone());
+        for key in keys {
+            preview.keys.push(key.to_owned());
             if let Some(id) = &preview.project_id {
-                if let Some(existing) = store.find_item(id, &field.key)? {
+                if let Some(existing) = store.find_item(id, key)? {
                     // set_item also accepts ids. Never silently overwrite a different key.
-                    if existing.key != field.key {
+                    if existing.key != key {
                         return Err(Error::invalid("An env key conflicts with an item id"));
                     }
                     preview.versions.push((existing.id, existing.rev));
-                    preview.overwritten_keys.push(field.key.clone());
+                    preview.overwritten_keys.push(key.to_owned());
                     continue;
                 }
             }
-            preview.new_keys.push(field.key.clone());
+            preview.new_keys.push(key.to_owned());
         }
         Ok(preview)
     }

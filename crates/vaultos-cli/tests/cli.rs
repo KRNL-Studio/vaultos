@@ -2303,6 +2303,10 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
 
 #[path = "cli/onboarding.rs"]
 mod onboarding;
+#[path = "cli/review_matrix.rs"]
+mod review_matrix;
+#[path = "cli/reviewed_batches.rs"]
+mod reviewed_batches;
 
 #[path = "cli/sessions.rs"]
 mod sessions;

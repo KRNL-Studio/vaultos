@@ -34,7 +34,7 @@ pub(super) struct Pty {
     master: File,
     // With redirected streams the child only opens /dev/tty at each
     // prompt. Keep the slave open across exec and between prompts.
-    redirected_slave: Option<File>,
+    slave: File,
     seen: String,
     cursor: usize,
 }
@@ -43,16 +43,36 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 impl Pty {
     pub(super) fn start(command: Command) -> Self {
-        Self::spawn(command, false)
+        Self::spawn(command, false, false)
     }
 
     pub(super) fn redirected(command: Command, input: &[u8]) -> Self {
-        let mut tty = Self::spawn(command, true);
+        let mut tty = Self::spawn(command, true, false);
         tty.child.stdin.take().unwrap().write_all(input).unwrap();
         tty
     }
 
-    fn spawn(mut command: Command, redirect: bool) -> Self {
+    pub(super) fn closed_stderr(command: Command) -> Self {
+        Self::spawn(command, false, true)
+    }
+
+    pub(super) fn termios(&self) -> nix::sys::termios::Termios {
+        nix::sys::termios::tcgetattr(&self.slave).unwrap()
+    }
+
+    pub(super) fn assert_restored(mut self, code: i32) {
+        let status = self.wait();
+        assert_eq!(
+            status.code().or_else(|| status.signal().map(|s| 128 + s)),
+            Some(code)
+        );
+        assert!(self.seen.rfind("\x1b[?2004l") > self.seen.rfind("\x1b[?2004h"));
+        let flags = self.termios().local_flags;
+        use nix::sys::termios::LocalFlags;
+        assert!(flags.contains(LocalFlags::ECHO | LocalFlags::ICANON | LocalFlags::ISIG));
+    }
+
+    fn spawn(mut command: Command, redirect: bool, closed_stderr: bool) -> Self {
         let tty = nix::pty::openpty(None, None).unwrap();
         for fd in [&tty.master, &tty.slave] {
             fcntl(fd, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
@@ -72,6 +92,9 @@ impl Pty {
                 .stderr(slave.try_clone().unwrap());
             0
         };
+        if closed_stderr {
+            command.stderr(Stdio::piped());
+        }
         // SAFETY: the child uses only system calls before exec, on its own terminal.
         unsafe {
             command.pre_exec(move || {
@@ -81,10 +104,14 @@ impl Pty {
                 Ok(())
             });
         }
+        let mut child = command.spawn().unwrap();
+        if closed_stderr {
+            drop(child.stderr.take().unwrap());
+        }
         Self {
-            child: command.spawn().unwrap(),
+            child,
             master: File::from(tty.master),
-            redirected_slave: redirect.then_some(slave),
+            slave,
             seen: String::new(),
             cursor: 0,
         }
@@ -120,7 +147,11 @@ impl Pty {
     }
 
     pub(super) fn until(&mut self, prompt: &str) {
-        let deadline = Instant::now() + LIMIT;
+        self.until_within(prompt, LIMIT);
+    }
+
+    pub(super) fn until_within(&mut self, prompt: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(i) = self.seen[self.cursor..].find(prompt) {
                 self.cursor += i + prompt.len();
@@ -192,7 +223,6 @@ impl Pty {
             assert!(Instant::now() < deadline, "session did not end");
             self.drain();
             if let Some(status) = self.child.try_wait().unwrap() {
-                drop(self.redirected_slave.take());
                 while self.drain() {
                     assert!(Instant::now() < deadline);
                 }

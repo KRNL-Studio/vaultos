@@ -1116,28 +1116,6 @@ impl Ctx {
     }
 }
 
-fn approver(ctx: &Ctx, cmd: ApproverCommand) -> Result<()> {
-    if let ApproverCommand::Set { token_file } = &cmd {
-        prepare_private_file(token_file, "--token-file")?;
-    }
-    let mut open = ctx.open()?;
-    let store = &mut open.store;
-    match cmd {
-        ApproverCommand::Set { token_file } => {
-            // Written after the save, so the file never holds a token the vault does not know.
-            let token = store.issue_approver_token()?;
-            write_token(&token_file, &token).map_err(unsaved_token)?;
-            emit(&json!({ "approverConfigured": true, "tokenFile": token_file }))
-        }
-        ApproverCommand::Clear => {
-            emit(&json!({ "approverConfigured": store.set_approver_hash(None)? }))
-        }
-        ApproverCommand::Status => {
-            emit(&json!({ "approverConfigured": store.approver_configured()? }))
-        }
-    }
-}
-
 fn secret_key(ctx: &Ctx, cmd: SecretKeyCommand) -> Result<()> {
     let mut open = ctx.open()?;
     let Open {
@@ -1497,7 +1475,6 @@ fn run(cli: Cli) -> Result<()> {
             };
             say(generate(&recipe)?.value.expose())
         }
-        Command::Approver(c) => approver(&ctx, c),
         Command::SecretKey(c) => secret_key(&ctx, c),
         Command::Sync(c) => sync(&ctx, c),
         Command::Ssh(c) => ssh(&ctx, c),
@@ -2065,7 +2042,11 @@ fn main() -> ExitCode {
                     )
                 }) =>
         {
-            eprintln!("{}", visible::text(&error.to_string()));
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                visible::text(&error.to_string())
+            );
             return ExitCode::from(2);
         }
         Err(error) => error.exit(),
@@ -2074,7 +2055,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
             if !f.message.is_empty() {
-                eprintln!("vaultos: {}", visible::text(&f.message));
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "vaultos: {}",
+                    visible::text(&f.message)
+                );
             }
             ExitCode::from(f.code)
         }

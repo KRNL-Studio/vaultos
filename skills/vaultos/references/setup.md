@@ -115,8 +115,8 @@ use an existing owner's private Git group. The human compares the owner's
 code on the server, then compares the server code on the owner, chooses
 **agent server** and restricts private projects before approving. Every new
 project goes to every device by default. The human checks each local
-access review and types the fresh confirmation code or, inside tmux or
-screen, re-enters the password. This is separate from comparing device
+access review and types the fresh confirmation code or, inside tmux,
+screen or Zellij, re-enters the password. This is separate from comparing device
 codes. Use `--no-sync` to skip pairing.
 Leave auto-sync, unattended unlock and linger to the human. The service
 user and host administrators can recover an unattended password. Linger

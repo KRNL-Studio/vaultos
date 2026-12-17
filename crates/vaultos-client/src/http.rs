@@ -2,10 +2,12 @@
 //! (`Connection: close`), JSON bodies, and buffers holding tokens or values zeroed when
 //! dropped. The daemon is the only server it talks to.
 
-use std::io::{Read, Write};
+use std::cell::Cell;
+use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Larger than any reply the daemon sends (listings, fingerprints).
@@ -29,6 +31,75 @@ fn header_ok(v: &str) -> bool {
     v.bytes().all(|b| (0x20..0x7f).contains(&b))
 }
 
+thread_local! {
+    static CANCEL: Cell<Option<&'static AtomicBool>> = const { Cell::new(None) };
+}
+
+/// Limit cancellation to requests on the interactive caller's thread. No
+/// worker keeps a copy of the session or its credentials after cancellation.
+pub fn interruptible<T>(flag: &'static AtomicBool, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<&'static AtomicBool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CANCEL.set(self.0);
+        }
+    }
+    let _reset = Reset(CANCEL.replace(Some(flag)));
+    run()
+}
+
+struct Connection {
+    socket: UnixStream,
+    cancel: Option<&'static AtomicBool>,
+    timeout: Duration,
+}
+
+impl Connection {
+    fn transfer(
+        &mut self,
+        mut perform: impl FnMut(&mut UnixStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let Some(cancel) = self.cancel else {
+            return perform(&mut self.socket);
+        };
+        let start = Instant::now();
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(io::Error::other("Request interrupted"));
+            }
+            match perform(&mut self.socket) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) && start.elapsed() < self.timeout =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for Connection {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.transfer(|s| s.read(out))
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.transfer(|s| s.write(input))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
 pub fn request(
     socket: &Path,
     method: &str,
@@ -43,13 +114,24 @@ pub fn request(
     {
         return Err(HttpError::Malformed);
     }
-    let mut stream = UnixStream::connect(socket).map_err(HttpError::Connect)?;
-    stream
-        .set_read_timeout(Some(timeout))
+    let cancel = CANCEL.get();
+    let slice = if cancel.is_some() {
+        timeout.min(Duration::from_millis(100))
+    } else {
+        timeout
+    };
+    let socket = UnixStream::connect(socket).map_err(HttpError::Connect)?;
+    socket
+        .set_read_timeout(Some(slice))
         .map_err(HttpError::Io)?;
-    stream
-        .set_write_timeout(Some(timeout))
+    socket
+        .set_write_timeout(Some(slice))
         .map_err(HttpError::Io)?;
+    let mut stream = Connection {
+        socket,
+        cancel,
+        timeout,
+    };
     let body = body.unwrap_or(&[]);
     let mut out = Zeroizing::new(Vec::with_capacity(512 + body.len()));
     out.extend_from_slice(
