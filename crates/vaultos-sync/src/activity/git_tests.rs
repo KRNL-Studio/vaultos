@@ -313,6 +313,47 @@ fn activity_failure_cannot_prevent_real_secret_delivery_in_either_direction() {
 }
 
 #[test]
+fn upgrading_an_existing_sync_identity_does_not_upload_old_activity() {
+    let root = tempfile::tempdir().expect("home");
+    let repo = root.path().join("sync");
+    let (mut store, sync, identity) = tests::device(root.path(), "owner", &repo, "Owner");
+    let mut old = store
+        .sync_keys()
+        .expect("read identity")
+        .expect("paired")
+        .open()
+        .as_object()
+        .expect("identity")
+        .clone();
+    old.remove("activityStart");
+    store
+        .set_sync_keys(vaultos_core::secret::SecretValue::new(Value::Object(old)))
+        .expect("pre-activity identity");
+    let mut owner = Peer {
+        store,
+        sync,
+        id: str_of(&identity, "id").into(),
+        code: str_of(&identity, "code").into(),
+    };
+    owner.audit("BEFORE_UPGRADE");
+    let baseline = owner.store.activity_head().expect("baseline");
+    owner.sync.push_local(&owner.store).expect("upgrade");
+    let head = owner.audit_head(&owner);
+    assert_eq!(head["head"]["origin"], json!(baseline));
+    assert_eq!(head["head"]["parts"], json!([]));
+    owner.audit("AFTER_UPGRADE");
+    owner.sync.push_local(&owner.store).expect("share");
+    let cipher = fs::read(owner.newest(&owner)).expect("segment");
+    let bytes = age::decrypt(&owner.age(), &cipher).expect("owner");
+    let signed: SignedBatch = serde_json::from_slice(&bytes).expect("batch");
+    assert!(signed.verify(owner.store.activity_key().expect("audit key")));
+    assert_eq!(signed.batch.previous, baseline);
+    assert_eq!(signed.batch.events.len(), 1);
+    assert_eq!(signed.batch.events[0].fields.keys, ["AFTER_UPGRADE"]);
+    assert_eq!(owner.page(&Query::default()).entries.len(), 2);
+}
+
+#[test]
 fn delivered_access_receipts_wait_for_the_next_heartbeat() {
     let root = tempfile::tempdir().expect("home");
     let (mut owner, _) = pair(root.path());

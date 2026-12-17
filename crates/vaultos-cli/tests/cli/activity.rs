@@ -161,7 +161,7 @@ fn activity_verify_reports_first_damage_even_outside_filters_and_never_repairs()
 }
 
 #[test]
-fn activity_follow_releases_the_lock_and_streams_only_new_matching_rows() {
+fn activity_follow_releases_the_lock_streams_matches_and_stops_on_damage() {
     let env = Env::with_vault();
     seed(&env);
     let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
@@ -169,6 +169,7 @@ fn activity_follow_releases_the_lock_and_streams_only_new_matching_rows() {
             "--password-stdin",
             "audit",
             "--follow",
+            "--verify",
             "--action",
             "reveal",
             "--json",
@@ -178,6 +179,7 @@ fn activity_follow_releases_the_lock_and_streams_only_new_matching_rows() {
         .env_remove("VAULTOS_SYNC_REPO")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     writeln!(child.stdin.take().unwrap(), "{PW}").unwrap();
@@ -199,8 +201,27 @@ fn activity_follow_releases_the_lock_and_streams_only_new_matching_rows() {
         .audit("reveal", "Example App/SECOND", "human")
         .unwrap();
     let next = receive.recv_timeout(Duration::from_secs(10));
-    let _ = child.kill();
-    let _ = child.wait();
+    // A non-matching, malformed suffix must still stop a verifying follower.
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.data.join(vaultos_core::audit::FILE))
+        .unwrap();
+    writeln!(log, "damaged {VALUE}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("follower did not stop after verification failed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stopped = child.wait_with_output().unwrap();
+    assert_eq!(stopped.status.code(), Some(2));
+    let status = String::from_utf8(stopped.stderr).unwrap();
+    assert!(status.contains("entry 7"));
+    assert!(!status.contains(VALUE));
+    assert!(receive.recv_timeout(Duration::from_secs(1)).is_err());
     assert_eq!(off.code, 0);
     let first: Value = serde_json::from_str(&first.expect("initial row")).unwrap();
     let second: Value = serde_json::from_str(&next.expect("new row")).unwrap();
