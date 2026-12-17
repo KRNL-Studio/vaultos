@@ -552,7 +552,7 @@ impl Sync {
         let _held = self.try_hold()?;
         let fetch_error = if self.git.is_repo() {
             self.commit_leftovers(store)?;
-            self.fetch().err().map(|e| e.message)
+            self.fetch_and_prepare(store).err().map(|e| e.message)
         } else {
             None
         };

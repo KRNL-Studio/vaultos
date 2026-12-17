@@ -119,7 +119,15 @@ impl State {
         if !self.discarded_changes.is_empty()
             && matches!(self.state.as_str(), "OK" | "SCHEDULED" | "DISABLED")
         {
-            "CONTROL_DISCARDED"
+            if self
+                .discarded_changes
+                .iter()
+                .any(|c| c["deliveredOnRemote"] == true)
+            {
+                "CONTROL_DELIVERED"
+            } else {
+                "CONTROL_DISCARDED"
+            }
         } else {
             &self.state
         }
@@ -212,7 +220,9 @@ impl AutoSync {
     pub fn status(&self) -> Value {
         let s = self.st();
         let state = s.reported_state();
-        let error = if state == "CONTROL_DISCARDED" {
+        let error = if state == "CONTROL_DELIVERED" {
+            Some("A canceled or discarded access change took effect and is pinned. Review access and undo or acknowledge it.")
+        } else if state == "CONTROL_DISCARDED" {
             Some("Access change discarded. Review access and retry or dismiss the change.")
         } else {
             s.error.as_deref()
@@ -575,8 +585,18 @@ impl AutoSync {
                 Ok(_) => sync.commit_leftovers(store),
             }
         })?;
-        sync.fetch()?;
-        let plan = shared.with_store(|store| sync.reload_and_pull(store, false))?;
+        sync.fetch_refs()?;
+        shared.with_store(|store| {
+            let r = sync.prepare_ff(store);
+            let _ = sync.flush_control_audit(store);
+            r
+        })?;
+        sync.merge_fetched()?;
+        let plan = shared.with_store(|store| {
+            let r = sync.reload_and_pull(store, false);
+            let _ = sync.flush_control_audit(store);
+            r
+        })?;
         if pull_only {
             // Never turn a forged nudge into a push or a notification loop.
             return Ok((plan, None, Vec::new()));

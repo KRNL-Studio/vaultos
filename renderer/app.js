@@ -2254,16 +2254,18 @@ async function renderSync() {
                 const name = device ? device.label + " (" + target + ")" : target;
                 const action = { remove: "Device removal", trust: "Device approval", role: "Role change", scope: "Project access change" }[change.kind] || "Access change";
                 const warning = el('<div class="warn-note risk"><p></p></div>');
-                warning.querySelector("p").textContent = change.cancelPending
-                    ? action + " for " + name + " is awaiting delivery of its signed cancellation. Sync and retry cancellation or dismissal."
-                    : action + " for " + name + " was discarded. Review access and retry the change, or dismiss to publish a signed abandonment.";
-                const dismiss = el('<button class="btn ghost sm">Dismiss notice</button>');
-                dismiss.onclick = () => busy(dismiss, "Dismissing…", async () => {
+                warning.querySelector("p").textContent = change.deliveredOnRemote
+                    ? action + " for " + name + " took effect on the remote and is pinned." + (change.undoCommand ? " Undo it with: " + change.undoCommand + "." : " Review access and undo it if unwanted.")
+                    : change.cancelPending
+                        ? action + " for " + name + " is awaiting delivery of its signed cancellation. Sync and retry cancellation or dismissal."
+                        : action + " for " + name + " was discarded. Review access and retry the change, or dismiss to publish a signed abandonment.";
+                const dismiss = el('<button class="btn ghost sm">' + (change.deliveredOnRemote ? "Acknowledge" : "Dismiss notice") + "</button>");
+                dismiss.onclick = () => busy(dismiss, change.deliveredOnRemote ? "Acknowledging…" : "Dismissing…", async () => {
                     const result = await human("syncDismiss", target);
                     if (result?.deliveredOnRemote) {
-                        throw new Error(result.error || "The discarded access change was already delivered on the remote. Pull, review access, and undo it with a normal removal or change if unwanted.");
+                        throw new Error(result.error || "The discarded access change took effect on the remote and is pinned. Review access and undo it if unwanted.");
                     }
-                    if (result?.dismissPending || result?.dismissed === false) {
+                    if (result?.seenOnRemote || result?.dismissPending || result?.dismissed === false) {
                         throw new Error(result.error || "Dismissal is pending remote delivery. Sync and retry.");
                     }
                     announce("Notice dismissed.");

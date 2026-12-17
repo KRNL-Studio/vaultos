@@ -3,11 +3,25 @@
 //! apply it (including any data writes and counters) in a detached checkout
 //! with its own index. A lost race never needs a rebase or a branch reset.
 //!
-//! Once a signed access entry has been prepared for pushing, abandoning it via
-//! cancel or dismiss publishes an owner-signed `Void` replacement at the same
-//! history position through the same pending-until-delivered path, and records
-//! the abandoned head in the authenticated index so neither this device nor any
-//! peer can accept the withheld entry later.
+//! Persisted state machine for any signed access entry `E = (head, previous)`
+//! prepared for pushing:
+//! - `Pending(E)`: awaiting delivery in `idx.transition`.
+//! - `Tracked(E)`: recorded in `idx.discarded_changes` with `heads: [E]` until
+//!   a verified pull or confirmed delivery pins either `E` itself or a
+//!   different entry in `E`'s position (`Void`, retry, or another owner's
+//!   change). Merely observing `E` or another entry on the remote never ends
+//!   tracking.
+//! - `PendingVoid(E)`: an owner-signed `Change::Void` staged with its
+//!   `VoidPlan` in one atomic index write, delivered via the same detached
+//!   worktree path. Losing a race clears only the `Void` transition while
+//!   keeping `Tracked(E)` intact.
+//! - Terminal 1 (`Abandoned`): a different entry at/past `previous` is pinned;
+//!   `E.head` moves atomically to bounded `idx.abandoned_heads` and any future
+//!   history containing it is refused.
+//! - Terminal 2 (`DeliveredPinned`): `E` itself is verified and pinned in
+//!   `idx.authority`; `E` moves to `delivered_on_remote: true` (naming its
+//!   normal undo command) and blocks new data pushes until undone or
+//!   acknowledged.
 
 use super::*;
 
@@ -29,9 +43,19 @@ pub(super) struct AbandonedHead {
     pub previous: String,
 }
 
+/// Records an in-flight pure fast-forward pull before verification succeeds,
+/// so if the remote later withdraws a rejected/unverified commit the next
+/// `pull` resets cleanly to `base` without manual Git intervention.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct UnverifiedPull {
+    pub base: String,
+    pub head: String,
+}
+
 /// The local receipt contains only the reviewed access decision. It never
 /// includes device keys, project names, ciphertext or record contents.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(super) enum AccessChange {
     Remove {
@@ -81,13 +105,32 @@ impl AccessChange {
             Self::Scope { tag, .. } => ("sync_scope", tag),
         }
     }
+
+    pub(super) fn undo_command(&self) -> String {
+        match self {
+            Self::Trust { id, .. } => format!("vaultos sync untrust {id}"),
+            Self::Role { id, role } => {
+                let opposite = match role {
+                    Role::Owner => "agent-server",
+                    Role::AgentServer => "owner",
+                };
+                format!("vaultos sync role {id} {opposite}")
+            }
+            Self::Scope { tag, .. } => {
+                format!("vaultos sync scope set tag:{tag} --devices ...")
+            }
+            Self::Remove { id } => {
+                format!(
+                    "device {id} was removed; enrol a new device with vaultos sync pair if needed"
+                )
+            }
+        }
+    }
 }
 
-/// A discarded or canceling access change tracked in the authenticated index.
-/// Prepared heads stay attached until a replacement (`Void`, retry, or another
-/// owner's authority entry) supersedes them or the withheld entry lands on the
-/// remote.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// A discarded, canceling, or delivered-and-pinned access change tracked in
+/// the authenticated index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Discarded {
     #[serde(flatten)]
@@ -96,6 +139,8 @@ pub(super) struct Discarded {
     pub heads: Vec<AbandonedHead>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub canceling: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered_on_remote: bool,
 }
 
 impl Discarded {
@@ -103,6 +148,10 @@ impl Discarded {
         let mut v = json!(self.change);
         if self.canceling {
             v["cancelPending"] = json!(true);
+        }
+        if self.delivered_on_remote {
+            v["deliveredOnRemote"] = json!(true);
+            v["undoCommand"] = json!(self.change.undo_command());
         }
         v
     }
@@ -136,16 +185,16 @@ pub(super) enum Outcome {
 pub(super) struct Pending {
     base: String,
     branch: String,
-    prepared: Option<Prepared>,
+    pub(super) prepared: Option<Prepared>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    superseded: bool,
+    pub(super) superseded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) void: Option<VoidPlan>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Prepared {
-    commit: String,
+pub(super) struct Prepared {
+    pub(super) commit: String,
     index_mac: String,
     wrote: Wrote,
 }
@@ -177,12 +226,36 @@ pub(super) enum Intent {
 }
 
 enum RemoteResolution {
-    Responded(Value),
+    SeenOnRemote(Value),
+    BehindRemote(Value),
     NeedsVoid(String),
 }
 
 fn diverged(message: impl Into<String>) -> SyncError {
     SyncError::new("GIT_HISTORY_DIVERGED", message)
+}
+
+pub(super) fn delivered_error(delivered: &[AccessChange]) -> SyncError {
+    let hint = delivered
+        .first()
+        .map(AccessChange::undo_command)
+        .unwrap_or_else(|| "review vaultos sync devices and scopes".into());
+    SyncError::new(
+        "CONTROL_DELIVERED",
+        format!(
+            "An earlier canceled or discarded access change took effect on the remote and is now pinned. Undo it with: {hint} (or acknowledge with vaultos sync cancel / vaultos sync dismiss)."
+        ),
+    )
+}
+
+pub(super) fn unacknowledged_delivery_error(idx: &Index) -> SyncError {
+    let delivered: Vec<AccessChange> = idx
+        .discarded_changes
+        .iter()
+        .filter(|d| d.delivered_on_remote)
+        .map(|d| d.change.clone())
+        .collect();
+    delivered_error(&delivered)
 }
 
 struct VoidStatus<'a> {
@@ -244,26 +317,54 @@ fn void_pending_json(status: VoidStatus<'_>, pending: bool, code: &str, error: &
     out
 }
 
+fn void_seen_on_remote_json(kind: VoidKind, target: &str, replacing: &[Discarded]) -> Value {
+    let mut out = void_pending_json(
+        VoidStatus {
+            kind,
+            target,
+            replacing,
+            remote_checked: true,
+            push: None,
+        },
+        false,
+        "CONTROL_SEEN_ON_REMOTE",
+        "The prepared access change appeared on the remote before its abandonment could be delivered. Run vaultos sync pull to verify and pin the remote state, then undo it if it took effect or retry if it disappeared.",
+    );
+    out["seenOnRemote"] = json!(true);
+    out
+}
+
 fn void_delivered_json(kind: VoidKind, target: &str, delivered: &[AccessChange]) -> Value {
+    let undo = delivered
+        .first()
+        .map(AccessChange::undo_command)
+        .unwrap_or_default();
+    let message = format!(
+        "The access change was already delivered to the remote and is pinned. Undo it with: {undo}"
+    );
     match kind {
         VoidKind::Cancel => json!({
             "canceled": false,
             "cancelPending": false,
             "delivered": true,
             "deliveredOnRemote": true,
+            "pinned": true,
+            "undoCommand": undo,
             "change": delivered.first(),
             "remoteChecked": true,
-            "error": "The pending access change was already delivered to the remote. Pull, review access, and undo it with a normal removal or change if unwanted.",
+            "error": message,
         }),
         VoidKind::Dismiss => json!({
             "dismissed": false,
             "dismissPending": false,
             "delivered": true,
             "deliveredOnRemote": true,
+            "pinned": true,
+            "undoCommand": undo,
             "target": target,
             "changes": delivered,
             "remoteChecked": true,
-            "error": "The discarded access change was already delivered to the remote. Pull, review access, and undo it with a normal removal or change if unwanted.",
+            "error": message,
         }),
     }
 }
@@ -274,6 +375,10 @@ impl Index {
             .as_ref()
             .and_then(|t| t.control.as_ref())
             .is_some_and(|p| !p.superseded)
+    }
+
+    pub(super) fn has_unacknowledged_delivery(&self) -> bool {
+        self.discarded_changes.iter().any(|d| d.delivered_on_remote)
     }
 
     pub(super) fn clear_discard_removal(&mut self, id: &str, auth: &Authority) -> Result<()> {
@@ -318,42 +423,63 @@ impl Index {
         Ok(())
     }
 
-    fn record_discard(
+    pub(super) fn record_discard(
         &mut self,
         change: AccessChange,
         heads: Vec<AbandonedHead>,
         canceling: bool,
         audit: bool,
     ) -> Result<()> {
-        if let Some(existing) = self
-            .discarded_changes
-            .iter_mut()
-            .find(|d| d.change.key() == change.key())
-        {
-            existing.change = change.clone();
-            existing.canceling |= canceling;
-            for h in heads {
-                if !existing.heads.iter().any(|old| old.head == h.head) {
-                    if existing.heads.len() >= MAX_ABANDONED_HEADS {
-                        return Err(scope_error(
-                            "Too many discarded access changes pending for this target",
-                        ));
-                    }
-                    existing.heads.push(h);
+        if heads.is_empty() {
+            if let Some(existing) = self
+                .discarded_changes
+                .iter_mut()
+                .find(|d| !d.delivered_on_remote && d.change == change && d.heads.is_empty())
+            {
+                existing.canceling |= canceling;
+            } else {
+                if self.discarded_changes.len() >= MAX_ABANDONED_HEADS {
+                    return Err(scope_error(
+                        "Too many discarded access changes pending in sync index",
+                    ));
                 }
+                self.discarded_changes.push(Discarded {
+                    change: change.clone(),
+                    heads: Vec::new(),
+                    canceling,
+                    delivered_on_remote: false,
+                });
             }
         } else {
-            let mut unique = Vec::new();
+            // Track one independent persisted state-machine entry per prepared
+            // signed head so two entries for the same target (or a new entry
+            // after a pinned delivery) can never overwrite or swallow each other.
+            let mut seen = BTreeSet::new();
             for h in heads {
-                if !unique.iter().any(|old: &AbandonedHead| old.head == h.head) {
-                    unique.push(h);
+                if !seen.insert(h.head.clone()) {
+                    continue;
+                }
+                if self.abandoned_heads.iter().any(|a| a.head == h.head) {
+                    continue;
+                }
+                if let Some(existing) = self.discarded_changes.iter_mut().find(|d| {
+                    !d.delivered_on_remote && d.heads.iter().any(|old| old.head == h.head)
+                }) {
+                    existing.canceling |= canceling;
+                } else {
+                    if self.discarded_changes.len() >= MAX_ABANDONED_HEADS {
+                        return Err(scope_error(
+                            "Too many discarded access changes pending in sync index",
+                        ));
+                    }
+                    self.discarded_changes.push(Discarded {
+                        change: change.clone(),
+                        heads: vec![h],
+                        canceling,
+                        delivered_on_remote: false,
+                    });
                 }
             }
-            self.discarded_changes.push(Discarded {
-                change: change.clone(),
-                heads: unique,
-                canceling,
-            });
         }
         if audit {
             self.control_audit.push(Outcome::Discarded { change });
@@ -361,10 +487,10 @@ impl Index {
         Ok(())
     }
 
-    /// Any discarded head whose parent is now strictly behind `auth` (and which
-    /// did not itself land in `auth`) is cryptographically forked; promote it
-    /// into `abandoned_heads` while keeping the visible discard notice until
-    /// retried or dismissed.
+    /// Any tracked head whose parent is now strictly behind the verified and
+    /// pinned `auth` (and which did not itself land in `auth`) is
+    /// cryptographically forked; promote it into `abandoned_heads` while
+    /// keeping the visible notice until retried or dismissed/canceled.
     pub(super) fn promote_superseded_discards(&mut self, auth: &Authority) -> Result<()> {
         let mut to_abandon = Vec::new();
         for d in &mut self.discarded_changes {
@@ -387,16 +513,35 @@ impl Index {
         Ok(())
     }
 
-    /// Refuse to silently accept a pulled history that contains a discarded or
-    /// canceling prepared change before its replacement was delivered.
-    pub(super) fn check_withheld_delivered(&self, auth: &Authority) -> Result<()> {
-        for d in &self.discarded_changes {
+    /// Called only in the atomic index write of a fully verified pull that pins
+    /// `auth`. Any tracked head that landed in `auth` is now permanently pinned
+    /// in `idx.authority`; stop tracking that head, record its delivery audit,
+    /// and leave a visible `delivered_on_remote` notice naming its undo command.
+    pub(super) fn mark_delivered_discards(&mut self, auth: &Authority) -> Vec<AccessChange> {
+        let mut delivered = Vec::new();
+        for d in &mut self.discarded_changes {
             if d.heads.iter().any(|h| auth.contains_head(&h.head)) {
-                return Err(SyncError::new(
-                    "CONTROL_DELIVERED",
-                    "An abandoned or discarded access change appeared on the remote. Run vaultos sync cancel or vaultos sync dismiss to acknowledge delivery, then review access and undo it with a normal removal or change if unwanted.",
-                ));
+                d.heads.clear();
+                d.delivered_on_remote = true;
+                self.control_audit.push(Outcome::Delivered {
+                    change: d.change.clone(),
+                });
+                delivered.push(d.change.clone());
             }
+        }
+        delivered
+    }
+
+    /// Read-only check used when `remember == false` (such as `commit_leftovers`).
+    pub(super) fn check_withheld_delivered(&self, auth: &Authority) -> Result<()> {
+        let matched: Vec<AccessChange> = self
+            .discarded_changes
+            .iter()
+            .filter(|d| d.heads.iter().any(|h| auth.contains_head(&h.head)))
+            .map(|d| d.change.clone())
+            .collect();
+        if !matched.is_empty() {
+            return Err(delivered_error(&matched));
         }
         if let Some(plan) = self
             .transition
@@ -404,13 +549,14 @@ impl Index {
             .and_then(|t| t.control.as_ref())
             .and_then(|p| p.void.as_ref())
         {
-            for d in &plan.replacing {
-                if d.heads.iter().any(|h| auth.contains_head(&h.head)) {
-                    return Err(SyncError::new(
-                        "CONTROL_DELIVERED",
-                        "The access change you were canceling or dismissing appeared on the remote. Run vaultos sync cancel or vaultos sync dismiss to acknowledge delivery, then undo it with a normal removal or change if unwanted.",
-                    ));
-                }
+            let void_matched: Vec<AccessChange> = plan
+                .replacing
+                .iter()
+                .filter(|d| d.heads.iter().any(|h| auth.contains_head(&h.head)))
+                .map(|d| d.change.clone())
+                .collect();
+            if !void_matched.is_empty() {
+                return Err(delivered_error(&void_matched));
             }
         }
         Ok(())
@@ -519,6 +665,103 @@ impl Delivery {
 }
 
 impl Sync {
+    /// Fetch remote refs once, run local `prepare_ff`, and merge the exact
+    /// fetched tracking ref with no second network fetch in between.
+    pub(super) fn fetch_and_prepare(&self, store: &Store) -> Result<bool> {
+        if !self.git.is_repo() {
+            return Ok(false);
+        }
+        let before = self.git.head();
+        self.fetch_refs()?;
+        self.prepare_ff(store)?;
+        let merged = self.merge_fetched()?;
+        Ok(merged || self.git.head() != before)
+    }
+
+    /// Purely local recovery after `git.fetch()`: if an earlier fast-forward
+    /// pull landed on an unverified commit that failed verification and the
+    /// remote later withdrew it in favor of a commit descending from the
+    /// verified base, reset back to that base cleanly.
+    pub(super) fn rewind_unverified_pull(&self, store: &Store) -> Result<()> {
+        if !self.git.is_repo() {
+            return Ok(());
+        }
+        let Ok(keys) = self.keys(store) else {
+            return Ok(());
+        };
+        let mut idx = self.read_index(&keys)?;
+        let Some(unv) = idx.unverified_pull.clone() else {
+            return Ok(());
+        };
+        let clean = self.unsent().is_some_and(|paths| paths.is_empty());
+        let local_head = self.git.head();
+        let remote_head = self.git.remote_head();
+        let mut changed = false;
+        if local_head.as_deref() == Some(unv.head.as_str()) && unv.head != unv.base {
+            if clean
+                && remote_head.as_deref() != Some(unv.head.as_str())
+                && remote_head
+                    .as_deref()
+                    .is_some_and(|r| self.git.contains(r, &unv.base) == Ok(true))
+            {
+                self.git.reset_hard(&unv.base).map_err(diverged)?;
+                idx.unverified_pull = None;
+                changed = true;
+            }
+        } else {
+            idx.unverified_pull = None;
+            changed = true;
+        }
+        if changed {
+            self.write_index(&keys, &mut idx)?;
+        }
+        Ok(())
+    }
+
+    /// Purely local pre-fast-forward hook (call after `git.fetch()`). Rewinds
+    /// any withdrawn unverified pull, reconciles any pending control transition
+    /// against the fetched remote before moving `HEAD`, and persists the
+    /// upcoming pure fast-forward base before `git merge --ff-only` runs so
+    /// even a crash mid-pull remains recoverable.
+    pub fn prepare_ff(&self, store: &Store) -> Result<()> {
+        if !self.git.is_repo() {
+            return Ok(());
+        }
+        let Ok(keys) = self.keys(store) else {
+            return Ok(());
+        };
+        self.rewind_unverified_pull(store)?;
+        let mut idx = self.reconcile_control(&keys, Intent::Observe)?;
+        let clean = self.unsent().is_some_and(|paths| paths.is_empty());
+        let local_head = self.git.head();
+        let remote_head = self.git.remote_head();
+        if clean {
+            if let (Some(local_head), Some(remote_head)) = (local_head, remote_head) {
+                if local_head != remote_head
+                    && self
+                        .git
+                        .divergence()
+                        .is_ok_and(|d| d.ahead == 0 && d.behind > 0)
+                {
+                    let base = idx
+                        .unverified_pull
+                        .as_ref()
+                        .filter(|u| u.head == local_head)
+                        .map_or(local_head, |u| u.base.clone());
+                    let next = UnverifiedPull {
+                        base,
+                        head: remote_head,
+                    };
+                    if idx.unverified_pull.as_ref() != Some(&next) {
+                        idx.unverified_pull = Some(next);
+                        self.write_index(&keys, &mut idx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The Git worker has no vault keys. It atomically records the outcome
     /// with the pins, then the next unlocked local step signs the audit entry.
     /// Call with the sync lock held, including after a failed push.
@@ -557,49 +800,29 @@ impl Sync {
             .collect())
     }
 
-    /// Inspect the already-fetched remote device history against a set of
-    /// discarded/canceling entries to decide whether any withheld head already
-    /// took effect, all heads are already forked by a newer authority entry, or
-    /// a `Void` replacement must be published at the current remote head.
+    /// Inspect the already-fetched remote device history against tracked
+    /// entries. Never drops tracking or declares completion based on an
+    /// unpinned remote observation alone: only a verified pull or confirmed
+    /// delivery can pin either the entry itself or its replacement.
     fn resolve_remote_for_void(
         &self,
-        store: &mut Store,
         keys: &Keys,
-        idx: &mut Index,
+        idx: &Index,
         kind: VoidKind,
         target: &str,
         replacing: &[Discarded],
     ) -> Result<RemoteResolution> {
         let remote_auth = self.read_remote_history()?;
         remote_auth.verify_pin(keys, idx)?;
-        let mut delivered = Vec::new();
-        let mut live_head = None;
-        for d in replacing {
-            if d.heads.iter().any(|h| remote_auth.contains_head(&h.head)) {
-                delivered.push(d.change.clone());
-            }
-        }
-        if !delivered.is_empty() {
-            for d in replacing {
-                for h in &d.heads {
-                    if !remote_auth.contains_head(&h.head)
-                        && remote_auth.contains_head(&h.previous)
-                        && remote_auth.head() != h.previous
-                    {
-                        idx.record_abandoned_head(h.clone(), Some(&remote_auth))?;
-                    }
-                }
-                idx.discarded_changes
-                    .retain(|old| old.change.key() != d.change.key());
-            }
-            for change in &delivered {
-                store.audit(change.key().0, &json!(change).to_string(), "human")?;
-            }
-            self.write_index(keys, idx)?;
-            return Ok(RemoteResolution::Responded(void_delivered_json(
-                kind, target, &delivered,
+        if replacing
+            .iter()
+            .any(|d| d.heads.iter().any(|h| remote_auth.contains_head(&h.head)))
+        {
+            return Ok(RemoteResolution::SeenOnRemote(void_seen_on_remote_json(
+                kind, target, replacing,
             )));
         }
+        let mut live_head = None;
         for d in replacing {
             for h in &d.heads {
                 if !remote_auth.contains_head(&h.previous) {
@@ -616,32 +839,18 @@ impl Sync {
         if let Some(head) = live_head {
             return Ok(RemoteResolution::NeedsVoid(head));
         }
-        // Every head is already forked by a newer authority entry on the remote.
-        for d in replacing {
-            for h in &d.heads {
-                idx.record_abandoned_head(h.clone(), Some(&remote_auth))?;
-            }
-            idx.discarded_changes
-                .retain(|old| old.change.key() != d.change.key());
-        }
-        match kind {
-            VoidKind::Cancel => {
-                for d in replacing {
-                    store.audit("sync_cancel", &json!(d.change).to_string(), "human")?;
-                }
-            }
-            VoidKind::Dismiss => {
-                store.audit("sync_dismiss", target, "human")?;
-            }
-        }
-        self.write_index(keys, idx)?;
-        Ok(RemoteResolution::Responded(void_done_json(VoidStatus {
-            kind,
-            target,
-            replacing,
-            remote_checked: true,
-            push: None,
-        })))
+        Ok(RemoteResolution::BehindRemote(void_pending_json(
+            VoidStatus {
+                kind,
+                target,
+                replacing,
+                remote_checked: true,
+                push: None,
+            },
+            false,
+            "BEHIND_REMOTE",
+            "The remote device history advanced. Run vaultos sync pull to verify and pin the new state, then run this command again.",
+        )))
     }
 
     fn deliver_pending_void(
@@ -659,16 +868,15 @@ impl Sync {
             Ok(p) => p,
             Err(e) if e.code == "REMOTE_CHANGED" => {
                 self.flush_control_audit(store)?;
-                let mut idx = self.read_index(keys)?;
+                let idx = self.read_index(keys)?;
                 return match self.resolve_remote_for_void(
-                    store,
                     keys,
-                    &mut idx,
+                    &idx,
                     plan.kind,
                     &plan.target,
                     &plan.replacing,
                 )? {
-                    RemoteResolution::Responded(v) => Ok(v),
+                    RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => Ok(v),
                     RemoteResolution::NeedsVoid(_) => Ok(void_pending_json(
                         VoidStatus {
                             kind: plan.kind,
@@ -711,16 +919,15 @@ impl Sync {
             }));
         }
         if push["code"] == "REMOTE_CHANGED" {
-            let mut idx = self.read_index(keys)?;
+            let idx = self.read_index(keys)?;
             return match self.resolve_remote_for_void(
-                store,
                 keys,
-                &mut idx,
+                &idx,
                 plan.kind,
                 &plan.target,
                 &plan.replacing,
             )? {
-                RemoteResolution::Responded(v) => Ok(v),
+                RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => Ok(v),
                 RemoteResolution::NeedsVoid(_) => Ok(void_pending_json(
                     VoidStatus {
                         kind: plan.kind,
@@ -751,43 +958,55 @@ impl Sync {
         ))
     }
 
-    fn start_and_deliver_void(
-        &self,
-        store: &mut Store,
-        keys: &Keys,
-        kind: VoidKind,
-        target: String,
-        replacing: Vec<Discarded>,
-        live_head: String,
-    ) -> Result<Value> {
+    fn void_checkout_block(&self) -> Option<(&'static str, &'static str)> {
         let local_head = self.git.head();
         let remote_head = self.git.remote_head();
         if local_head.is_none() || local_head != remote_head {
-            return Ok(void_pending_json(
-                VoidStatus {
-                    kind,
-                    target: &target,
-                    replacing: &replacing,
-                    remote_checked: true,
-                    push: None,
-                },
-                false,
+            if self
+                .git
+                .divergence()
+                .is_ok_and(|d| d.ahead > 0 && d.behind == 0)
+            {
+                return Some((
+                    "UNPUSHED_COMMITS",
+                    "Push local sync commits with vaultos sync push, then run this command again so VaultOS can publish the signed abandonment.",
+                ));
+            }
+            return Some((
                 "BEHIND_REMOTE",
                 "The remote has newer commits. Pull the latest sync state, then run this command again so VaultOS can publish the signed abandonment.",
             ));
         }
         if !self.unsent().is_some_and(|paths| paths.is_empty()) {
+            return Some((
+                "LOCAL_SYNC_REPO_DIRTY",
+                "Commit or push local sync changes before canceling or dismissing so VaultOS can publish the signed abandonment.",
+            ));
+        }
+        None
+    }
+
+    fn start_and_deliver_void(
+        &self,
+        store: &mut Store,
+        keys: &Keys,
+        plan: VoidPlan,
+        live_head: String,
+        replace_pending: Option<(AccessChange, Vec<AbandonedHead>)>,
+        old_stage: Option<(&Transition, &Path)>,
+    ) -> Result<Value> {
+        if let Some((code, msg)) = self.void_checkout_block() {
             return Ok(void_pending_json(
                 VoidStatus {
-                    kind,
-                    target: &target,
-                    replacing: &replacing,
+                    kind: plan.kind,
+                    target: &plan.target,
+                    replacing: &plan.replacing,
                     remote_checked: true,
                     push: None,
                 },
                 false,
-                "LOCAL_SYNC_REPO_DIRTY",
-                "Commit or push local sync changes before canceling or dismissing so VaultOS can publish the signed abandonment.",
+                code,
+                msg,
             ));
         }
         let mut checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
@@ -802,26 +1021,26 @@ impl Sync {
                 abandoned: live_head,
             },
         )?;
-        self.stage_control(keys, &checked, BTreeMap::new())?;
-        let plan = VoidPlan {
-            kind,
-            target,
-            replacing,
-        };
-        let mut idx = self.read_index(keys)?;
-        idx.transition
-            .as_mut()
-            .and_then(|t| t.control.as_mut())
-            .expect("pending void")
-            .void = Some(plan.clone());
-        self.write_index(keys, &mut idx)?;
+        // One atomic index write stores both the Void transition and its VoidPlan
+        // (and, for cancel, transitions the previous pending control to tracked).
+        self.stage_control_with_void(
+            keys,
+            &checked,
+            BTreeMap::new(),
+            Some(plan.clone()),
+            replace_pending,
+        )?;
+        if let Some((old_t, old_dir)) = old_stage {
+            old_t.clear_rotation(self);
+            let _ = self.remove_stage(old_dir);
+        }
         self.deliver_pending_void(store, keys, &plan, true)
     }
 
     /// Acknowledge discarded access changes for a device id or project tag.
-    /// If any discarded change was prepared for pushing and is still live at
-    /// the remote's device history head, publish an owner-signed `Void`
-    /// replacement first and keep the notice visible until delivered.
+    /// If any discarded change was prepared for pushing and has not yet been
+    /// superseded by a pinned replacement, publish an owner-signed `Void`
+    /// replacement and keep the notice visible until delivered and pinned.
     pub fn dismiss_discard(&self, store: &mut Store, target: &str) -> Result<Value> {
         let _held = self.try_hold()?;
         let target = target.strip_prefix("tag:").unwrap_or(target);
@@ -833,20 +1052,27 @@ impl Sync {
             .as_ref()
             .and_then(|t| t.control.as_ref())
             .and_then(|p| p.void.as_ref())
-            .filter(|plan| plan.kind == VoidKind::Dismiss && plan.target == target)
             .cloned()
         {
-            let fetched = self.git.fetch();
-            if !fetched.ok {
-                return Err(SyncError::new(
-                    "REMOTE_UNREACHABLE",
-                    format!(
-                        "Cannot dismiss a prepared discarded change while the remote is unreachable: {}. Reconnect and run vaultos sync dismiss again.",
-                        fetched.error
-                    ),
+            if plan.kind == VoidKind::Dismiss && plan.target == target {
+                let fetched = self.git.fetch();
+                if !fetched.ok {
+                    return Err(SyncError::new(
+                        "REMOTE_UNREACHABLE",
+                        format!(
+                            "Cannot dismiss a prepared discarded change while the remote is unreachable: {}. Reconnect and run vaultos sync dismiss again.",
+                            fetched.error
+                        ),
+                    ));
+                }
+                self.rewind_unverified_pull(store)?;
+                return self.deliver_pending_void(store, &keys, &plan, true);
+            }
+            if plan.kind == VoidKind::Cancel {
+                return Err(scope_error(
+                    "A cancellation replacement is already pending delivery. Run vaultos sync push or vaultos sync cancel to finish it",
                 ));
             }
-            return self.deliver_pending_void(store, &keys, &plan, true);
         }
         let matching: Vec<Discarded> = idx
             .discarded_changes
@@ -859,11 +1085,50 @@ impl Sync {
                 "No discarded change for that device id or project tag",
             ));
         }
+        let superseded_stage = match idx.transition.as_ref() {
+            Some(t) if t.control.as_ref().is_some_and(|p| p.superseded) => {
+                let dir = self.stage_dir(t)?;
+                self.check_stage_dir(&dir)?;
+                Some((t.clone(), dir))
+            }
+            _ => None,
+        };
+        let pinned_delivered: Vec<AccessChange> = matching
+            .iter()
+            .filter(|d| d.delivered_on_remote)
+            .map(|d| d.change.clone())
+            .collect();
+        if !pinned_delivered.is_empty() {
+            let retired = superseded_stage
+                .is_some()
+                .then(|| idx.transition.take())
+                .flatten();
+            idx.discarded_changes
+                .retain(|c| !(c.change.key().1 == target && c.delivered_on_remote));
+            self.write_index(&keys, &mut idx)?;
+            if let (Some(old_t), Some((_, old_dir))) = (retired, superseded_stage) {
+                old_t.clear_rotation(self);
+                let _ = self.remove_stage(&old_dir);
+            }
+            return Ok(void_delivered_json(
+                VoidKind::Dismiss,
+                target,
+                &pinned_delivered,
+            ));
+        }
         let has_heads = matching.iter().any(|d| !d.heads.is_empty());
         if !self.git.is_repo() || !has_heads {
+            let retired = superseded_stage
+                .is_some()
+                .then(|| idx.transition.take())
+                .flatten();
             idx.discarded_changes.retain(|c| c.change.key().1 != target);
             store.audit("sync_dismiss", target, "human")?;
             self.write_index(&keys, &mut idx)?;
+            if let (Some(old_t), Some((_, old_dir))) = (retired, superseded_stage) {
+                old_t.clear_rotation(self);
+                let _ = self.remove_stage(&old_dir);
+            }
             return Ok(void_done_json(VoidStatus {
                 kind: VoidKind::Dismiss,
                 target,
@@ -872,7 +1137,7 @@ impl Sync {
                 push: None,
             }));
         }
-        if idx.transition.is_some() {
+        if idx.transition.is_some() && superseded_stage.is_none() {
             return Err(scope_error(
                 "Finish or cancel the pending access change before dismissing this discarded change",
             ));
@@ -887,22 +1152,23 @@ impl Sync {
                 ),
             ));
         }
-        match self.resolve_remote_for_void(
-            store,
-            &keys,
-            &mut idx,
-            VoidKind::Dismiss,
-            target,
-            &matching,
-        )? {
-            RemoteResolution::Responded(v) => Ok(v),
+        self.rewind_unverified_pull(store)?;
+        let idx = self.read_index(&keys)?;
+        match self.resolve_remote_for_void(&keys, &idx, VoidKind::Dismiss, target, &matching)? {
+            RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => Ok(v),
             RemoteResolution::NeedsVoid(live_head) => self.start_and_deliver_void(
                 store,
                 &keys,
-                VoidKind::Dismiss,
-                target.to_owned(),
-                matching,
+                VoidPlan {
+                    kind: VoidKind::Dismiss,
+                    target: target.to_owned(),
+                    replacing: matching,
+                },
                 live_head,
+                None,
+                superseded_stage
+                    .as_ref()
+                    .map(|(old_t, old_dir)| (old_t, old_dir.as_path())),
             ),
         }
     }
@@ -927,6 +1193,21 @@ impl Sync {
                 return Err(scope_error("No pending access change to cancel"));
             }
             let target = canceling[0].change.key().1.to_owned();
+            let pinned_delivered: Vec<AccessChange> = canceling
+                .iter()
+                .filter(|d| d.delivered_on_remote)
+                .map(|d| d.change.clone())
+                .collect();
+            if !pinned_delivered.is_empty() {
+                idx.discarded_changes
+                    .retain(|d| !(d.canceling && d.delivered_on_remote));
+                self.write_index(&keys, &mut idx)?;
+                return Ok(void_delivered_json(
+                    VoidKind::Cancel,
+                    &target,
+                    &pinned_delivered,
+                ));
+            }
             let has_heads = canceling.iter().any(|d| !d.heads.is_empty());
             if !self.git.is_repo() || !has_heads {
                 idx.discarded_changes.retain(|d| !d.canceling);
@@ -952,22 +1233,27 @@ impl Sync {
                     ),
                 ));
             }
+            self.rewind_unverified_pull(store)?;
+            let idx = self.read_index(&keys)?;
             return match self.resolve_remote_for_void(
-                store,
                 &keys,
-                &mut idx,
+                &idx,
                 VoidKind::Cancel,
                 &target,
                 &canceling,
             )? {
-                RemoteResolution::Responded(v) => Ok(v),
+                RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => Ok(v),
                 RemoteResolution::NeedsVoid(live_head) => self.start_and_deliver_void(
                     store,
                     &keys,
-                    VoidKind::Cancel,
-                    target,
-                    canceling,
+                    VoidPlan {
+                        kind: VoidKind::Cancel,
+                        target,
+                        replacing: canceling,
+                    },
                     live_head,
+                    None,
+                    None,
                 ),
             };
         }
@@ -994,6 +1280,7 @@ impl Sync {
                     ),
                 ));
             }
+            self.rewind_unverified_pull(store)?;
             return self.deliver_pending_void(store, &keys, &plan, true);
         }
 
@@ -1002,8 +1289,153 @@ impl Sync {
         let dir = self.stage_dir(t)?;
         self.check_stage_dir(&dir)?;
 
+        if pending.superseded {
+            let target = change.key().1.to_owned();
+            let prepared_head = pending.prepared.as_ref().map(|_| AbandonedHead {
+                head: staged_auth.head().to_owned(),
+                previous: staged_auth.previous_head().to_owned(),
+            });
+            let tracked = match &prepared_head {
+                Some(h) => idx
+                    .discarded_changes
+                    .iter()
+                    .find(|d| d.heads.iter().any(|old| old.head == h.head))
+                    .or_else(|| {
+                        idx.discarded_changes
+                            .iter()
+                            .find(|d| d.change == change && d.heads.is_empty())
+                    })
+                    .cloned(),
+                None => idx
+                    .discarded_changes
+                    .iter()
+                    .find(|d| d.change == change && d.heads.is_empty())
+                    .cloned(),
+            };
+            let mut entry = if let Some(found) = tracked {
+                found
+            } else if let Some(h) = prepared_head.filter(|h| {
+                !idx.abandoned_heads.iter().any(|a| a.head == h.head)
+                    && idx.authority.as_deref() != Some(h.head.as_str())
+            }) {
+                Discarded {
+                    change: change.clone(),
+                    heads: vec![h],
+                    canceling: true,
+                    delivered_on_remote: false,
+                }
+            } else {
+                let old_t = idx.transition.take().expect("pending control");
+                self.write_index(&keys, &mut idx)?;
+                old_t.clear_rotation(self);
+                self.remove_stage(&dir)?;
+                return Ok(json!({
+                    "canceled": true,
+                    "cancelPending": false,
+                    "delivered": true,
+                    "change": change,
+                    "remoteChecked": false,
+                }));
+            };
+            if entry.delivered_on_remote {
+                let old_t = idx.transition.take().expect("pending control");
+                idx.discarded_changes.retain(|d| d != &entry);
+                self.write_index(&keys, &mut idx)?;
+                old_t.clear_rotation(self);
+                self.remove_stage(&dir)?;
+                return Ok(void_delivered_json(
+                    VoidKind::Cancel,
+                    &target,
+                    std::slice::from_ref(&entry.change),
+                ));
+            }
+            if !self.git.is_repo() || entry.heads.is_empty() {
+                let old_t = idx.transition.take().expect("pending control");
+                idx.discarded_changes.retain(|d| d != &entry);
+                store.audit("sync_cancel", &json!(entry.change).to_string(), "human")?;
+                self.write_index(&keys, &mut idx)?;
+                old_t.clear_rotation(self);
+                self.remove_stage(&dir)?;
+                return Ok(void_done_json(VoidStatus {
+                    kind: VoidKind::Cancel,
+                    target: &target,
+                    replacing: std::slice::from_ref(&entry),
+                    remote_checked: false,
+                    push: None,
+                }));
+            }
+            let fetched = self.git.fetch();
+            if !fetched.ok {
+                return Err(SyncError::new(
+                    "REMOTE_UNREACHABLE",
+                    format!(
+                        "Cannot cancel a prepared access change while the remote is unreachable: {}. Reconnect and run vaultos sync cancel again.",
+                        fetched.error
+                    ),
+                ));
+            }
+            self.rewind_unverified_pull(store)?;
+            let mut idx = self.read_index(&keys)?;
+            entry.canceling = true;
+            let heads = entry.heads.clone();
+            let replacing = vec![entry];
+            return match self.resolve_remote_for_void(
+                &keys,
+                &idx,
+                VoidKind::Cancel,
+                &target,
+                &replacing,
+            )? {
+                RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => {
+                    let old_t = idx.transition.take().expect("pending control");
+                    idx.record_discard(change, heads, true, false)?;
+                    self.write_index(&keys, &mut idx)?;
+                    old_t.clear_rotation(self);
+                    self.remove_stage(&dir)?;
+                    Ok(v)
+                }
+                RemoteResolution::NeedsVoid(live_head) => {
+                    if let Some((code, msg)) = self.void_checkout_block() {
+                        let old_t = idx.transition.take().expect("pending control");
+                        idx.record_discard(change, heads, true, false)?;
+                        self.write_index(&keys, &mut idx)?;
+                        old_t.clear_rotation(self);
+                        self.remove_stage(&dir)?;
+                        return Ok(void_pending_json(
+                            VoidStatus {
+                                kind: VoidKind::Cancel,
+                                target: &target,
+                                replacing: &replacing,
+                                remote_checked: true,
+                                push: None,
+                            },
+                            false,
+                            code,
+                            msg,
+                        ));
+                    }
+                    let old_t = idx.transition.clone().expect("pending control");
+                    self.start_and_deliver_void(
+                        store,
+                        &keys,
+                        VoidPlan {
+                            kind: VoidKind::Cancel,
+                            target,
+                            replacing,
+                        },
+                        live_head,
+                        Some((change, heads)),
+                        Some((&old_t, &dir)),
+                    )
+                }
+            };
+        }
+
         if !self.git.is_repo() || pending.prepared.is_none() {
             let t = idx.transition.take().expect("pending control");
+            idx.discarded_changes.retain(|old| {
+                !(old.change == change && old.heads.is_empty() && !old.delivered_on_remote)
+            });
             store.audit("sync_cancel", &json!(change).to_string(), "human")?;
             self.write_index(&keys, &mut idx)?;
             t.clear_rotation(self);
@@ -1017,7 +1449,8 @@ impl Sync {
             }));
         }
 
-        let prepared = pending.prepared.as_ref().expect("prepared");
+        let prepared = pending.prepared.as_ref().expect("prepared").clone();
+        let pending_base = pending.base.clone();
         let fetched = self.git.fetch();
         if !fetched.ok {
             return Err(SyncError::new(
@@ -1028,10 +1461,12 @@ impl Sync {
                 ),
             ));
         }
-        if !pending.superseded
-            && matches!(
+        self.rewind_unverified_pull(store)?;
+        let mut idx = self.read_index(&keys)?;
+        if self.git.head().as_deref() == Some(prepared.commit.as_str())
+            || matches!(
                 self.git
-                    .control_state(&pending.base, Some(&prepared.commit)),
+                    .control_state(&pending_base, Some(&prepared.commit)),
                 Ok(git::ControlState::Delivered(_))
             )
         {
@@ -1049,74 +1484,68 @@ impl Sync {
             head: staged_auth.head().to_owned(),
             previous: staged_auth.previous_head().to_owned(),
         };
-        let remote_auth = self.read_remote_history()?;
-        remote_auth.verify_pin(&keys, &idx)?;
-        if remote_auth.contains_head(&head.head) {
-            let t = idx.transition.take().expect("pending control");
-            idx.discarded_changes
-                .retain(|old| old.change.key() != change.key());
-            store.audit(change.key().0, &json!(change).to_string(), "human")?;
-            self.write_index(&keys, &mut idx)?;
-            t.clear_rotation(self);
-            self.remove_stage(&dir)?;
-            return Ok(void_delivered_json(
-                VoidKind::Cancel,
-                change.key().1,
-                std::slice::from_ref(&change),
-            ));
-        }
-        if !remote_auth.contains_head(&head.previous) {
-            return Err(SyncError::new(
-                "SIGNATURE_INVALID",
-                "ROLLBACK or fork of the signed device history",
-            ));
-        }
-        if remote_auth.head() != head.previous {
-            let t = idx.transition.take().expect("pending control");
-            idx.record_abandoned_head(head, Some(&remote_auth))?;
-            idx.discarded_changes
-                .retain(|old| old.change.key() != change.key());
-            store.audit("sync_cancel", &json!(change).to_string(), "human")?;
-            self.write_index(&keys, &mut idx)?;
-            t.clear_rotation(self);
-            self.remove_stage(&dir)?;
-            return Ok(json!({
-                "canceled": true,
-                "cancelPending": false,
-                "delivered": true,
-                "change": change,
-                "remoteChecked": true,
-            }));
-        }
-
-        // The prepared entry is still live at the remote's current history head.
-        // Retire the staged commit, persist the canceling record so restarts
-        // never lose track of the head, and publish a signed Void replacement.
-        let t = idx.transition.take().expect("pending control");
         let target = change.key().1.to_owned();
         let entry = Discarded {
             change: change.clone(),
             heads: vec![head.clone()],
             canceling: true,
+            delivered_on_remote: false,
         };
-        idx.record_discard(change, vec![head.clone()], true, false)?;
-        self.write_index(&keys, &mut idx)?;
-        t.clear_rotation(self);
-        self.remove_stage(&dir)?;
-        self.start_and_deliver_void(
-            store,
-            &keys,
-            VoidKind::Cancel,
-            target,
-            vec![entry],
-            head.head,
-        )
+        let replacing = vec![entry];
+        let resolution =
+            self.resolve_remote_for_void(&keys, &idx, VoidKind::Cancel, &target, &replacing)?;
+        match resolution {
+            RemoteResolution::SeenOnRemote(v) | RemoteResolution::BehindRemote(v) => {
+                // Keep the prepared head tracked in one atomic index write
+                // while retiring the dead pending transition.
+                let t = idx.transition.take().expect("pending control");
+                idx.record_discard(change, vec![head], true, false)?;
+                self.write_index(&keys, &mut idx)?;
+                t.clear_rotation(self);
+                self.remove_stage(&dir)?;
+                Ok(v)
+            }
+            RemoteResolution::NeedsVoid(live_head) => {
+                if let Some((code, msg)) = self.void_checkout_block() {
+                    let t = idx.transition.take().expect("pending control");
+                    idx.record_discard(change, vec![head], true, false)?;
+                    self.write_index(&keys, &mut idx)?;
+                    t.clear_rotation(self);
+                    self.remove_stage(&dir)?;
+                    return Ok(void_pending_json(
+                        VoidStatus {
+                            kind: VoidKind::Cancel,
+                            target: &target,
+                            replacing: &replacing,
+                            remote_checked: true,
+                            push: None,
+                        },
+                        false,
+                        code,
+                        msg,
+                    ));
+                }
+                let old_t = idx.transition.clone().expect("pending control");
+                self.start_and_deliver_void(
+                    store,
+                    &keys,
+                    VoidPlan {
+                        kind: VoidKind::Cancel,
+                        target,
+                        replacing,
+                    },
+                    live_head,
+                    Some((change, vec![head])),
+                    Some((&old_t, &dir)),
+                )
+            }
+        }
     }
 
     pub(super) fn refresh_control(&self, store: &mut Store, keys: &Keys) -> Result<()> {
         self.commit_leftovers(store)?;
         if self.git.is_repo() && self.git.head().is_some() {
-            self.fetch()?;
+            self.fetch_and_prepare(store)?;
         }
         let result = self.reconcile_control(keys, Intent::Publish);
         self.flush_control_audit(store)?;
@@ -1128,7 +1557,7 @@ impl Sync {
         Ok(())
     }
 
-    pub(super) fn control_base(&self) -> Result<Option<Pending>> {
+    pub(super) fn control_base(&self, void: Option<VoidPlan>) -> Result<Option<Pending>> {
         if !self.git.is_repo() {
             return Ok(None);
         }
@@ -1153,11 +1582,11 @@ impl Sync {
             branch,
             prepared: None,
             superseded: false,
-            void: None,
+            void,
         }))
     }
 
-    fn stage_dir(&self, t: &Transition) -> Result<PathBuf> {
+    pub(super) fn stage_dir(&self, t: &Transition) -> Result<PathBuf> {
         let id = str_of(&t.marker, "generation");
         if !is_hex(id, 32) {
             return Err(scope_error("Invalid control generation"));
@@ -1228,6 +1657,13 @@ impl Sync {
         Ok(checkout)
     }
 
+    pub(super) fn cleanup_transition(&self, t: &Transition) {
+        t.clear_rotation(self);
+        if let Ok(dir) = self.stage_dir(t) {
+            let _ = self.remove_stage(&dir);
+        }
+    }
+
     pub(super) fn remove_stage(&self, dir: &Path) -> Result<()> {
         let checkout = self.check_stage_dir(dir)?;
         if std::fs::symlink_metadata(dir).is_ok() {
@@ -1279,6 +1715,14 @@ impl Sync {
             .discarded_changes
             .clone_from(&idx.discarded_changes);
         accepted.control_audit.clone_from(&idx.control_audit);
+        accepted.unverified_pull = idx
+            .unverified_pull
+            .as_ref()
+            .filter(|u| u.head != prepared.commit)
+            .map(|u| UnverifiedPull {
+                base: prepared.commit.clone(),
+                head: u.head.clone(),
+            });
         match pending.void {
             Some(plan) => {
                 if !matches!(auth.last_change(), Change::Void { .. }) {
@@ -1288,9 +1732,11 @@ impl Sync {
                     for h in &replaced.heads {
                         accepted.record_abandoned_head(h.clone(), Some(&auth))?;
                     }
-                    accepted
-                        .discarded_changes
-                        .retain(|old| old.change.key() != replaced.change.key());
+                    accepted.discarded_changes.retain(|old| {
+                        !(!old.delivered_on_remote
+                            && old.change == replaced.change
+                            && old.heads.iter().all(|h| replaced.heads.contains(h)))
+                    });
                 }
                 accepted.promote_superseded_discards(&auth)?;
                 match plan.kind {
@@ -1323,9 +1769,10 @@ impl Sync {
                     previous: auth.previous_head().to_owned(),
                 };
                 accepted.promote_superseded_discards(&auth)?;
-                accepted
-                    .discarded_changes
-                    .retain(|old| old.change.key() != change.key());
+                accepted.discarded_changes.retain(|old| {
+                    old.change.key() != change.key()
+                        && !(old.delivered_on_remote && old.change.key().1 == change.key().1)
+                });
                 accepted.control_audit.push(Outcome::Delivered {
                     change: change.clone(),
                 });
@@ -1361,6 +1808,13 @@ impl Sync {
             ));
         }
         let commit = pending.prepared.as_ref().map(|p| p.commit.as_str());
+        if !pending.superseded && commit.is_some_and(|c| self.git.head().as_deref() == Some(c)) {
+            // Crash recovery: `Delivery::finish` already fast-forwarded `HEAD`
+            // to our confirmed commit before the atomic index write completed.
+            let delivery = self.delivery(keys, idx)?;
+            delivery.finish(self, true)?;
+            return Ok(delivery.accepted);
+        }
         let state = if pending.superseded {
             git::ControlState::Advanced
         } else {
@@ -1460,7 +1914,7 @@ impl Sync {
 
     /// Only this detached checkout sees the provisional authority, refreshed
     /// recipients, rotated ciphertext, new counters and merge baselines.
-    fn build_control(
+    pub(super) fn build_control(
         &self,
         store: &Store,
         keys: &Keys,
@@ -1472,11 +1926,15 @@ impl Sync {
         let pending = t.control.take().expect("Git delivery");
         if pending.void.is_none() {
             // An explicit retry of a discarded access change can reproduce the
-            // exact deterministic head; clear only that target in the private
-            // staging index so stage.check does not flag our own retry.
-            let change = AccessChange::from_history(&t.control_history()?)?;
-            next.discarded_changes
-                .retain(|d| d.change.key() != change.key());
+            // exact deterministic head; clear only that exact head in the
+            // private staging index so stage.check does not flag our own retry.
+            let staged_auth = t.control_history()?;
+            let change = AccessChange::from_history(&staged_auth)?;
+            let staged_head = staged_auth.head().to_owned();
+            next.discarded_changes.retain(|d| {
+                !d.heads.iter().any(|h| h.head == staged_head)
+                    && !(d.heads.is_empty() && d.change == change && !d.delivered_on_remote)
+            });
         }
         // A crash before recording the commit cannot have published it.
         self.remove_stage(&stage.data_dir)?;

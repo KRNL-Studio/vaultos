@@ -384,27 +384,48 @@ changes since enrollment. See the [cryptographic specification](audit/CRYPTO.md#
 
 Finish the initial push and any outstanding Git commits before changing
 access. In a non-Git sync folder, access changes apply immediately, report as
-completed and write their audit entries right away. Over Git, if a peer pushes
-first, VaultOS discards the unpublished access change, records `sync_discard`
-in the audit log, and reports `REMOTE_CHANGED`. Discarded changes remain
-visible as `CONTROL_DISCARDED` in `sync status`, autosync and the desktop app
-across later regular sync rounds until you retry and deliver the change or
-dismiss it with `vaultos sync dismiss TARGET`. If the discarded change had
-already been prepared for pushing, `vaultos sync dismiss` checks the remote
-(refusing while offline) and publishes an owner-signed `void` replacement at
-the same history position so neither this device nor any peer can accept the
-withheld entry later. Until Git confirms delivery of that replacement,
-`dismiss` reports `dismissed: false` and `dismissPending: true`, exits nonzero,
-and keeps the notice visible. Once delivered, VaultOS audits `sync_dismiss` and
-records the abandoned history head in `sync-index.json` so any history
-containing it is refused. If a withheld change lands on the remote before its
-replacement is delivered, pulls stop with `CONTROL_DELIVERED`, and `dismiss` or
-`cancel` reports `deliveredOnRemote: true` and audits the delivery so you can
-pull, review access and undo it with a normal removal or change. Run
-`vaultos sync pull`, review the current devices and projects, then repeat the
-change. Any restrictions already delivered during pairing remain in force. A
-normal sync can continue. Keep `sync-index.json` intact so rollback and replay
-detection still work.
+completed and write their audit entries right away. Over Git, every signed
+access entry prepared for pushing stays tracked in `sync-index.json` until a
+verified pull or confirmed delivery pins either that entry itself or a
+different entry at the same history position (a `void` replacement, a retry, or
+another owner's change). Merely observing an entry on the remote never clears
+tracking, and `sync status` never reports `IN_SYNC` while any entry remains
+tracked. If a peer pushes first, VaultOS discards the unpublished access
+change, records `sync_discard` in the audit log, and reports `REMOTE_CHANGED`.
+Discarded changes remain visible as `CONTROL_DISCARDED` in `sync status`,
+autosync and the desktop app across later regular sync rounds until you retry
+and deliver the change or dismiss it with `vaultos sync dismiss TARGET`. If the
+discarded change had already been prepared for pushing, `vaultos sync dismiss`
+checks the remote (refusing while offline) and publishes an owner-signed `void`
+replacement at the same history position. Until Git confirms delivery of that
+replacement, `dismiss` reports `dismissed: false` and `dismissPending: true`,
+exits nonzero, and keeps the notice visible. Once the `void` replacement is
+delivered and pinned, VaultOS audits `sync_dismiss` and records the abandoned
+history head in `sync-index.json` so this device—and every peer that has pulled
+the `void`—refuses any future history containing the withheld entry.
+
+A peer that has **not** yet received the `void` replacement can still accept a
+withheld entry if the Git host serves it first, because the withheld entry
+carries a valid owner signature for that history position. If a withheld entry
+appears on the remote before the `void` is delivered (whether served transiently
+by the host or built on by a peer that accepted it), `cancel` and `dismiss`
+report `seenOnRemote: true` without claiming cancellation and keep the entry
+tracked; if the host then hides the entry again, `pull` stays clean and
+retrying `cancel` or `dismiss` returns to publishing the `void` replacement. If
+the withheld entry remains on the remote and is verified by `vaultos sync pull`,
+VaultOS pins the remote history (preserving any peer records pushed on top of
+it), audits the delivery, and stops with `CONTROL_DELIVERED` naming the normal
+undo command (`vaultos sync untrust ID`, `vaultos sync role ID ROLE`,
+`vaultos sync scope set PROJECT --devices ...`, or re-enrolling a removed
+device). Status stays `CONTROL_DELIVERED` and new data pushes are held until
+you either run that undo command or acknowledge the notice with
+`vaultos sync dismiss TARGET` / `vaultos sync cancel` (which reports
+`deliveredOnRemote: true`, `pinned: true`, and `undoCommand`). Run
+`vaultos sync pull`, review the current devices and projects, then undo or
+repeat the change as needed. Any restrictions already delivered during pairing
+remain in force. A normal sync can continue once no tracked access notice
+remains. Keep `sync-index.json` intact so rollback and replay detection still
+work.
 
 A manual push refuses a stale checkout. Pull first. Git refuses automatic
 rebases across changes to the format, device history or recipients. Preserve
@@ -430,20 +451,30 @@ and marker.
 
 VaultOS prepares device and project access changes in a private detached Git
 checkout under `sync-control-*/`, refusing symlinks or paths outside its own
-staging folder. The live branch, history pin, counters and merge state advance
-only after Git confirms the exact commit reached the remote. If a push stops or
-its response is lost, keep the private data directory, index and Git checkout
-together. Run `vaultos sync push` to finish a `CONTROL_PENDING` change, or
-`vaultos sync cancel` to abandon an undelivered pending change. An unprepared
-local staging step can be canceled offline, but once a signed entry has been
-prepared for pushing, `vaultos sync cancel` refuses while the remote is
-unreachable, checks whether the remote already received the entry, and
+staging folder. Each state transition (including replacing a pending entry with
+a planned `void`) is persisted in a single atomic authenticated write to
+`sync-index.json`. The live branch, history pin, counters and merge state
+advance only after Git confirms the exact commit reached the remote; read-only
+`sync status` never mutates `HEAD` or accepts pending changes. If a push stops
+or its response is lost, keep the private data directory, index and Git
+checkout together. Run `vaultos sync push` to finish a `CONTROL_PENDING`
+change, or `vaultos sync cancel` to abandon an undelivered pending change. An
+unprepared local staging step can be canceled offline, but once a signed entry
+has been prepared for pushing, `vaultos sync cancel` refuses while the remote
+is unreachable, checks whether the remote already received the entry, and
 publishes an owner-signed `void` replacement at the same history position
 through the same pending-until-delivered path. Until Git confirms delivery of
 the `void` replacement, `cancel` reports `canceled: false` and
-`cancelPending: true`, exits nonzero, and keeps the notice visible; if the
-withheld entry reached the remote first, `cancel` reports
-`deliveredOnRemote: true` so you can undo it normally. VaultOS clears any stale
-staging worktree it created without touching unrelated worktrees. If
-interrupted during migration, retry `sync migrate`.
+`cancelPending: true`, exits nonzero, and keeps the notice visible. If a
+withheld entry is observed on the remote before the `void` is delivered (for
+example, if the host exposes it or a peer that has not received the `void`
+accepts it first), `cancel` reports `seenOnRemote: true` without clearing
+tracking; once verified and pinned by `vaultos sync pull`, sync stops with
+`CONTROL_DELIVERED` and `cancel` reports `deliveredOnRemote: true`,
+`pinned: true`, and the normal `undoCommand` to reverse it. Pure fast-forward
+pulls also record their base commit before verification so if a host serves and
+later withdraws an invalid or withheld commit, the next ordinary
+`vaultos sync pull` rewinds cleanly and reaches `IN_SYNC` without manual Git.
+VaultOS clears any stale staging worktree it created without touching unrelated
+worktrees. If interrupted during migration, retry `sync migrate`.
 Finish outstanding access changes and rotations before a portable backup.
