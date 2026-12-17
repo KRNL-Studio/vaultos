@@ -1,4 +1,7 @@
 //! Real CLI, independent synthetic vaults, homes and checkouts, one local bare remote.
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -83,10 +86,9 @@ impl Device {
         d
     }
 
-    fn run(&self, args: &[&str], value: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
-            .arg("--password-stdin")
-            .args(args)
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
+        command
             .env("VAULTOS_DATA_DIR", &self.data)
             .env("VAULTOS_SYNC_REPO", &self.repo)
             .env("HOME", &self.home)
@@ -98,7 +100,15 @@ impl Device {
             .env("VAULTOS_SYNC_NUDGE", "off")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")
-            .current_dir(&self.home)
+            .current_dir(&self.home);
+        command
+    }
+
+    fn run(&self, args: &[&str], value: &str) -> Output {
+        let mut child = self
+            .command()
+            .arg("--password-stdin")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -503,4 +513,147 @@ fn pair_checks_both_codes_and_limits_private_projects_before_adding_the_first_re
     a.sync(&["role", &server.id, "agent-server"]);
     server.pull();
     assert_eq!(server.sync(&["identity"])["role"], "agent-server");
+}
+
+#[test]
+fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result() {
+    let root = group();
+    let a = Device::join(root.path(), "Laptop", "owner", &[]);
+    let b = Device::join(root.path(), "Office", "owner", &[&a]);
+    for key in ["LEFT", "RIGHT"] {
+        a.put("Work", key, "synthetic-initial");
+    }
+    a.push();
+    b.pull();
+    for key in ["LEFT", "RIGHT"] {
+        a.put("Work", key, "synthetic-local");
+        b.put("Work", key, "synthetic-other");
+    }
+    b.push();
+    assert!(!a.run(&["sync", "pull"], "").status.success());
+    let status = a.run(&["sync", "status"], "");
+    assert_eq!(status.status.code(), Some(2));
+    let info: Value = serde_json::from_slice(&status.stdout).expect("sync status");
+    assert_eq!(info["state"], "CONFLICTS_PENDING");
+    let text = a.run(&["sync", "conflicts"], "");
+    let text = std::str::from_utf8(&text.stdout).expect("plain listing");
+    assert!(text.contains("LEFT") && text.contains("Office") && text.contains("Value different"));
+    assert!(!text.contains("synthetic-"));
+    let list = a.sync(&["conflicts", "--json"]);
+    assert!(!list.to_string().contains("synthetic-"));
+    let rows = list["conflicts"].as_array().expect("rows");
+    assert_eq!(rows.len(), 2);
+    let choice = |row: &Value| {
+        let keep = if row["local"]["key"] == "LEFT" {
+            "both"
+        } else {
+            "remote"
+        };
+        format!("{}={keep}", row["id"].as_str().expect("id"))
+    };
+    let (first, second) = (choice(&rows[0]), choice(&rows[1]));
+    let digest = list["digest"].as_str().expect("digest");
+    for invalid in [
+        vec![],
+        vec!["--non-interactive"],
+        vec!["--choice", &first],
+        vec!["--digest", digest, "--choice", &first],
+        vec!["--digest", digest, "--choice", &first, "--choice", &first],
+    ] {
+        let args = [&["sync", "resolve"][..], &invalid].concat();
+        assert!(!a.run(&args, "").status.success());
+    }
+    b.put("Work", "RIGHT", "synthetic-changed");
+    b.push();
+    let stale = a.run(
+        &[
+            "sync", "resolve", "--digest", digest, "--choice", &first, "--choice", &second,
+        ],
+        "",
+    );
+    assert!(!stale.status.success());
+    let out: Value = serde_json::from_slice(&stale.stdout).expect("new review");
+    assert_eq!(out["status"], "changed");
+    a.read("Work", "LEFT", "synthetic-local");
+    a.read("Work", "RIGHT", "synthetic-local");
+    let review = &out["review"];
+    let fresh = review["conflicts"].as_array().expect("new conflicts");
+    assert_eq!(fresh.len(), 2);
+    let saved = a.sync(&[
+        "resolve",
+        "--non-interactive",
+        "--digest",
+        review["digest"].as_str().expect("new digest"),
+        "--choice",
+        &choice(&fresh[0]),
+        "--choice",
+        &choice(&fresh[1]),
+    ]);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(saved["delivered"], true);
+    assert_eq!(saved["resolved"], 2);
+    b.pull();
+    for peer in [&a, &b] {
+        peer.read("Work", "LEFT", "synthetic-local");
+        peer.read("Work", "LEFT_COPY", "synthetic-other");
+        peer.read("Work", "RIGHT", "synthetic-changed");
+        assert_eq!(peer.sync(&["conflicts", "--json"])["conflicts"], json!([]));
+    }
+}
+
+#[test]
+fn conflict_cli_interactive_reveals_only_to_the_terminal_and_confirms_the_whole_set() {
+    let root = group();
+    let a = Device::join(root.path(), "Laptop", "owner", &[]);
+    let b = Device::join(root.path(), "Office", "owner", &[&a]);
+    a.put("Work", "FIRST", "synthetic-initial");
+    a.put("Work", "SECOND", "synthetic-initial");
+    a.push();
+    b.pull();
+    for key in ["FIRST", "SECOND"] {
+        a.put("Work", key, "synthetic-this");
+        b.put("Work", key, "synthetic-that");
+    }
+    b.push();
+    let resolve = |review: fn(&mut terminal::Terminal)| {
+        terminal::interact(a.command().args(["sync", "resolve"]), PASSWORD, review)
+    };
+    const PROMPT: &str = "or [q]uit? ";
+    let cancel = resolve(|tty| {
+        assert!(!tty.until(PROMPT).contains("synthetic-"));
+        tty.reply("show remote");
+        assert!(tty.until(PROMPT).contains("synthetic-that"));
+        tty.reply("b");
+        tty.until(PROMPT);
+        tty.reply("r");
+        let summary = tty.until("[y/N] ");
+        assert!(summary.contains("FIRST") && summary.contains("SECOND"));
+        tty.reply("");
+    });
+    assert!(!cancel.status.success());
+    for output in [cancel.stdout, cancel.stderr] {
+        assert!(!String::from_utf8_lossy(&output).contains("synthetic-"));
+    }
+    assert_eq!(
+        a.sync(&["conflicts", "--json"])["conflicts"]
+            .as_array()
+            .expect("rows")
+            .len(),
+        2
+    );
+    let confirmed = resolve(|tty| {
+        tty.until(PROMPT);
+        tty.reply("n");
+        let summary = tty.until("[y/N] ");
+        assert!(summary.contains("FIRST") && summary.contains("SECOND"));
+        tty.reply("yes");
+    });
+    assert!(confirmed.status.success());
+    let saved: Value = serde_json::from_slice(&confirmed.stdout).expect("result");
+    assert_eq!(saved["delivered"], true);
+    b.pull();
+    for key in ["FIRST", "SECOND"] {
+        a.read("Work", key, "synthetic-that");
+        b.read("Work", key, "synthetic-that");
+    }
 }

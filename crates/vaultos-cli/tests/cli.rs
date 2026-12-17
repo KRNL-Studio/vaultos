@@ -4,6 +4,9 @@
 
 #![allow(clippy::unwrap_used, reason = "test")]
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2244,11 +2247,14 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
             .code,
         0
     );
-    assert_eq!(env.admin(&["pending", "list"]).json()[0]["key"], "PENDING");
+    let pending = env.admin(&["pending", "list"]).json();
+    assert_eq!(pending[0]["key"], "PENDING");
     assert_eq!(
         env.admin(&["pending", "approve", "Next", "PENDING"]).code,
-        0
+        2
     );
+    env.admin(&["pending", "approve", pending[0]["id"].as_str().unwrap()])
+        .json();
     assert_eq!(
         env.admin(&["remove", "Next", "PENDING"]).json()["removed"],
         "PENDING"

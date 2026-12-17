@@ -4,12 +4,16 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
+#[path = "vaultos/conflicts.rs"]
+mod conflicts;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/health.rs"]
 mod health;
 #[path = "vaultos/pair.rs"]
 mod pair;
+#[path = "vaultos/pending.rs"]
+mod pending;
 #[cfg(target_os = "linux")]
 #[path = "vaultos/server.rs"]
 mod server;
@@ -256,9 +260,11 @@ enum Command {
         #[arg(required = true)]
         ids: Vec<String>,
     },
-    /// Agent-added keys waiting for approval before injection
-    #[command(subcommand)]
-    Pending(PendingCommand),
+    /// List keys and access requests waiting for review, or decide on keys
+    Pending {
+        #[command(subcommand)]
+        command: Option<pending::Command>,
+    },
     /// The approval relay's token
     #[command(subcommand)]
     Approver(ApproverCommand),
@@ -403,6 +409,14 @@ enum SyncCommand {
     Pull,
     /// What a pull would change, by project and key name (never values)
     Plan,
+    /// Fetch and compare conflicting versions without showing secret values
+    Conflicts {
+        /// Print a structured review with its digest and per-item IDs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Choose versions, confirm the whole set, save and sync
+    Resolve(conflicts::Resolve),
     /// Fetch and merge, resolving concurrent edits by revision (back up first)
     AcceptConflicts,
     /// Ask the running vaultosd to sync now, the way autosync would (this also clears a
@@ -468,26 +482,6 @@ enum AgentsCommand {
     },
     Revoke {
         name: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum PendingCommand {
-    List,
-    /// Approve PROJECT KEY, or --all [--project P]
-    Approve {
-        #[arg(value_name = "PROJECT")]
-        project_name: Option<String>,
-        key: Option<String>,
-        #[arg(long)]
-        all: bool,
-        /// With --all, only this project
-        #[arg(long = "project", value_name = "P", requires = "all")]
-        only: Option<String>,
-    },
-    Deny {
-        project: String,
-        key: String,
     },
 }
 
@@ -834,6 +828,8 @@ impl Ctx {
                         && !matches!(
                             &command,
                             Admin::Connect { dry_run: true, .. }
+                                | Admin::Pending
+                                | Admin::Reviews
                                 | Admin::ImportEnv { expect: None, .. }
                         )
                     {
@@ -1356,23 +1352,6 @@ fn enroll_agent(ctx: &Ctx, enroll: Enroll) -> Result<()> {
     emit(&out)
 }
 
-fn pending(ctx: &Ctx, cmd: PendingCommand) -> Result<()> {
-    let usage = "usage: vaultos pending approve PROJECT KEY | --all [--project P]";
-    ctx.admin(match cmd {
-        PendingCommand::List => Admin::Pending,
-        PendingCommand::Approve {
-            all: true, only, ..
-        } => Admin::ApproveAll { project: only },
-        PendingCommand::Approve {
-            project_name: Some(project),
-            key: Some(key),
-            ..
-        } => Admin::Approve { project, key },
-        PendingCommand::Approve { .. } => return Err(Fail::usage(usage)),
-        PendingCommand::Deny { project, key } => Admin::Deny { project, key },
-    })
-}
-
 fn approver(ctx: &Ctx, cmd: ApproverCommand) -> Result<()> {
     if let ApproverCommand::Set { token_file } = &cmd {
         prepare_private_file(token_file, "--token-file")?;
@@ -1446,7 +1425,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         return exit(reply["ok"] == json!(true));
     }
     let repo = vaultos_sync::default_repo(&ctx.data_dir)?;
-    let mut open = if matches!(cmd, SyncCommand::Pair(_)) && ctx.password_stdin {
+    let mut open = if matches!(cmd, SyncCommand::Conflicts { .. } | SyncCommand::Resolve(_)) {
+        // A review, even one that is later canceled, must not clear the Trash.
+        ctx.unlock_owned(ctx.store()?, ctx.own()?, None)?
+    } else if matches!(cmd, SyncCommand::Pair(_)) && ctx.password_stdin {
         // Leave any subsequent interactive answers for the pairing prompts.
         let password = pair::password_line()?;
         ctx.open_with_password(Some(password))?
@@ -1532,6 +1514,8 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         }
         SyncCommand::Plan => emit(&engine.pull(store, false, false)?.detail()),
         SyncCommand::Pull => emit(&engine.pull_remote(store, false)?),
+        SyncCommand::Conflicts { json } => conflicts::list(&engine, store, json),
+        SyncCommand::Resolve(args) => conflicts::resolve(&engine, store, args, ctx.password_stdin),
         SyncCommand::AcceptConflicts => emit(&engine.pull_remote(store, true)?),
         SyncCommand::Auto { state, interval } => {
             let mut auto = store
@@ -1736,7 +1720,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Requests => ctx.admin(Admin::AccessRequests),
         Command::Approve { ids, all } => connect::decide(&ctx, ids, all, true),
         Command::Deny { ids } => connect::decide(&ctx, ids, false, false),
-        Command::Pending(c) => pending(&ctx, c),
+        Command::Pending { command } => pending::run(&ctx, command),
         Command::Approver(c) => approver(&ctx, c),
         Command::SecretKey(c) => secret_key(&ctx, c),
         Command::Sync(c) => sync(&ctx, c),
