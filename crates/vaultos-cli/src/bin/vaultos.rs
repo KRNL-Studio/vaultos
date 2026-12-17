@@ -386,6 +386,13 @@ enum SyncCommand {
         /// Migration code displayed by the owner who started the upgrade
         #[arg(long)]
         code: Option<String>,
+        /// Comma-separated device ids or labels of the reviewed owners
+        /// (required with --password-stdin or --non-interactive)
+        #[arg(long, value_delimiter = ',', requires = "code")]
+        owners: Vec<String>,
+        /// Do not prompt for confirmation; requires --owners naming the reviewed owners
+        #[arg(long, requires = "code")]
+        non_interactive: bool,
     },
     /// The devices this vault trusts, with their ids, and the ones removed from sync
     Devices,
@@ -879,6 +886,10 @@ impl Ctx {
     fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
         let details = serde_json::to_string_pretty(details)
             .map_err(|_| Fail::new("Cannot encode the review"))?;
+        self.confirm_summary(&details, question)
+    }
+
+    fn confirm_summary(&self, details: &str, question: &str) -> Result<()> {
         let display_error = |_| Fail::new("Cannot display the review");
         if self.password_stdin {
             return writeln!(std::io::stderr().lock(), "{details}").map_err(display_error);
@@ -1507,12 +1518,38 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
         }
-        SyncCommand::Migrate { code: Some(code) } => emit(&engine.confirm_migration_with_review(
-            store,
-            &code,
-            |summary| eprintln!("{summary}"),
-        )?),
-        SyncCommand::Migrate { code: None } => {
+        SyncCommand::Migrate {
+            code: Some(code),
+            owners,
+            non_interactive,
+        } => {
+            let noninteractive = non_interactive || ctx.password_stdin;
+            let result = engine.confirm_migration_with_review(store, &code, |review| {
+                if !owners.is_empty() {
+                    if let Err(err) = review.verify_owners(&owners) {
+                        let _ = writeln!(std::io::stderr().lock(), "{}", review.summary());
+                        return Err(err);
+                    }
+                }
+                if noninteractive {
+                    let _ = writeln!(std::io::stderr().lock(), "{}", review.summary());
+                    if owners.is_empty() {
+                        return Err(vaultos_sync::SyncError::new(
+                            "ERROR",
+                            "Nothing confirmed. Supply --owners ID,... naming the reviewed owners.",
+                        ));
+                    }
+                    return Ok(());
+                }
+                ctx.confirm_summary(
+                    review.summary(),
+                    "Accept these migration roles and project counts?",
+                )
+                .map_err(|e| vaultos_sync::SyncError::new("ERROR", e.message))
+            })?;
+            emit(&result)
+        }
+        SyncCommand::Migrate { code: None, .. } => {
             let pushed = engine.migrate(store)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))

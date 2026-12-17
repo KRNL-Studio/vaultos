@@ -14,6 +14,7 @@ mod scope;
 pub use authority::Role;
 use authority::{Authority, Change, Device, History, AUTHORITY};
 pub use git::GitRepo;
+pub use scope::MigrationReview;
 use scope::{project_tag, scope_error, Scopes, Transition};
 
 use age::secrecy::ExposeSecret;
@@ -3248,8 +3249,11 @@ mod tests {
         let migration_code = str_of(&upgraded, "migrationCode");
         assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 4);
         assert!(sb.pull(&mut b, true, false).is_err());
-        assert!(sb.confirm_migration(&mut b, "wrong").is_err());
-        sb.confirm_migration(&mut b, migration_code)
+        assert!(sb
+            .confirm_migration(&mut b, "wrong", std::slice::from_ref(&ka.machine_id))
+            .is_err());
+        assert!(sb.confirm_migration(&mut b, migration_code, &[]).is_err());
+        sb.confirm_migration(&mut b, migration_code, std::slice::from_ref(&ka.machine_id))
             .expect("confirm");
         let upgraded = read_json(
             &sa.dir("manifests").join(format!("{}.json", ka.machine_id)),

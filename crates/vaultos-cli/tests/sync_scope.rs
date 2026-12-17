@@ -1,11 +1,15 @@
 //! Real CLI, independent synthetic vaults, homes and checkouts, one local bare remote.
 use serde_json::{json, Value};
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use vaultos_core::canon::canonical_json;
-use vaultos_core::crypto::{b64, sign_ed25519, unb64_array};
-use vaultos_core::secret::Key32;
+use vaultos_core::crypto::{b64, hkdf, hmac_sha256, sha256_hex, sign_ed25519, unb64_array};
+use vaultos_core::secret::{Key32, SecretValue};
 use vaultos_core::{KdfParams, SecretString, Store};
 
 const PASSWORD: &str = "synthetic-scope-vault";
@@ -706,4 +710,325 @@ fn cli_cancel_abandons_pending_change_and_allows_subsequent_sync() {
     assert!(entries
         .iter()
         .any(|e| e.action == "sync_cancel" && e.detail.contains(&server.id)));
+}
+
+/// Drive the CLI through a real controlling terminal while piping "y\n" to
+/// stdin, proving piped input cannot answer the /dev/tty confirmation gate.
+fn run_interactive_cli(
+    device: &Device,
+    args: &[&str],
+    answer: &str,
+    inspect: impl FnOnce(&str),
+) -> Output {
+    fn until(tty: &mut std::fs::File, prompt: &str) -> String {
+        let mut bytes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !bytes.ends_with(prompt.as_bytes()) {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for terminal prompt");
+            let mut fd = libc::pollfd {
+                fd: tty.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let wait_ms = remaining.as_millis().min(15_000) as libc::c_int;
+            // SAFETY: fd points to one initialized poll descriptor.
+            assert_eq!(
+                unsafe { libc::poll(&mut fd, 1, wait_ms) },
+                1,
+                "waiting for {prompt}; saw: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let mut buf = [0; 1024];
+            let n = tty.read(&mut buf).expect("read tty");
+            assert!(
+                n > 0,
+                "terminal closed before {prompt}; saw: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(bytes).expect("utf8 tty output")
+    }
+
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two fresh descriptors. No name or settings requested.
+    let (mut tty, terminal) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        for fd in [master, slave] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        (
+            std::fs::File::from_raw_fd(master),
+            std::fs::File::from_raw_fd(slave),
+        )
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
+    command
+        .args(args)
+        .env("VAULTOS_DATA_DIR", &device.data)
+        .env("VAULTOS_SYNC_REPO", &device.repo)
+        .env("HOME", &device.home)
+        .env("XDG_CONFIG_HOME", &device.home)
+        .env("XDG_DATA_HOME", &device.home)
+        .env("XDG_CACHE_HOME", &device.home)
+        .env("XDG_RUNTIME_DIR", &device.home)
+        .env("XDG_STATE_HOME", &device.home)
+        .env("VAULTOS_SYNC_NUDGE", "off")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .current_dir(&device.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: the child only performs system calls on its own descriptors
+    // before exec. The parent keeps its terminal and session unchanged.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().expect("spawn interactive CLI");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"y\n")
+        .expect("pipe decoy yes");
+    until(&mut tty, "Master password: ");
+    writeln!(tty, "{PASSWORD}").expect("send password");
+    let details = until(&mut tty, "[y/N] ");
+    inspect(&details);
+    writeln!(tty, "{answer}").expect("send confirmation");
+    // macOS blocks the session leader's exit until its terminal output is read.
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0; 1024];
+        while matches!(tty.read(&mut buf), Ok(n) if n > 0) {}
+    });
+    let mut stdout_pipe = child.stdout.take().expect("stdout");
+    let mut stderr_pipe = child.stderr.take().expect("stderr");
+    let read_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let read_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("interactive CLI did not exit within 20s");
+            }
+        }
+    };
+    drop(terminal);
+    drain.join().expect("drain tty");
+    Output {
+        status,
+        stdout: read_out.join().expect("stdout"),
+        stderr: read_err.join().expect("stderr"),
+    }
+}
+
+#[test]
+fn migration_confirmation_gates_on_explicit_yes_or_reviewed_owners_flag() {
+    let dir = group();
+    let root = dir.path();
+    let a = Device::join(root, "OwnerA", "owner", &[]);
+    let b = Device::join(root, "PeerB", "agent-server", &[&a]);
+    let c = Device::join(root, "PeerC", "agent-server", &[&a, &b]);
+    a.put("Private", "KEY", "synthetic-only");
+    a.sync(&["scope", "set", "Private", "--devices", "OwnerA"]);
+    a.push();
+    b.pull();
+    b.push();
+    c.pull();
+    c.push();
+    a.pull();
+
+    // Rewrite the disposable sync group into a verified format 3 snapshot.
+    let git = |d: &Device, args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&d.repo)
+            .env("HOME", &d.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .status()
+            .expect("git")
+            .success());
+    };
+    let mut trusted = serde_json::Map::new();
+    let mut hashes = BTreeMap::new();
+    for d in [&a, &b, &c] {
+        let identity = d.sync(&["identity"]);
+        let entry = json!({
+            "id": identity["id"],
+            "label": identity["label"],
+            "signingPublicKey": identity["signingPublicKey"],
+            "agePublicKey": identity["agePublicKey"],
+        });
+        trusted.insert(d.id.clone(), entry.clone());
+        let manifest_path = a.repo.join(format!("manifests/{}.json", d.id));
+        let mut signed: Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).expect("manifest"))
+                .expect("json");
+        let m = signed["manifest"].as_object_mut().expect("manifest object");
+        m.remove("authority");
+        m.insert("syncVersion".into(), json!(3));
+        let canonical = canonical_json(&signed["manifest"]);
+        hashes.insert(d.id.clone(), sha256_hex(canonical.as_bytes()));
+        let keys = d.store().sync_keys().expect("keys").expect("enrolled");
+        let seed = Key32::from_bytes(
+            unb64_array(keys.open()["signingSeed"].as_str().expect("seed"), "seed").expect("key"),
+        );
+        let mut msg = b"vaultos/v4/sync-manifest/3\0".to_vec();
+        msg.extend_from_slice(canonical.as_bytes());
+        signed["signature"] = json!(b64(&sign_ed25519(&seed, &msg)));
+        std::fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&signed).expect("encode"),
+        )
+        .expect("write manifest");
+        std::fs::write(
+            a.repo.join(format!("machines/{}.json", d.id)),
+            serde_json::to_vec_pretty(&entry).expect("encode"),
+        )
+        .expect("write machine");
+    }
+    git(&a, &["config", "user.name", "VaultOS Sync"]);
+    git(&a, &["config", "user.email", "sync@vaultos.local"]);
+    git(&a, &["rm", "-q", "devices.json"]);
+    std::fs::write(
+        a.repo.join("vaultos-sync.json"),
+        b"{\"app\":\"VaultOS-Preview\",\"version\":3}\n",
+    )
+    .expect("marker");
+    git(
+        &a,
+        &["add", "--", "vaultos-sync.json", "manifests", "machines"],
+    );
+    git(&a, &["commit", "-qm", "synthetic format 3 baseline"]);
+    git(&a, &["push", "-q", "origin", "HEAD:main"]);
+    for peer in [&b, &c] {
+        git(peer, &["pull", "-q", "--ff-only", "origin", "main"]);
+    }
+    for d in [&a, &b, &c] {
+        let mut store = d.store();
+        let mut keys = store
+            .sync_keys()
+            .expect("keys")
+            .expect("enrolled")
+            .open()
+            .clone();
+        keys["group"] = Value::Null;
+        keys["anchor"] = Value::Null;
+        let seed = Key32::from_bytes(
+            unb64_array(keys["signingSeed"].as_str().expect("seed"), "seed").expect("key"),
+        );
+        store
+            .set_sync_keys(SecretValue::new(keys))
+            .expect("legacy keys");
+        store.set_sync_trust(trusted.clone()).expect("legacy trust");
+        let idx_path = d.data.join(vaultos_sync::INDEX_FILE);
+        let mut idx: Value =
+            serde_json::from_slice(&std::fs::read(&idx_path).expect("index")).expect("json");
+        let obj = idx.as_object_mut().expect("index object");
+        obj.remove("authority");
+        obj.remove("mac");
+        obj.insert("syncVersion".into(), json!(3));
+        for (id, seen) in obj["seenManifests"].as_object_mut().expect("seen") {
+            seen["hash"] = json!(hashes[id]);
+        }
+        let mac_key = hkdf(seed.expose(), d.id.as_bytes(), b"vaultos/v4/sync-index/mac");
+        let mac = b64(&hmac_sha256(&mac_key, canonical_json(&idx).as_bytes()));
+        idx["mac"] = json!(mac);
+        let mut bytes = serde_json::to_vec_pretty(&idx).expect("encode index");
+        bytes.push(b'\n');
+        std::fs::write(&idx_path, bytes).expect("write index");
+    }
+
+    // OwnerA initiates the migration to format 4.
+    let migrated = a.sync(&["migrate"]);
+    assert_eq!(migrated["delivered"], true, "{migrated}");
+    let code = migrated["migrationCode"].as_str().expect("migration code");
+
+    let pinned_group = |d: &Device| {
+        d.store()
+            .sync_keys()
+            .expect("keys")
+            .expect("enrolled")
+            .open()["group"]
+            .clone()
+    };
+
+    // Noninteractive (--password-stdin): missing --owners shows summary and refuses.
+    let missing = b.run(&["sync", "migrate", "--code", code], "");
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains(&a.id) && stderr.contains("OwnerA"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--owners"), "{stderr}");
+    assert!(pinned_group(&b).is_null());
+
+    // Noninteractive with wrong or extra --owners refuses and pins nothing.
+    for wrong in [b.id.as_str(), &format!("{},{}", a.id, b.id)] {
+        let bad = b.run(&["sync", "migrate", "--code", code, "--owners", wrong], "");
+        assert!(!bad.status.success(), "{wrong}");
+        assert!(pinned_group(&b).is_null(), "{wrong}");
+    }
+
+    // Noninteractive with exact reviewed --owners succeeds.
+    let ok = b.sync(&["migrate", "--code", code, "--owners", &a.id]);
+    assert_eq!(ok["confirmed"], true, "{ok}");
+    assert_eq!(ok["role"], "agent-server");
+    assert!(pinned_group(&b).is_string());
+
+    // Interactive on /dev/tty: piped "y\n" on stdin cannot confirm; answering "n" refuses.
+    let declined = run_interactive_cli(&c, &["sync", "migrate", "--code", code], "n", |prompt| {
+        assert!(
+            prompt.contains(&a.id) && prompt.contains("OwnerA"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("PeerC") && prompt.contains("agent-server"),
+            "{prompt}"
+        );
+    });
+    assert!(!declined.status.success());
+    assert!(pinned_group(&c).is_null());
+
+    // Answering "y" on /dev/tty confirms the migration.
+    let accepted = run_interactive_cli(&c, &["sync", "migrate", "--code", code], "y", |prompt| {
+        assert!(prompt.contains(&a.id), "{prompt}");
+    });
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let body: Value = serde_json::from_slice(&accepted.stdout).expect("json");
+    assert_eq!(body["confirmed"], true, "{body}");
+    assert_eq!(body["role"], "agent-server");
+    assert!(pinned_group(&c).is_string());
 }

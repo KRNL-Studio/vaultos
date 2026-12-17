@@ -640,20 +640,26 @@ impl Sync {
         Ok(out)
     }
 
-    /// A role-less legacy device must compare the exact signed genesis
-    /// with the migrating owner. Merely receiving a self-signed root over
-    /// Git cannot confer owner authority on a legacy peer.
-    pub fn confirm_migration(&self, store: &mut Store, confirmed: &str) -> Result<Value> {
-        self.confirm_migration_with_review(store, confirmed, |_| {})
+    /// A role-less legacy device must compare the exact signed genesis with
+    /// the migrating owner and confirm the exact proposed owner set. Merely
+    /// receiving a self-signed root over Git cannot confer owner authority.
+    pub fn confirm_migration(
+        &self,
+        store: &mut Store,
+        confirmed: &str,
+        owners: &[String],
+    ) -> Result<Value> {
+        self.confirm_migration_with_review(store, confirmed, |review| review.verify_owners(owners))
     }
 
-    /// Show the verified proposed roles and project counts before accepting
-    /// the supplied code, under the same checkout lock as the confirmation.
+    /// Verify the proposed migration snapshot, code and readable ciphertexts,
+    /// then require `review` to accept the proposed roles and project counts
+    /// under the same checkout lock before pinning the new sync group.
     pub fn confirm_migration_with_review(
         &self,
         store: &mut Store,
         confirmed: &str,
-        review: impl FnOnce(&str),
+        review: impl FnOnce(&MigrationReview) -> Result<()>,
     ) -> Result<Value> {
         let _lock = self.try_hold()?;
         let mut keys = self.keys(store)?;
@@ -690,9 +696,9 @@ impl Sync {
         let checked = self
             .check_version(store, &keys, false, &BTreeSet::new(), MARKER_VERSION)?
             .require_clean()?;
-        review(&checked.migration_summary(&auth));
         pairing::compare(&code(auth.root()), confirmed)?;
         self.decode(&keys, &checked)?;
+        review(&checked.migration_review(&auth))?;
         store.audit("sync_migrate", "confirmed signed device history", "human")?;
         store.set_sync_keys(keys.to_value())?;
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
@@ -1014,7 +1020,74 @@ impl Transition {
     }
 }
 
+/// Verified roles and project counts presented before pinning a migration.
+#[derive(Clone, Debug)]
+pub struct MigrationReview {
+    summary: String,
+    owners: BTreeSet<String>,
+    devices: BTreeMap<String, String>,
+}
+
+impl MigrationReview {
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    /// Match an explicit noninteractive owner list (device ids or unique
+    /// labels) against the exact set of proposed owners.
+    pub fn verify_owners(&self, expected: &[String]) -> Result<()> {
+        if expected.is_empty() {
+            return Err(scope_error(
+                "Specify the reviewed owners with --owners ID,...",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        for item in expected {
+            let item = item.trim();
+            let mut matches = self
+                .devices
+                .iter()
+                .filter(|(id, label)| item == id.as_str() || item == label.as_str());
+            let Some((id, _)) = matches.next() else {
+                return Err(scope_error(
+                    "Unknown device in --owners. Review the proposed owners and specify their ids",
+                ));
+            };
+            if matches.next().is_some() || !ids.insert(id.clone()) {
+                return Err(scope_error(
+                    "Ambiguous or repeated device in --owners. Specify distinct device ids",
+                ));
+            }
+        }
+        if ids != self.owners {
+            return Err(scope_error(
+                "Reviewed --owners does not match the proposed owners",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Checked {
+    fn migration_review(&self, auth: &Authority) -> MigrationReview {
+        let owners = auth
+            .devices
+            .values()
+            .filter(|d| d.role == Role::Owner)
+            .map(|d| d.id.clone())
+            .collect();
+        let devices = auth
+            .devices
+            .values()
+            .map(|d| (d.id.clone(), d.label.clone()))
+            .collect();
+        MigrationReview {
+            summary: self.migration_summary(auth),
+            owners,
+            devices,
+        }
+    }
+
     fn migration_summary(&self, auth: &Authority) -> String {
         let devices = |role| {
             let names: Vec<_> = auth
