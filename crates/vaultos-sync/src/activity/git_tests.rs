@@ -794,6 +794,14 @@ fn git_excluding_activity_never_blocks_a_heartbeat_or_a_secret() {
         "{stopped:?}"
     );
     assert!(!owner.page(&Query::default()).verified);
+    tests::set(&mut server.store, "STILL_SYNCING", "synthetic");
+    server.push();
+    owner.pull();
+    assert_eq!(
+        owner.history_problem(&server).at,
+        stopped.at,
+        "retain the first missed report time"
+    );
     fs::write(exclude, b"").expect("allow");
     assert!(!server.push()["activityWarning"].is_string());
     owner.pull();

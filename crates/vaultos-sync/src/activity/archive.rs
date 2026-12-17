@@ -308,15 +308,13 @@ impl Sync {
                 Ok(saved) => changed |= saved,
                 Err(p) => problems.insert(0, p),
             }
-            if let Some(receipt) = archive.received.get(&device.id) {
-                problems.extend(
-                    receipt
-                        .signed
-                        .head
-                        .stalled(index.seen_manifests.get(&device.id)),
-                );
-            } else if problems.is_empty() {
-                problems.extend(missing_report(index.seen_manifests.get(&device.id)));
+            let head = archive.received.get(&device.id).map(|r| &r.signed.head);
+            if head.is_some() || problems.is_empty() {
+                problems.extend(progress_problem(
+                    head,
+                    index.seen_manifests.get(&device.id),
+                    archive.problems.get(&device.id),
+                ));
             }
             if problems.is_empty() {
                 changed |= archive.problems.remove(&device.id).is_some();

@@ -73,10 +73,14 @@ impl Head {
         // backup from before pairing), do not upload it retroactively.
         let start = common.unwrap_or(last);
         let batches = store.activity_batches(&self.group, &self.device, &start, PER_ROUND)?;
+        let at = batches
+            .first()
+            .and_then(|b| b.batch.events.first())
+            .map_or_else(now_iso, |event| event.at.clone());
         self.restarts.push(Restart {
             previous: self.through.clone(),
             start,
-            at: now_iso(),
+            at,
         });
         Ok(batches)
     }

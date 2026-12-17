@@ -410,7 +410,9 @@ impl Sync {
                     for p in self.check_parts(h) {
                         stream.problem(p);
                     }
-                    if let Some(p) = h.stalled(index.seen_manifests.get(&device.id)) {
+                    if let Some(p) =
+                        progress_problem(Some(h), index.seen_manifests.get(&device.id), reported)
+                    {
                         stream.problem(p);
                     }
                     if Some(h) != previous {
@@ -420,7 +422,9 @@ impl Sync {
                         stream.source.awaiting = stream.source.problems.is_empty();
                     }
                 } else if stream.source.problems.is_empty() {
-                    if let Some(p) = missing_report(index.seen_manifests.get(&device.id)) {
+                    if let Some(p) =
+                        progress_problem(None, index.seen_manifests.get(&device.id), reported)
+                    {
                         stream.problem(p);
                     } else {
                         stream.source.awaiting = true;

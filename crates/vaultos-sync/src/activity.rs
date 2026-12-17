@@ -177,6 +177,27 @@ fn missing_report(seen: Option<&Seen>) -> Option<Problem> {
     Some(p)
 }
 
+// A later secret push cannot move the start of a continuing failure.
+// The sealed receipt is cleared on the first successful activity update.
+fn progress_problem(
+    head: Option<&Head>,
+    seen: Option<&Seen>,
+    prior: Option<&Vec<Problem>>,
+) -> Option<Problem> {
+    let mut problem = match head {
+        Some(h) => h.stalled(seen),
+        None => missing_report(seen),
+    }?;
+    if let Some(first) = prior
+        .into_iter()
+        .flatten()
+        .find(|p| p.from == problem.from && p.message == problem.message && p.at.is_some())
+    {
+        problem.at.clone_from(&first.at);
+    }
+    Some(problem)
+}
+
 impl Head {
     fn local_through(&self) -> AuditHead {
         let mut local = self.through.clone();
