@@ -1,4 +1,6 @@
-//! Linux user-unit configuration. Never start or stop a service implicitly.
+//! Linux user-unit configuration and guided setup.
+#[path = "setup.rs"]
+mod setup;
 use super::{prompt, say, Ctx, Fail, Process, Result, Stdio};
 use clap::Subcommand;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
@@ -14,6 +16,8 @@ const PLAINTEXT: &str = "vaultos-password";
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
+    /// Check this server, create or reuse its vault, start the service and pair
+    Setup(setup::Options),
     /// Configure one startup unlock. Reload systemd and restart vaultosd to apply
     #[command(subcommand)]
     AutoUnlock(AutoUnlock),
@@ -79,13 +83,19 @@ fn verified_password(ctx: &Ctx) -> Result<SecretString> {
     let password = if std::io::stdin().is_terminal() {
         prompt("Master password: ")?
     } else {
-        let input = vaultos_cli::read_stdin(8192, "Password input too long")?;
-        let line = input.strip_suffix('\n').unwrap_or(&input);
-        SecretString::new(line.strip_suffix('\r').unwrap_or(line))
+        stdin_password()?
     };
     check_line(&password)?;
     store.unlock(&password, None)?;
     store.lock();
+    Ok(password)
+}
+
+fn stdin_password() -> Result<SecretString> {
+    let input = vaultos_cli::read_stdin(8192, "Password input too long")?;
+    let line = input.strip_suffix('\n').unwrap_or(&input);
+    let password = SecretString::new(line.strip_suffix('\r').unwrap_or(line));
+    check_line(&password)?;
     Ok(password)
 }
 
@@ -248,6 +258,34 @@ impl Config {
             .ok_or_else(|| Fail::new("Unrecognized auto-unlock drop-in"))
     }
 
+    fn installed(&self, start: &str) -> Result<Method> {
+        let method = self.method(start)?;
+        fs_safe::open_unlock_file(&self.secrets.join(method.file()), false)?;
+        Ok(method)
+    }
+
+    /// Caller holds configure.lock and owner.lock. Publish the credential
+    /// before the drop-in, so a half-installed service can still start locked.
+    fn install(
+        &self,
+        method: Method,
+        start: &str,
+        password: &SecretString,
+        signals: &mut DeferredSignals,
+    ) -> Result<()> {
+        fs_safe::private_dir(&self.overrides)?;
+        let file = self.secrets.join(method.file());
+        method.stage(&file, password, signals)?.commit()?;
+        if let Err(e) = fs_safe::atomic_write(
+            &self.overrides.join(DROP_IN),
+            method.drop_in(start).as_bytes(),
+        ) {
+            remove(&file)?;
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     /// All managed credential writers hold this lock, so any staged file we
     /// find here was abandoned by a previous process (e.g. after SIGKILL).
     fn claim(&self) -> Result<fs_safe::LockFile> {
@@ -345,7 +383,11 @@ impl Rotation {
     }
 }
 
-pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let command = match command {
+        Command::Setup(options) => return setup::run(ctx, options),
+        Command::AutoUnlock(command) => command,
+    };
     let config = Config::new()?;
     let drop_in = config.overrides.join(DROP_IN);
     let start = || {
@@ -357,8 +399,7 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
         if fs_safe::regular_file(&drop_in, true, 16384)?.is_none() {
             return say("disabled");
         }
-        let method = config.method(&start()?)?;
-        fs_safe::open_unlock_file(&config.secrets.join(method.file()), false)?;
+        let method = config.installed(&start()?)?;
         return say(match method {
             Method::Systemd => "enabled (systemd user credential)",
             Method::Plaintext => "enabled (plaintext file)",
@@ -370,7 +411,6 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
     let _lock = config.claim()?;
     if let AutoUnlock::Enable { plaintext_file } = command {
         let start = start()?;
-        fs_safe::private_dir(&config.overrides)?;
         let _owner = ctx.own()?;
         let password = verified_password(ctx)?;
         let (method, obsolete) = if plaintext_file {
@@ -378,13 +418,8 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
         } else {
             (Method::Systemd, PLAINTEXT)
         };
-        let file = config.secrets.join(method.file());
-        method.stage(&file, &password, &mut signals)?.commit()?;
+        config.install(method, &start, &password, &mut signals)?;
         drop(password);
-        if let Err(e) = fs_safe::atomic_write(&drop_in, method.drop_in(&start).as_bytes()) {
-            remove(&file)?;
-            return Err(e.into());
-        }
         remove(&config.secrets.join(obsolete))?;
     } else {
         signals.block()?;

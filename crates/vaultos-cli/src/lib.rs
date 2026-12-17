@@ -153,6 +153,13 @@ pub struct Enroll {
 
 impl Enroll {
     pub fn prepare(self, data_dir: &Path) -> Result<(Enrollment, PathBuf)> {
+        let (request, file) = self.plan(data_dir)?;
+        prepare_private_file(&file, "--token-file")?;
+        Ok((request, file))
+    }
+
+    /// Validate even a later batch command without creating any directories.
+    pub fn plan(self, data_dir: &Path) -> Result<(Enrollment, PathBuf)> {
         let file = match self.token_file {
             Some(file) => file,
             None => agent_token_path(data_dir, &self.name).map_err(|_| Fail::usage(
@@ -179,7 +186,11 @@ impl Enroll {
                 "Use either --any-root or --roots",
             )?,
         };
-        prepare_private_file(&file, "--token-file")?;
+        if !file.is_absolute() || file.file_name().is_none() {
+            return Err(Fail::usage(
+                "--token-file must be an absolute path to a file",
+            ));
+        }
         fs_safe::regular_file(&file, true, u64::MAX)
             .map_err(|_| Fail::new("The token file must be a regular, unlinked file"))?;
         Ok((request, file))
@@ -231,7 +242,8 @@ pub fn prepare_private_file(file: &Path, flag: &str) -> Result<()> {
 }
 
 pub fn write_token(file: &Path, token: &SecretString) -> Result<()> {
-    let mut line = zeroize::Zeroizing::new(token.expose().as_bytes().to_vec());
+    let mut line = Zeroizing::new(Vec::with_capacity(token.len() + 1));
+    line.extend_from_slice(token.expose().as_bytes());
     line.push(b'\n');
     fs_safe::atomic_write(file, &line)?;
     Ok(())

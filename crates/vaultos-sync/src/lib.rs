@@ -13,7 +13,7 @@ mod scope;
 
 pub use authority::Role;
 use authority::{Authority, Change, Device, History, AUTHORITY};
-pub use git::GitRepo;
+pub use git::{validate_url, GitRepo};
 use scope::{project_tag, scope_error, Scopes, Transition};
 
 use age::secrecy::ExposeSecret;

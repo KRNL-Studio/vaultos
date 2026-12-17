@@ -16,8 +16,13 @@ use vaultos_core::agents::AccessReview;
 use vaultos_daemon::enrollment::Review;
 use vaultos_daemon::server::{run_embedded, Config, Handle};
 
-fn fixture() -> Env {
+pub(super) fn fixture() -> Env {
     let env = Env::with_vault();
+    install_tools(&env);
+    env
+}
+
+pub(super) fn install_tools(env: &Env) {
     let bin = env.root.join("tools with spaces");
     fs::create_dir(&bin).unwrap();
     let cli = env!("CARGO_BIN_EXE_vaultos");
@@ -37,10 +42,9 @@ fn fixture() -> Env {
     for helper in ["vaultos-mcp", "vaultos-agent"] {
         symlink(env!("CARGO_BIN_EXE_vaultos-agent"), bin.join(helper)).unwrap();
     }
-    env
 }
 
-fn connect(env: &Env, args: &[&str]) -> Out {
+pub(super) fn connect(env: &Env, args: &[&str]) -> Out {
     configured_connect(env, args, "", "")
 }
 
@@ -63,7 +67,7 @@ fn configured_connect(env: &Env, args: &[&str], claude_dir: &str, codex_home: &s
     )
 }
 
-fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
+pub(super) fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
     let cfg = Config {
         data_dir: env.data.clone(),
         idle_lock: None,

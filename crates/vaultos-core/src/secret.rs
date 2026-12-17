@@ -51,6 +51,32 @@ impl fmt::Debug for Key32 {
     }
 }
 
+fn json_len(value: &impl serde::Serialize) -> serde_json::Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 += b.len();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut n = Count(0);
+    serde_json::to_writer(&mut n, value)?;
+    Ok(n.0)
+}
+
+/// Size first so encoding a secret in a request or reply cannot reallocate
+/// a growing buffer and leave copies in the allocator.
+pub fn encode_json(
+    value: &impl serde::Serialize,
+) -> serde_json::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut bytes = zeroize::Zeroizing::new(vec![0u8; json_len(value)?]);
+    serde_json::to_writer(&mut bytes[..], value)?;
+    Ok(bytes)
+}
+
 /// Overwrites every string in `v`, a reply or request that may carry values, before it is
 /// dropped. Object keys are names, not values, and are kept.
 pub fn scrub_json(v: &mut serde_json::Value) {
@@ -157,21 +183,10 @@ impl SecretValue {
         let v = OpenValue(v);
         // Sized first, so the text is written once into memory that is already locked and
         // never passes through a growing buffer.
-        struct Count(usize);
-        impl std::io::Write for Count {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0 += b.len();
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut n = Count(0);
-        if serde_json::to_writer(&mut n, &*v).is_err() {
+        let Ok(len) = json_len(&*v) else {
             return SecretValue::default();
-        }
-        let mut buf = vec![0u8; n.0].into_boxed_slice();
+        };
+        let mut buf = vec![0u8; len].into_boxed_slice();
         lock_memory(buf.as_mut_ptr(), buf.len());
         if serde_json::to_writer(&mut buf[..], &*v).is_err() {
             buf.zeroize();

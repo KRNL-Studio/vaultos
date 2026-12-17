@@ -259,10 +259,8 @@ fn ssh_reuse_env(repo: &Path, remote: &str) -> Vec<(String, String)> {
     )]
 }
 
-/// Makes `dir` a checkout of the sync repository at `url`: a clone when the remote already
-/// has a branch, otherwise a new repository on `main` with `origin` set. Says whether it
-/// cloned. Commits need an author, so one is set for this checkout when Git has none.
-pub fn prepare(dir: &Path, url: &str, require_group: bool) -> Result<bool, String> {
+/// Check a private repo address without contacting the remote.
+pub fn validate_url(url: &str) -> Result<&str, String> {
     let url = url.trim();
     if url.is_empty() || url.len() > 2000 || url.starts_with('-') || url.contains(char::is_control)
     {
@@ -271,6 +269,14 @@ pub fn prepare(dir: &Path, url: &str, require_group: bool) -> Result<bool, Strin
     if scrub_urls(url) != url {
         return Err("Leave passwords and tokens out of the address; Git's credential helper or an SSH key signs in".into());
     }
+    Ok(url)
+}
+
+/// Makes `dir` a checkout of the sync repository at `url`: a clone when the remote already
+/// has a branch, otherwise a new repository on `main` with `origin` set. Says whether it
+/// cloned. Commits need an author, so one is set for this checkout when Git has none.
+pub fn prepare(dir: &Path, url: &str, require_group: bool) -> Result<bool, String> {
+    let url = validate_url(url)?;
     if dir.join(".git").exists() {
         return Err("This device already has a sync checkout".into());
     }
@@ -316,10 +322,7 @@ pub fn prepare(dir: &Path, url: &str, require_group: bool) -> Result<bool, Strin
             return Err(added.error);
         }
     }
-    if git(&["config", "user.email"]).out.is_empty() {
-        git(&["config", "user.name", "VaultOS Sync"]);
-        git(&["config", "user.email", "sync@vaultos.local"]);
-    }
+    GitRepo::new(dir).ensure_author()?;
     Ok(cloned)
 }
 
@@ -353,6 +356,26 @@ impl GitRepo {
 
     pub fn is_repo(&self) -> bool {
         self.dir.join(".git").exists()
+    }
+
+    /// A completed clone may still need its local author after interruption.
+    /// Preserve any configured name and email independently.
+    pub(super) fn ensure_author(&self) -> Result<(), String> {
+        for (key, default) in [
+            ("user.name", "VaultOS Sync"),
+            ("user.email", "sync@vaultos.local"),
+        ] {
+            if !self.git(&["config", "--get", key]).ok && !self.git(&["config", key, default]).ok {
+                return Err("Could not configure a Git author in this sync checkout".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Compare without exposing the configured URL in messages.
+    pub fn matches_origin(&self, url: &str) -> bool {
+        let r = self.git(&["config", "--get", "remote.origin.url"]);
+        r.ok && r.out == url.trim()
     }
 
     pub fn branch(&self) -> Option<String> {

@@ -2317,3 +2317,12 @@ fn human_admin_routes_to_the_running_store_and_falls_back_after_shutdown() {
 
 #[path = "cli/onboarding.rs"]
 mod onboarding;
+
+#[path = "cli/sessions.rs"]
+mod sessions;
+#[path = "cli/terminal.rs"]
+mod terminal;
+
+#[cfg(target_os = "linux")]
+#[path = "cli/setup.rs"]
+mod setup;

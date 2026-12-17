@@ -468,23 +468,8 @@ impl AsRef<[u8]> for Wiped {
     }
 }
 
-/// The reply as JSON, in a buffer sized up front so growing it leaves no copies behind.
 fn encode(v: &impl serde::Serialize) -> Zeroizing<Vec<u8>> {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0 += b.len();
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut n = Count(0);
-    let _ = serde_json::to_writer(&mut n, v);
-    let mut out = Zeroizing::new(Vec::with_capacity(n.0));
-    let _ = serde_json::to_writer(&mut *out, v);
-    out
+    vaultos_core::secret::encode_json(v).unwrap_or_default()
 }
 
 async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i32>) -> Reply {
@@ -812,7 +797,7 @@ impl Drop for Confirming<'_> {
     }
 }
 
-/// GET supplies prompt requirements only. POST always verifies fresh credentials
+/// GET supplies prompt requirements and a lock generation. POST verifies credentials
 /// and executes under the same store lock, even if the caller skipped GET.
 fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -> Reply {
     use vaultos_core::admin::Admin;
@@ -824,12 +809,29 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
+            // A public discriminator for this owner and unlock, never a credential.
+            // Check inside the same lock as the operation, including after a fast
+            // lock/unlock or a restart in the same desktop process.
+            let generation = || {
+                format!(
+                    "{}:{}",
+                    vaultos_core::crypto::sha256_hex(shared.token.as_bytes()),
+                    store.lock_count()
+                )
+            };
             let Some(request) = request else {
                 let required = store.uses_secret_key().map_err(|e| Reply::from_error(&e))?;
                 return Ok(Reply::ok(serde_json::json!({
-                    "secretKeyRequired": required, "desktopEnrollment": desktop
+                    "secretKeyRequired": required, "desktopEnrollment": desktop,
+                    "unlockGeneration": generation()
                 })));
             };
+            if request
+                .if_unlocked
+                .is_some_and(|expected| expected != generation())
+            {
+                return Err(Reply::error(423, "The vault locked during this session"));
+            }
             let key = if request.secret_key.is_empty() {
                 None
             } else {
@@ -845,6 +847,13 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if let Admin::ServerInfo = command {
+                return shared
+                    .autosync
+                    .server_info(store)
+                    .map(Reply::ok)
+                    .map_err(|e| Reply::error(409, e.message));
+            }
             if let Admin::Job(query) = command {
                 let result = shared
                     .jobs

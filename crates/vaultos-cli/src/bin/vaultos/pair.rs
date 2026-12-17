@@ -63,7 +63,7 @@ pub(super) fn password_line() -> Result<SecretString> {
     Ok(SecretString::new(text))
 }
 
-fn ask(prompt: &str) -> Result<String> {
+pub(super) fn ask(prompt: &str) -> Result<String> {
     eprint!("{prompt} ");
     std::io::stderr()
         .flush()
@@ -71,7 +71,12 @@ fn ask(prompt: &str) -> Result<String> {
     Ok(line()?.trim().to_owned())
 }
 
-fn required(value: Option<String>, interactive: bool, prompt: &str, flag: &str) -> Result<String> {
+pub(super) fn required(
+    value: Option<String>,
+    interactive: bool,
+    prompt: &str,
+    flag: &str,
+) -> Result<String> {
     match value {
         Some(s) => Ok(s),
         None if interactive => ask(prompt),
@@ -185,7 +190,36 @@ fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> 
     Ok(sync.pair_server(store, id, code, &reviewed, &tags)?)
 }
 
-pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Value> {
+pub(super) fn run(sync: &Sync, store: &mut Store, args: Pair) -> Result<Value> {
+    run_inner(sync, store, args, false)
+}
+
+/// Join only. Role and project review belong to the existing owner.
+#[cfg(target_os = "linux")]
+pub(super) fn server(
+    sync: &Sync,
+    store: &mut Store,
+    id: Option<String>,
+    code: Option<String>,
+    interactive: bool,
+) -> Result<Value> {
+    if store.sync_keys()?.is_none() {
+        return Err(Fail::new("Join an existing sync group before pairing"));
+    }
+    let args = Pair {
+        id,
+        code,
+        repo: None,
+        label: None,
+        role: None,
+        restrict: Vec::new(),
+        skip_restrictions: false,
+        non_interactive: !interactive,
+    };
+    run_inner(sync, store, args, true)
+}
+
+fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Result<Value> {
     let interactive = !args.non_interactive;
     if store.sync_keys()?.is_none() {
         if args.role.is_some() || !args.restrict.is_empty() || args.skip_restrictions {
@@ -227,6 +261,12 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
         sync.fetch()?;
     }
     let waiting = sync.pending(store)?;
+    if server {
+        if waiting["joining"] != true && waiting["awaitingApproval"] != true {
+            return Ok(json!({"identity": sync.identity(store)?}));
+        }
+        sync.resume_request(store)?;
+    }
     if waiting["awaitingApproval"] == true {
         let mut out = sync.push_remote(store, None)?;
         out["identity"] = sync.identity(store)?;
@@ -234,7 +274,7 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
     }
     let joining = waiting["joining"] == true;
     let me = sync.identity(store)?;
-    if !joining && me["role"] != "owner" {
+    if !joining && (server || me["role"] != "owner") {
         return Err(Fail::new("Only an owner device can approve a pairing"));
     }
     if interactive {
@@ -297,7 +337,7 @@ pub(super) fn run(sync: &Sync, store: &mut Store, mut args: Pair) -> Result<Valu
     out["approval"] = approval;
     if joining {
         out["identity"] = me;
-        if interactive {
+        if interactive && !server {
             eprintln!("Run vaultos sync pair on the owner, compare this device's code, then run vaultos sync pull here.");
         }
     }

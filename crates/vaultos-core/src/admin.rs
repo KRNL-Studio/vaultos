@@ -28,6 +28,10 @@ pub struct Request {
     pub password: SecretString,
     #[serde(default, with = "secret")]
     pub secret_key: SecretString,
+    /// Optional precondition, never authorization. A multi-command CLI must
+    /// stop if this owner locked (even if it was immediately unlocked again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unlocked: Option<String>,
     pub command: Admin,
 }
 
@@ -158,6 +162,7 @@ pub enum Admin {
         approve: bool,
     },
     Job(JobQuery),
+    ServerInfo,
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -196,6 +201,7 @@ impl Admin {
                 | Self::Connect { dry_run: true, .. }
                 | Self::AccessRequests
                 | Self::Job(_)
+                | Self::ServerInfo
                 | Self::Pending
         )
     }
@@ -316,6 +322,9 @@ impl Admin {
                 }
                 store.decide_access(&reviews, approve, VIA)?;
                 json!({ "approved": approve, "requests": reviews })
+            }
+            Self::ServerInfo => {
+                return Err(Error::invalid("Server status requires a running owner"))
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
             Self::Enroll(request) => {
