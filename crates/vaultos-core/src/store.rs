@@ -855,10 +855,14 @@ impl Store {
         Ok(self.disk_hash.as_deref() == Some(current.as_str()))
     }
 
-    fn commit(&mut self, mut next: State) -> Result<()> {
+    fn commit(&mut self, next: State) -> Result<()> {
         // A save records the audit head; one must never record "no head" over a log that
         // failed verification, or the next unlock would accept a cut-short log.
         self.reset_audit_if_needed()?;
+        self.save_anchored(next)
+    }
+
+    fn save_anchored(&mut self, mut next: State) -> Result<()> {
         let bytes = {
             let open = self.open.as_ref().ok_or(Error::Locked)?;
             encode(&open.keys, &mut next, open.audit_head.as_ref())?
@@ -892,6 +896,14 @@ impl Store {
     }
 
     fn mutate<R>(&mut self, f: impl FnOnce(&Keys, &mut State) -> Result<R>) -> Result<R> {
+        self.mutate_with(Self::commit, f)
+    }
+
+    fn mutate_with<R>(
+        &mut self,
+        commit: fn(&mut Self, State) -> Result<()>,
+        f: impl FnOnce(&Keys, &mut State) -> Result<R>,
+    ) -> Result<R> {
         let open = self.open.as_ref().ok_or(Error::Locked)?;
         let mut next = self.pending.as_ref().unwrap_or(&open.state).clone();
         let r = f(&open.keys, &mut next)?;
@@ -899,7 +911,7 @@ impl Store {
             self.pending = Some(next);
             return Ok(r);
         }
-        self.commit(next)?;
+        commit(self, next)?;
         Ok(r)
     }
 

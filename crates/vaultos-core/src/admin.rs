@@ -159,6 +159,10 @@ pub enum Admin {
     },
     Job(JobQuery),
     Activity(Box<crate::activity::Query>),
+    AcknowledgeRestart {
+        device: String,
+        entry: u64,
+    },
     ShareActivity {
         enabled: bool,
     },
@@ -201,6 +205,7 @@ impl Admin {
                 | Self::AccessRequests
                 | Self::Job(_)
                 | Self::Activity(_)
+                | Self::AcknowledgeRestart { .. }
                 | Self::Pending
         )
     }
@@ -323,7 +328,7 @@ impl Admin {
                 json!({ "approved": approve, "requests": reviews })
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
-            Self::Activity(_) => {
+            Self::Activity(_) | Self::AcknowledgeRestart { .. } => {
                 return Err(Error::invalid("Activity needs the owner’s sync reader"))
             }
             Self::ShareActivity { enabled } => {

@@ -372,6 +372,8 @@ impl Event {
 /// A first failing sequence, never text from the failing entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
     pub from: u64,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +385,7 @@ pub struct Problem {
 impl Problem {
     pub fn new(from: u64, message: impl Into<String>) -> Self {
         Self {
+            restart: false,
             from,
             message: message.into(),
             at: None,

@@ -239,10 +239,12 @@ The sending device shares new activity with owners by default during normal
 sync. The human can pause with `vaultos audit --sharing off` and resume with
 `--sharing on`. Paused entries stay local. Use `--device local` for this
 machine. `--verify` checks all devices even when filtering. Exit 2 means
-an integrity problem, a restart or a device syncing secrets without updating
-activity. Exit 3 means coverage is incomplete because of a pause, retention
-or a pending report. Compare the listed times and sequences with a private
-backup. Never paste raw log lines into chat. They can contain commands, paths
+an integrity problem, a restart awaiting review or a sharing failure.
+Exit 3 means incomplete coverage, including a current pause or an unsent
+tail. Compare the listed times and sequences with a private backup.
+Only the human owner should acknowledge a checked restart, using
+`vaultos audit --device DEVICE_ID --acknowledge-restart ENTRY` with the
+first entry shown in the warning. This decision is local to that owner. Never paste raw log lines into chat. They can contain commands, paths
 and diagnostics. An activity warning alone does not stop secret sync.
 
 ## Troubleshooting

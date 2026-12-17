@@ -224,8 +224,12 @@ fn append_locked(
 /// Moves the log (if any) to `audit-v4.{label}-{time}-{random}.log`. Call under the lock.
 fn set_aside(dir: &Path, label: &str) -> Result<()> {
     let from = dir.join(FILE);
-    if regular_file(&from, true, MAX_LOG_BYTES)?.is_none() {
-        return Ok(());
+    // Rename the directory entry itself, even if it is too large to
+    // verify, a directory, or a link. Never open or follow the target.
+    match std::fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("cannot inspect the audit log")(e)),
+        Ok(_) => {}
     }
     let stamp: String = now_iso().chars().filter(char::is_ascii_digit).collect();
     let to = dir.join(format!(

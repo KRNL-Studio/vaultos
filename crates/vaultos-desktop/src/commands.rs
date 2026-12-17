@@ -137,6 +137,7 @@ fn changes(channel: &str) -> bool {
             | "previewEnv"
             | "cancelEnv"
             | "activity"
+            | "acknowledgeRestart"
             | "history"
             | "chooseFolder"
             | "syncStatus"
@@ -749,6 +750,12 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             let query = serde_json::from_value(a.get(0).clone()).map_err(|_| "Invalid activity filter")?;
             let page = store(app, move |s| vaultos_sync::activity::read(s, &query)).await?;
             Ok(json!(page))
+        }
+        "acknowledgeRestart" => {
+            let device = a.str(0, "device")?;
+            let entry = a.get(1).as_u64().ok_or("Choose a restart entry")?;
+            app.gate("acknowledge an activity log restart").await?;
+            sync_call(app, move |sync, store| sync.acknowledge_restart(store, &device, entry)).await
         }
         "setActivitySharing" => {
             let enabled = a.get(0).as_bool().ok_or("Choose whether to share activity")?;

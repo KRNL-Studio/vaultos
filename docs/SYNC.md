@@ -263,27 +263,32 @@ read its own local activity. It cannot open another device's activity.
 
 To pause, turn off **Share this device’s activity** on the sending device or
 run `vaultos audit --sharing off` there. Resume with `--sharing on`.
-Entries recorded during the pause stay local. Owners see the pause and any
-resulting gap. This setting does not turn on automatic sync or background
-access. Ranges recorded before this device became an owner count as
-excluded. Removing or demoting a device cannot revoke earlier copies.
+The next push sends entries that were queued before the pause. Entries
+recorded during the pause stay local. Owners see the pause and any
+resulting gap. Both count as incomplete coverage for `--verify`. This setting
+does not turn on automatic sync or background access. Ranges recorded
+before this device became an owner count as excluded. Removing or demoting a device cannot revoke earlier copies.
 Owners keep already received history with removed devices marked **removed**.
 
 Automatic rounds attach new activity to signed heartbeat commits, usually
-within 15 minutes while devices are online and polling. Idle activity
-adds no commits. A manual push or `sync now` can send waiting entries sooner.
+on a 15-minute schedule while devices are online and polling. Frequent
+secret pushes report the latest local sequence without cutting a small
+segment on each push. Idle activity adds no commits. A manual push or
+`sync now` can send waiting entries sooner.
 The Git tree keeps up to 384 segments per sender. That covers four days
-at one segment per 15 minutes. Frequent manual pushes or a busy device can
-shorten that period. Each segment holds at most 256 entries and at most
-128 KiB before encryption. One round sends at most eight segments.
+at one segment per 15 minutes. Frequent manual pushes or enough events to
+fill multiple segments per round can shorten that period. Each segment holds
+at most 256 entries and at most 128 KiB before encryption. One round sends at most eight segments.
 Git history can retain old ciphertext indefinitely. The repository
 reveals device ids, sequence ranges, sharing status, upload times and
-approximate sizes. Project names, key names and actions are encrypted.
+approximate sizes. The heartbeat includes the latest local sequence even
+during a pause. Project names, key names and actions are encrypted.
 
 Order follows each device's sequence even if its clock runs backwards. The
-display uses recorded times to merge devices and flags large clock differences
-or delivery delays over 15 minutes. Times on different machines cannot prove
-the order of simultaneous events.
+display uses recorded times to merge devices. It flags times more than
+15 minutes in the future and backwards jumps over 15 minutes. A delayed
+delivery alone says little about the clock. Times on different machines
+cannot prove the order of simultaneous events.
 
 If verification fails, expand the status or run `vaultos audit --verify`.
 Compare each affected device, sequence and trusted time with the sending
@@ -296,17 +301,24 @@ checkpoint. Activity shows the restart time and keeps the earlier receipts.
 New entries follow them in the device timeline even when the local file
 started again at entry one. When the numbers differ, each row also shows
 the entry number in the local log (`localSeq` in JSON).
-If the device cannot verify the local file yet,
-it can send a signed warning. The owner also sees a warning if a newer
-verified secret manifest arrives without a matching activity checkpoint,
-unless the device signed a pause. Secret records still sync and undergo their
-own checks. An idle group adds no activity commits.
+After checking the restart against the device and a backup, choose
+**Acknowledge restart** or run
+`vaultos audit --device DEVICE_ID --acknowledge-restart ENTRY` with the
+first entry shown in the warning. Each owner records this decision locally.
+It applies only to that signed restart. Other problems remain visible.
+
+The signed heartbeat reports the checkpoint revision, latest local sequence
+and whether sharing failed. An unsent tail or a device awaiting its first
+report means coverage is incomplete. A failure, a report ahead of the
+checkpoint, or an unexplained newer secret manifest raises a warning.
+Secret records still sync and undergo their own checks.
 
 The owner's private receipts pin the device's certified audit key, ranges and
 accepted ciphertext. A compromised server can conceal events or lie about
 future entries, but it cannot replace received history on an intact owner.
-The owner cannot detect a withheld tail it never saw. Restoring or losing the
-owner's local receipts also loses their protection against replay. See the
+The owner cannot detect a withheld tail if even the signed report is
+withheld. The sync index warns when an expected archive is missing. Restoring
+or losing the owner's local receipts also loses their protection against replay. See the
 [signature and storage details](audit/CRYPTO.md#audit-log).
 
 ## Routine use
@@ -382,7 +394,7 @@ vault. The checkout contains the following files.
 | `recipients.txt` | Public age keys, checked against the signed device set |
 | `records/<hash>.age`, `tombstones/<hash>.age` | Project-encrypted records and deletions named by the SHA-256 of their references |
 | `manifests/<id>.json` | Signed counters, observed pushes, history references, scope snapshots, ciphertext digests, tags and originating writers |
-| `peers/<id>.json` | Signed heartbeat with time, counts and an optional nudge address |
+| `peers/<id>.json` | Signed heartbeat with time, counts, activity progress and an optional nudge address |
 
 Project tags link files in the same project without publishing project or
 item names. Signatures cover ciphertext digests. The authenticated local
@@ -435,7 +447,9 @@ Investigate integrity failures or restore trusted copies.
 
 A normal push journals the names it is changing in `sync-push.journal`.
 The next push, pull or automatic round finishes these writes before trusting
-any of them. A bad journal MAC excuses nothing. For rotations, VaultOS stages
+any of them. In a shared folder, VaultOS ignores unfinished temporary writes
+for known record, tombstone and manifest names. It can remove stale temporary
+files after one hour. A bad journal MAC excuses nothing. For rotations, VaultOS stages
 encrypted bytes under `sync-rotation/` in the private data directory. An
 authenticated transition binds the old digests, replacement manifest, history
 and marker.

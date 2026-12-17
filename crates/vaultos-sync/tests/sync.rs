@@ -1155,3 +1155,128 @@ fn scoped_removal_requires_narrowing_and_accepts_confirmation_from_a_lagging_pee
     assert!(c.sync.pull(&mut c.store, true, false).is_err());
     assert_eq!(a.fingerprint(), b.fingerprint());
 }
+
+#[test]
+fn folder_sync_ignores_only_generated_temporary_names_and_prunes_stale_files() {
+    let (_root, repo, mut a, mut b) = pair();
+    a.set("Example", "BEFORE", "synthetic");
+    a.push();
+    let temp = |dir: &str, name: &str| repo.join(dir).join(format!(".{name}.{}", "ab".repeat(12)));
+    let old = temp("records", &format!("{}.age", "a".repeat(64)));
+    let fresh = temp("manifests", &format!("{}.json", "1".repeat(16)));
+    vaultos_core::fs_safe::atomic_write(&old, b"interrupted").unwrap();
+    let stale = std::fs::File::options().write(true).open(&old).unwrap();
+    stale
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    drop(stale);
+    std::fs::write(&fresh, b"partial").unwrap();
+    let target = format!("{}.age", "b".repeat(64));
+    let records = repo.join("records");
+    let live = vaultos_core::fs_safe::StagedWrite::new(&records.join(&target), b"pending").unwrap();
+    let active = records
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .find(|f| vaultos_core::fs_safe::StagedWrite::is_temporary_for(&f.file_name(), &target))
+        .unwrap()
+        .path();
+    std::fs::File::options()
+        .write(true)
+        .open(&active)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    b.pull();
+    assert!(
+        active.exists(),
+        "leave a live writer alone despite an old timestamp"
+    );
+    drop(live);
+    #[cfg(unix)]
+    assert!(!old.exists());
+    assert!(fresh.exists());
+    b.set("Example", "AFTER", "synthetic");
+    b.push();
+    a.pull();
+    assert!(a.keys("Example").contains(&"AFTER".into()));
+    let unrelated = temp("records", "notes");
+    std::fs::write(&unrelated, b"leave").unwrap();
+    assert!(b.sync.pull(&mut b.store, true, false).is_err());
+    assert!(unrelated.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_audit_log_is_preserved_without_following_links_or_blocking_pull() {
+    let (root, _repo, mut a, mut b) = pair();
+    let external = root.path().join("external");
+    std::fs::write(&external, b"untouched").unwrap();
+    let file = b.store.data_dir().join(vaultos_core::audit::FILE);
+    for key in ["LARGE", "LINK", "DIRECTORY"] {
+        a.set("Example", key, "synthetic");
+        a.push();
+        b.store.lock();
+        if file.exists() {
+            std::fs::remove_file(&file).unwrap();
+        }
+        match key {
+            "LARGE" => std::fs::File::create(&file)
+                .unwrap()
+                .set_len(256 * 1024 * 1024 + 1)
+                .unwrap(),
+            "LINK" => std::os::unix::fs::symlink(&external, &file).unwrap(),
+            _ => std::fs::create_dir(&file).unwrap(),
+        }
+        b.store
+            .unlock(&SecretString::new("synthetic-sync-password"), None)
+            .unwrap();
+        assert!(b.store.audit_problem().is_some());
+        assert!(b
+            .pull()
+            .activity_warnings
+            .iter()
+            .any(|p| p.message.contains("local audit log")));
+        assert!(b.keys("Example").contains(&key.into()));
+        assert_eq!(std::fs::read(&external).unwrap(), b"untouched");
+        assert_eq!(
+            b.store.verify_audit().unwrap().1[0].action,
+            vaultos_core::audit::RESET
+        );
+        assert!(b.push().activity_warning.is_none());
+        assert!(a.pull().activity_warnings.iter().any(|p| p.restart));
+    }
+}
+
+#[test]
+fn failed_audit_reset_during_pull_keeps_the_original_vault_anchor() {
+    let (_root, _repo, mut a, mut b) = pair();
+    b.store
+        .audit("reveal", "Example/ANCHORED", "human")
+        .unwrap();
+    b.store.create_project("Local", "human").unwrap();
+    let log = b.store.data_dir().join(vaultos_core::audit::FILE);
+    let lock = b
+        .store
+        .data_dir()
+        .join(format!(".{}.flock", vaultos_core::audit::FILE));
+    b.store.lock();
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let password = SecretString::new("synthetic-sync-password");
+    b.store.unlock(&password, None).unwrap();
+    assert!(b.store.audit_problem().is_some());
+    a.set("Example", "NEW", "synthetic");
+    a.push();
+    assert!(!b.pull().activity_warnings.is_empty());
+    assert!(b.keys("Example").contains(&"NEW".into()));
+    assert!(b.store.audit_problem().is_some());
+    b.store.lock();
+    std::fs::remove_dir(lock).unwrap();
+    std::fs::remove_file(log).unwrap();
+    b.store.unlock(&password, None).unwrap();
+    assert!(
+        b.store.audit_problem().is_some(),
+        "the original anchor still detects deletion"
+    );
+}

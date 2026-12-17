@@ -8,6 +8,8 @@ use vaultos_core::crypto::{open_raw, seal_raw};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Receipt {
     pub signed: SignedHead,
+    #[serde(default)]
+    pub observed_authority: Option<String>,
     pub parts: Vec<Part>,
     // Kept for receipt files saved before range-aware coverage reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,6 +26,14 @@ pub(super) struct Receipt {
 pub(super) struct Archive {
     pub received: BTreeMap<String, Receipt>,
     pub published: Option<SignedHead>,
+    #[serde(default)]
+    pub published_commit: Option<String>,
+    #[serde(default)]
+    pub lost: bool,
+    #[serde(default)]
+    pub reports: BTreeMap<String, Progress>,
+    #[serde(default)]
+    pub acknowledged: BTreeMap<String, Vec<Restart>>,
     #[serde(default, deserialize_with = "read_problems")]
     pub problems: BTreeMap<String, Vec<Problem>>,
 }
@@ -67,6 +77,14 @@ impl Receipt {
 }
 
 impl Archive {
+    pub(super) fn restart_problems(&self, id: &str, restarts: &[Restart]) -> Vec<Problem> {
+        restarts
+            .iter()
+            .filter(|r| !self.acknowledged.get(id).is_some_and(|ack| ack.contains(r)))
+            .map(Restart::problem)
+            .collect()
+    }
+
     pub fn load(dir: &Path, keys: &Keys) -> Result<Self> {
         let file = dir.join(STATE_FILE);
         if regular_file(&file, true, MAX_VAULT_BYTES)?.is_none() {
@@ -99,11 +117,72 @@ impl Archive {
     }
 }
 
+pub(super) fn missing_archive() -> Problem {
+    Problem::new(1, "The private activity archive was lost. Restore a trusted backup to recover earlier receipts, including removed devices")
+}
+
 fn checkpoint_issue() -> Problem {
     Problem::new(1, "The private activity archive could not be read or saved")
 }
 
 impl Sync {
+    /// Human owner only. Remember the exact authenticated boundary on
+    /// this owner, without advancing any receipt or hiding other problems.
+    pub fn acknowledge_restart(&self, store: &Store, device: &str, entry: u64) -> Result<Value> {
+        let _guard = self.try_hold()?;
+        let keys = self.keys(store)?;
+        let auth = self.authority(&keys)?;
+        auth.require_owner(&keys.machine_id)?;
+        let mut archive = self.activity_archive(&keys, false)?;
+        let invalid =
+            || SyncError::plain("No unacknowledged restart at that entry for this device");
+        let devices = auth.audit_devices();
+        let writer = devices.get(device).ok_or_else(invalid)?;
+        let (signed, restarts) = if device == keys.machine_id {
+            let published = archive.published.as_ref().ok_or_else(invalid)?;
+            (published, &published.head.restarts)
+        } else {
+            let receipt = archive.received.get(device).ok_or_else(invalid)?;
+            (&receipt.signed, &receipt.restarts)
+        };
+        if !signed.verify(writer, auth.root()) {
+            return Err(invalid());
+        }
+        let boundary = restarts
+            .iter()
+            .find(|r| r.previous.seq + 1 == entry)
+            .ok_or_else(invalid)?;
+        let acknowledged = archive.acknowledged.entry(device.to_owned()).or_default();
+        if acknowledged.contains(boundary) {
+            return Err(invalid());
+        }
+        acknowledged.push(boundary.clone());
+        archive.save(self, &keys)?;
+        Ok(json!({"device": device, "acknowledged": entry}))
+    }
+
+    // A server can reconstruct its outgoing pin from the signed
+    // checkout. Owner history cannot be reconstructed from a rolling
+    // window, so preserve the damaged file and persist the loss warning.
+    pub(super) fn activity_archive(&self, keys: &Keys, writing: bool) -> Result<Archive> {
+        let expected = self.read_index(keys)?.activity_archive_expected;
+        let mut archive = match Archive::load(&self.data_dir, keys) {
+            Ok(a) => a,
+            Err(_) if writing => {
+                let file = self.data_dir.join(STATE_FILE);
+                let backup = self.data_dir.join(format!(
+                    "activity-damaged-{}.enc",
+                    hex(&random_array::<8>())
+                ));
+                std::fs::rename(file, backup).map_err(|_| publish::unavailable())?;
+                Archive::default()
+            }
+            Err(e) => return Err(e),
+        };
+        archive.lost |= expected && archive.received.is_empty();
+        Ok(archive)
+    }
+
     /// A replacement identity cannot authenticate the old receipts. Preserve
     /// both the index and ciphertexts together, without traversing any links.
     pub(crate) fn set_aside_activity(&self) -> Result<()> {
@@ -155,7 +234,12 @@ impl Sync {
     ) -> std::result::Result<bool, Problem> {
         let old = archive.received.get(&device.id);
         let previous = old.map(|r| &r.signed.head);
-        let signed = match self.activity_head(auth, device, previous) {
+        let signed = match self.activity_head(
+            auth,
+            device,
+            previous,
+            old.and_then(|r| r.observed_authority.as_deref()),
+        ) {
             Ok(Some(s)) => s,
             Ok(None) => return Ok(false),
             Err(p) => {
@@ -264,15 +348,25 @@ impl Sync {
                 added.push(part.clone());
             }
         }
-        if previous == Some(h) || !problems.is_empty() {
+        if !problems.is_empty() {
             return Ok(false);
         }
-        let skew = ms(&h.at).is_some_and(|t| (now_ms() - t).abs() > SKEW_MS);
+        if previous == Some(h) {
+            if let Some(r) = archive.received.get_mut(&device.id) {
+                if r.observed_authority.as_deref() != Some(auth.head()) {
+                    r.observed_authority = Some(auth.head().into());
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let skew = ms(&h.at).is_some_and(|t| t > now_ms() + SKEW_MS);
         let state = archive
             .received
             .entry(device.id.clone())
             .or_insert_with(|| Receipt {
                 signed: signed.clone(),
+                observed_authority: None,
                 parts: Vec::new(),
                 restarts: Vec::new(),
                 gap: None,
@@ -286,6 +380,7 @@ impl Sync {
             }
         }
         state.signed = signed;
+        state.observed_authority = Some(auth.head().into());
         state.parts.extend(added);
         state.gap = None;
         state.gaps = gaps;
@@ -298,9 +393,12 @@ impl Sync {
         if auth.require_owner(&keys.machine_id).is_err() {
             return Ok(Vec::new());
         }
-        let mut archive = Archive::load(&self.data_dir, keys)?;
-        let index = self.read_index(keys)?;
+        let mut archive = self.activity_archive(keys, true)?;
+        let mut index = self.read_index(keys)?;
         let mut warnings = Vec::new();
+        if archive.lost {
+            warnings.push(missing_archive());
+        }
         let mut changed = false;
         for device in auth.devices.values().filter(|d| d.id != keys.machine_id) {
             let mut problems = Vec::new();
@@ -309,12 +407,16 @@ impl Sync {
                 Err(p) => problems.insert(0, p),
             }
             let head = archive.received.get(&device.id).map(|r| &r.signed.head);
-            if head.is_some() || problems.is_empty() {
-                problems.extend(progress_problem(
-                    head,
-                    index.seen_manifests.get(&device.id),
-                    archive.problems.get(&device.id),
-                ));
+            if problems.is_empty() {
+                let status =
+                    self.progress(device, head, index.seen_manifests.get(&device.id), &archive);
+                problems.extend(status.problem);
+                if let Some(report) = status.report {
+                    if archive.reports.get(&device.id) != Some(&report) {
+                        archive.reports.insert(device.id.clone(), report);
+                        changed = true;
+                    }
+                }
             }
             if problems.is_empty() {
                 changed |= archive.problems.remove(&device.id).is_some();
@@ -323,7 +425,7 @@ impl Sync {
                 changed = true;
             }
             if let Some(receipt) = archive.received.get(&device.id) {
-                problems.extend(receipt.restarts.iter().map(Restart::problem));
+                problems.extend(archive.restart_problems(&device.id, &receipt.restarts));
             }
             for mut p in problems {
                 p.message = format!(
@@ -335,6 +437,10 @@ impl Sync {
         }
         if changed {
             archive.save(self, keys)?;
+        }
+        if !archive.received.is_empty() && !index.activity_archive_expected {
+            index.activity_archive_expected = true;
+            self.write_index(keys, &mut index)?;
         }
         Ok(warnings)
     }

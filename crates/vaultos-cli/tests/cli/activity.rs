@@ -105,6 +105,12 @@ fn activity_json_text_filters_and_sharing_controls() {
         false
     );
     assert_eq!(env.admin(&["audit", "--json"]).json()["sharing"], false);
+    let paused = env.admin(&["audit", "--verify", "--json"]);
+    assert_eq!(paused.code, 3);
+    assert_eq!(
+        serde_json::from_str::<Value>(&paused.stdout).unwrap()["complete"],
+        false
+    );
     assert_eq!(
         env.admin(&["audit", "--sharing", "on", "--json"]).json()["sharing"],
         true
@@ -201,12 +207,14 @@ fn activity_follow_releases_the_lock_streams_matches_and_stops_on_damage() {
         }
     });
     let first = receive.recv_timeout(Duration::from_secs(10));
-    // This separate owner must be able to open and append while following.
-    let off = env.admin(&["--secret-key-file", &kit, "audit", "--sharing", "off"]);
+    // A second owner must be able to open while following. Pausing
+    // would now intentionally stop --verify with incomplete coverage.
+    let parallel = env.admin(&["--secret-key-file", &kit, "audit", "--verify"]);
     // The follower must authenticate again without a second key prompt or read.
     std::fs::remove_file(&kit).unwrap();
     let mut store = Store::new(&env.data).unwrap();
     store.unlock(&SecretString::new(PW), Some(&key)).unwrap();
+    store.audit("review", "Example App", "human").unwrap();
     store
         .audit("reveal", "Example App/SECOND", "human")
         .unwrap();
@@ -232,7 +240,7 @@ fn activity_follow_releases_the_lock_streams_matches_and_stops_on_damage() {
     assert!(status.contains("entry 7"));
     assert!(!status.contains(VALUE));
     assert!(receive.recv_timeout(Duration::from_secs(1)).is_err());
-    assert_eq!(off.code, 0);
+    assert_eq!(parallel.code, 0);
     let first: Value = serde_json::from_str(&first.expect("initial row")).unwrap();
     let second: Value = serde_json::from_str(&next.expect("new row")).unwrap();
     assert_eq!(first["seq"], 3);
@@ -281,10 +289,8 @@ fn activity_through_a_live_owner_requires_the_human_password() {
         .unwrap();
 }
 
-#[test]
-fn activity_verify_distinguishes_coverage_and_lists_every_failure_before_gaps() {
+fn paired_activity(env: &Env) -> (Store, vaultos_sync::Sync, Store, vaultos_sync::Sync, Value) {
     use vaultos_sync::{Role, Sync};
-    let env = Env::with_vault();
     let mut owner = Store::new(&env.data).unwrap();
     owner.unlock(&SecretString::new(PW), None).unwrap();
     let repo = env.data.join("sync-repository");
@@ -311,6 +317,70 @@ fn activity_verify_distinguishes_coverage_and_lists_every_failure_before_gaps() 
     local.push_local(&owner).unwrap();
     remote.push_local(&server).unwrap();
     local.pull(&mut owner, true, false).unwrap();
+    (owner, local, server, remote, peer)
+}
+
+#[test]
+fn activity_acknowledges_only_the_requested_restart_and_later_damage_still_fails() {
+    let env = Env::with_vault();
+    let (mut owner, local, mut server, remote, peer) = paired_activity(&env);
+    let device = peer["id"].as_str().unwrap();
+    server.audit("reveal", "Example/BEFORE", "human").unwrap();
+    remote.push_local(&server).unwrap();
+    local.pull(&mut owner, true, false).unwrap();
+    let seq = server.activity_head().unwrap().seq + 1;
+    server.lock();
+    std::fs::remove_file(server.data_dir().join(vaultos_core::audit::FILE)).unwrap();
+    server.unlock(&SecretString::new(PW), None).unwrap();
+    server.audit("reveal", "Example/AFTER", "human").unwrap();
+    remote.push_local(&server).unwrap();
+    local.pull(&mut owner, true, false).unwrap();
+    drop(owner);
+    let verify = ["audit", "--verify", "--json"];
+    let issue = env.admin(&verify);
+    assert_eq!(issue.code, 2);
+    assert!(issue.stdout.contains("restarted"));
+    let ack = |n: u64| {
+        env.admin(&[
+            "audit",
+            "--device",
+            device,
+            "--acknowledge-restart",
+            &n.to_string(),
+            "--json",
+        ])
+    };
+    assert_ne!(ack(seq + 1).code, 0);
+    assert_eq!(ack(seq).json()["acknowledged"], seq);
+    assert_ne!(ack(seq).code, 0);
+    let accepted = env.admin(&verify);
+    assert_eq!(accepted.code, 0, "{}", accepted.stdout);
+    assert!(accepted.stdout.contains("BEFORE") && accepted.stdout.contains("AFTER"));
+    let mut owner = Store::new(&env.data).unwrap();
+    owner.unlock(&SecretString::new(PW), None).unwrap();
+    server.audit("reveal", "Example/NEXT", "human").unwrap();
+    remote.push_local(&server).unwrap();
+    assert!(local
+        .pull(&mut owner, true, false)
+        .unwrap()
+        .activity_warnings
+        .is_empty());
+    drop(owner);
+    let header = local.repo().join(format!("audit/{device}.json"));
+    std::fs::write(header, b"changed").unwrap();
+    let altered = env.admin(&verify);
+    assert_eq!(altered.code, 2);
+    assert!(altered
+        .stdout
+        .contains("Invalid signed activity checkpoint"));
+    assert!(!altered.stdout.contains("restarted"));
+}
+
+#[test]
+fn activity_verify_distinguishes_coverage_and_lists_every_failure_before_gaps() {
+    let env = Env::with_vault();
+    let (mut owner, local, mut server, remote, peer) = paired_activity(&env);
+    let repo = local.repo();
     server.set_activity_sharing(false).unwrap();
     server
         .audit("reveal", "Example/PRIVATE", "agent:codex")

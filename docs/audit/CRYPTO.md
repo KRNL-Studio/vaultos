@@ -159,7 +159,9 @@ timestamps. It never forwards an original line or its free-form detail.
   overlaps and the latest checkpoint with its private receipts. A full window
   of 384 segments may drop only an old prefix. The signed boundary records
   the last expired sequence and its membership history. The receiver checks
-  the audience before reporting lost coverage. An audit-signed resume event
+  the audience before reporting lost coverage. An owner pins the device-list
+  prefix observed when it accepted each window. Newly claimed ranges and
+  expiries cannot move behind that prefix. An audit-signed resume event
   identifies a pause. Other unexplained holes are integrity failures.
 * A restart binds the old device-wide checkpoint, a verified local starting
   checkpoint and a recording time. The receiver verifies the original local
@@ -168,16 +170,27 @@ timestamps. It never forwards an original line or its free-form detail.
   sequence. The owner retains earlier restart mappings when the window rolls.
   A writer that cannot verify the local log can sign an unavailable status
   without advancing its sequence.
-* Before a fetch, the publisher sets aside uncommitted activity files and
-  restores the committed versions. A leftover segment can complete an older
+* The signed heartbeat’s `activity` object carries `revision`, the checkpoint
+  revision, `latest`, the local sequence before batching, and `failed`.
+  The owner compares the local sequence with the signed window after
+  reversing any restart mapping. Missing progress after an earlier report,
+  a rollback or a failed publication raises an integrity warning. A pending
+  tail counts as incomplete. A peer without activity support can still sync.
+* Before a fetch, the publisher sets aside uncommitted activity files for
+  all devices and restores the committed versions. A leftover segment can
+  complete an older
   committed checkpoint only if the signed digest matches and the audience
   is still current. The writer checks the exact header and segment bytes
-  against the Git commit before pinning them.
+  against the Git commit before pinning them. When a pin outlives the
+  checkout’s copy, the sender can restore those exact ciphertexts from
+  the pinned commit and verify their digests before republishing.
 * The owner keeps original ciphertext under `activity-segments/SHA256.age`.
   `activity-state.enc` seals the certified heads, ranges, digests and
   verification status with the normal raw XChaCha20-Poly1305 box, using the
   group root as associated data and the sync index key derivation with
-  purpose `activity`. A publisher also pins its own checkpoint here.
+  purpose `activity`. It also seals the publisher’s own checkpoint, the Git
+  commit, accepted reports and exact acknowledged restart boundaries. The
+  MAC-protected sync index records whether the owner expects an archive.
   Rollback detection assumes an intact local archive. It cannot establish
   a tail the receiver never observed or tell whether a compromised writer
   truthfully recorded a new event.

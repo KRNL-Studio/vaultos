@@ -62,7 +62,7 @@ function renderActivity() {
         const statuses = checks.querySelector("ul");
         statuses.replaceChildren();
         const needsAttention = result.devices.some(d => d.problems.length);
-        const gaps = result.devices.some(d => d.gaps.length);
+        const gaps = result.devices.some(d => d.gaps.length || (!d.removed && d.sharing === false));
         const skew = result.devices.some(d => d.skew);
         const count = result.devices.length;
         const label = count === 1 ? "1 device" : count + " devices";
@@ -85,6 +85,26 @@ function renderActivity() {
                     : issue.after ? " after " + recorded(issue.after) : "";
                 problem.textContent = "From entry " + issue.from + when + " · " + issue.message;
                 li.appendChild(problem);
+                if (issue.restart) {
+                    const accept = el('<button type="button" class="btn ghost">Acknowledge restart</button>');
+                    accept.setAttribute("aria-label", "Acknowledge restart on " + name + " at entry " + issue.from);
+                    accept.onclick = async () => {
+                        if (loading) return;
+                        busy(true);
+                        try {
+                            await human("acknowledgeRestart", d.id, issue.from);
+                            if (!current()) return;
+                            busy(false);
+                            await load();
+                            refresh.focus();
+                        } catch (e) {
+                            if (!current()) return;
+                            busy(false);
+                            error.textContent = cleanError(e);
+                        }
+                    };
+                    li.appendChild(accept);
+                }
             }
             for (const gap of d.gaps) {
                 const note = el('<p class="note"></p>');
@@ -92,7 +112,7 @@ function renderActivity() {
                 li.appendChild(note);
             }
             const status = el('<p class="note"></p>');
-            if (d.awaiting && d.sharing !== null) status.textContent = "Waiting for the next verified pull.";
+            if (d.awaiting && d.sharing !== null) status.textContent = "Waiting for the rest of this device’s activity.";
             else if (d.sharing === null) status.textContent = "No entries received yet.";
             else if (!d.problems.length) {
                 status.textContent = d.gaps.length ? "Available entries verified."
@@ -100,7 +120,7 @@ function renderActivity() {
             }
             if (d.excluded) status.textContent += " " + d.excluded + " entries were recorded when this device wasn’t an owner.";
             if (d.sharing === false && !d.removed) status.textContent += " Sharing paused.";
-            if (d.skew) status.textContent += " The clock differs or delivery was delayed. Entries keep their device order.";
+            if (d.skew) status.textContent += " Check this device’s clock. Entries keep their device order.";
             if (status.textContent) li.appendChild(status);
             statuses.appendChild(li);
         }

@@ -849,6 +849,13 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if let Admin::AcknowledgeRestart { device, entry } = command {
+                let result = shared
+                    .autosync
+                    .acknowledge_restart(store, &device, entry)
+                    .map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(result));
+            }
             if let Admin::Activity(query) = command {
                 let page = shared
                     .autosync

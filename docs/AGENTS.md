@@ -443,10 +443,16 @@ time when available. It never repairs a log.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Verified, with no known gaps in the history available to this owner |
-| 2 | Integrity problem, log restart or activity stopped while secrets kept syncing |
+| 2 | Integrity problem, unacknowledged log restart or reported sharing failure |
 | 3 | No integrity failure, but some activity was paused, expired or has yet to arrive |
 
-In JSON, inspect each device’s `problems` and `gaps`. The available entries
+After checking a reported restart, the human owner can acknowledge that
+boundary with `vaultos audit --device DEVICE_ID --acknowledge-restart ENTRY`.
+Use the id and first affected entry from the warning. This records the
+decision on this owner only. Future restarts require separate review.
+
+In JSON, inspect each device’s `problems` and `gaps`. A current pause,
+a pending batch or an older peer without a checkpoint gives exit 3. The available entries
 can be `verified` even when coverage is incomplete (`complete` is false).
 Entries outside this device’s time as an owner count as `excluded`.
 See [activity across devices](SYNC.md#activity-across-devices) for coverage

@@ -183,8 +183,7 @@ pub fn opaque(reference: &str) -> String {
 }
 
 /// The files sync writes, by repository path. Anything else in its folders (Finder's
-/// .DS_Store, an editor's backup, an interrupted write's temporary file) is not sync's: it is
-/// never signed, decrypted, committed or deleted.
+/// .DS_Store or an editor's backup) is never signed, decrypted or committed.
 fn sync_file(rel: &str) -> bool {
     if matches!(rel, "recipients.txt" | MARKER | AUTHORITY) {
         return true;
@@ -197,6 +196,30 @@ fn sync_file(rel: &str) -> bool {
         "machines" | "manifests" | "peers" | "revoked" => named(file, 16, ".json"),
         _ => false,
     }
+}
+
+/// A shared folder has no Git index to distinguish an interrupted
+/// atomic write from an unexpected file. Accept only our exact staging
+/// names for valid targets and never follow links or touch fresh writes.
+fn folder_temporary(repo: &Path, rel: &str) -> bool {
+    let Some((dir, name)) = rel.split_once('/') else {
+        return false;
+    };
+    let Some((target, _)) = name.strip_prefix('.').and_then(|s| s.rsplit_once('.')) else {
+        return false;
+    };
+    if !sync_file(&format!("{dir}/{target}"))
+        || !vaultos_core::fs_safe::StagedWrite::is_temporary_for(name.as_ref(), target)
+    {
+        return false;
+    }
+    let path = repo.join(rel);
+    if !matches!(regular_file(&path, true, MAX_VAULT_BYTES), Ok(Some(_))) {
+        return false;
+    }
+    #[cfg(unix)]
+    vaultos_core::fs_safe::StagedWrite::prune_temporary(&path, target);
+    true
 }
 
 fn in_sync_dir(rel: &str) -> bool {
@@ -664,6 +687,10 @@ struct Journal {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Index {
+    // Omitted on old indexes so their MAC still verifies. A missing
+    // optional archive must never look like an empty first installation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    activity_archive_expected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authority: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -1338,7 +1365,8 @@ impl Sync {
         // one, this account made it and it is ignored. One that arrived in a commit came from
         // a peer or the remote and is refused like any unsigned change, as is every one when
         // Git cannot say.
-        let tracked = if self.git.is_repo() {
+        let git = self.git.is_repo();
+        let tracked = if git {
             self.git
                 .tracked_paths(&["records", "tombstones", "manifests"])
                 .ok()
@@ -1346,6 +1374,9 @@ impl Sync {
             None
         };
         let refused = |name: &str| {
+            if !git && folder_temporary(&self.repo, name) {
+                return false;
+            }
             tracked.as_ref().is_none_or(|t| {
                 t.iter()
                     .any(|f| f == name || f.strip_prefix(name).is_some_and(|r| r.starts_with('/')))
@@ -2046,7 +2077,11 @@ impl Sync {
         let beat = self.activity_heartbeat(
             store,
             &keys,
-            commit.ok && refreshed,
+            if commit.ok {
+                refreshed
+            } else {
+                activity::Refresh::Idle
+            },
             commit.ok && manual,
             &mut staged.wrote,
         );
@@ -2512,6 +2547,13 @@ impl Sync {
         if let Some(auth) = &checked.authority {
             plan.activity_warnings = self.receive_activity(&keys, auth);
         }
+        if store.audit_problem().is_some() {
+            plan.activity_warnings
+                .push(vaultos_core::activity::Problem::new(
+                    1,
+                    "This device could not verify its local audit log. Check Activity",
+                ));
+        }
         if plan.added.is_empty()
             && plan.updated.is_empty()
             && plan.deleted.is_empty()
@@ -2655,7 +2697,7 @@ impl Sync {
         self.refresh_heartbeat(store).map(|_| ())
     }
 
-    fn refresh_heartbeat(&self, store: &Store) -> Result<bool> {
+    fn refresh_heartbeat(&self, store: &Store) -> Result<activity::Refresh> {
         self.ensure_dirs()?;
         let keys = self.keys(store)?;
         let idx = self.read_index(&keys)?;
@@ -2677,12 +2719,10 @@ impl Sync {
             "sourceCommit": if repo { self.git.last_commit(&format!("manifests/{}.json", keys.machine_id)) } else { None },
         });
         let path = self.dir("peers").join(format!("{}.json", keys.machine_id));
+        let mut refresh = activity::Refresh::Due;
         if let Ok(previous) = read_json(&path, MAX_SMALL) {
             let old = &previous["beat"];
-            beat["at"] = old["at"].clone();
-            if old == &beat
-                && ms(str_of(old, "at"))
-                    .is_some_and(|at| (0..HEARTBEAT_REFRESH_MS).contains(&(now_ms() - at)))
+            if str_of(old, "machineId") == keys.machine_id
                 && verify_signed(
                     &keys.signing_public(),
                     HEARTBEAT_CONTEXT,
@@ -2690,13 +2730,24 @@ impl Sync {
                     str_of(&previous, "signature"),
                 )
             {
-                return Ok(false);
+                beat["at"] = old["at"].clone();
+                if let Some(progress) = old.get("activity") {
+                    beat["activity"] = progress.clone();
+                }
+                if ms(str_of(old, "at"))
+                    .is_some_and(|at| (0..HEARTBEAT_REFRESH_MS).contains(&(now_ms() - at)))
+                {
+                    if old == &beat {
+                        return Ok(activity::Refresh::Idle);
+                    }
+                    refresh = activity::Refresh::Changed;
+                }
             }
         }
         beat["at"] = json!(now_iso());
         let signed = json!({ "beat": beat, "signature": keys.sign(HEARTBEAT_CONTEXT, &beat) });
         write_json(&path, &signed)?;
-        Ok(true)
+        Ok(refresh)
     }
 
     /// The other devices' heartbeats, verified against their trusted keys.

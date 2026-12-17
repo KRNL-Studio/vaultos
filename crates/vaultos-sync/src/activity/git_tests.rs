@@ -412,6 +412,7 @@ fn activity_polls_batch_with_heartbeats_and_paused_entries_stay_private() {
     assert_eq!(server.poll()["committed"], false);
     assert_eq!(server.sync.git.head(), head);
     owner.pull();
+    server.audit("PENDING_BEFORE_PAUSE");
     server.store.set_activity_sharing(false).expect("pause");
     server.audit("LOCAL_ONLY");
     server.push();
@@ -425,6 +426,12 @@ fn activity_polls_batch_with_heartbeats_and_paused_entries_stay_private() {
             .sharing,
         Some(false)
     );
+    assert!(!page.complete);
+    assert!(page
+        .entries
+        .iter()
+        .any(|r| r.keys == ["PENDING_BEFORE_PAUSE"]));
+    assert!(!page.entries.iter().any(|r| r.keys == ["LOCAL_ONLY"]));
     server.store.set_activity_sharing(true).expect("resume");
     server.audit("SHARED_AGAIN");
     server.push();
@@ -497,6 +504,13 @@ fn fill_window(server: &mut Peer, size: usize) -> usize {
     h["head"]["revision"] = json!(h["head"]["revision"].as_u64().expect("revision") + 1);
     h["signature"] = json!(keys.sign(b"vaultos/v4/sync-audit-head/1\0", &h["head"]));
     write_json(&server.head_path(server), &h).expect("signed directory");
+    server.change_heartbeat(
+        "activity",
+        json!({
+            "revision":h["head"]["revision"], "latest":previous.seq, "failed":false
+        }),
+    );
+    paths.push(server.heartbeat());
     let commit = server
         .sync
         .git
@@ -824,3 +838,6 @@ fn git_excluding_activity_never_blocks_a_heartbeat_or_a_secret() {
 
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+
+#[path = "continuity_tests.rs"]
+mod continuity_tests;

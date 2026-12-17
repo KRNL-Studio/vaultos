@@ -71,7 +71,11 @@
         // Enough real, signed events to cross the first page.
         for (let i = 0; i < 41; i++) await window.vault.reveal("Example App", "DEMO_API_KEY");
         await click("Activity");
-        await text("Log verified");
+        // The live region can still announce an earlier refresh.
+        const heading = await query(".activity-checks summary");
+        const headline = label => until(() => heading.textContent.startsWith(label)
+            && !document.querySelector(".activity-head button").disabled, label);
+        await headline("Log verified");
         await text("You used DEMO_API_KEY in Example App");
         const list = await query(".activity-list");
         assert(list.children.length === 40, "Activity loads one page at a time");
@@ -103,6 +107,7 @@
         assert(sharing.checked, "new activity is shared by default");
         sharing.click();
         await text("You paused activity sharing");
+        await headline("History incomplete");
         assert(!sharing.checked, "the sharing setting persists when the page reloads");
         sharing.click();
         await text("You turned on activity sharing");
@@ -110,6 +115,7 @@
         // Exercise the verification list with the same IPC shape as the
         // multi-device Git tests, without damaging the flow's live vault.
         const activity = window.vault.activity;
+        const acknowledge = window.vault.acknowledgeRestart;
         const issues = [];
         try {
             window.vault.activity = async request => {
@@ -124,12 +130,22 @@
                 return page;
             };
             await click("Refresh");
-            await text("History incomplete");
+            await headline("History incomplete");
             await text("Entries 2–8");
+            issues.push({ from: 9, message: "The device restarted its activity log", restart: true, at: "2026-01-02T10:00:00Z" });
+            window.vault.acknowledgeRestart = async (id, entry) => {
+                assert(id === "peer" && entry === 9, "acknowledge only the selected device and entry");
+                issues.shift();
+            };
+            await click("Refresh");
+            await headline("Verification problem");
+            await click("Acknowledge restart on Server at entry 9");
+            await headline("History incomplete");
+            assert(!issues.length, "an acknowledged restart leaves coverage gaps visible");
             issues.push({ from: 12, message: "Altered activity segment", at: "2026-01-02T12:00:00Z" },
                 { from: 18, message: "Missing activity checkpoint", after: "2026-01-02T13:00:00Z" });
             await click("Refresh");
-            await text("Verification problem");
+            await headline("Verification problem");
             const checks = await query(".activity-checks details");
             assert(checks.open, "the verification details open when a source has a problem");
             const source = checks.querySelector("li");
@@ -139,9 +155,10 @@
             assert(source.innerText.indexOf("Missing activity checkpoint") < source.innerText.indexOf("Entries 2–8"), "failures appear before known gaps");
         } finally {
             window.vault.activity = activity;
+            window.vault.acknowledgeRestart = acknowledge;
         }
         await click("Refresh");
-        await text("Log verified");
+        await headline("Log verified");
         await ui("log", "Activity verified, filtered and paged. Sharing paused and resumed. Failures listed before coverage gaps.");
         (await button("Projects", false)).click();
         await button("Example App", false);

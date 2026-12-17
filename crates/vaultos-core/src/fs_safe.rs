@@ -194,6 +194,53 @@ impl StagedWrite {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
+    #[cfg(unix)]
+    fn lock_temporary(file: &File) -> bool {
+        // SAFETY: the borrowed File keeps the descriptor open throughout flock.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// Best-effort cleanup for shared sync folders. Keep a live writer's
+    /// file even if its clock is slow. Refuse links and recheck the inode
+    /// after taking the same advisory lock as the writer.
+    #[cfg(unix)]
+    pub fn prune_temporary(path: &Path, target: &str) {
+        if !path
+            .file_name()
+            .is_some_and(|n| Self::is_temporary_for(n, target))
+        {
+            return;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return;
+        };
+        if !Self::lock_temporary(&file) {
+            return;
+        }
+        let (Ok(held), Ok(Some(named))) =
+            (file.metadata(), regular_file(path, true, MAX_VAULT_BYTES))
+        else {
+            return;
+        };
+        if held.dev() == named.dev()
+            && held.ino() == named.ino()
+            && held.uid() == crate::session::euid()
+            && held.mode() & 0o7777 == 0o600
+            && held
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= 3600)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     pub fn new(file: &Path, bytes: &[u8]) -> Result<Self> {
         regular_file(file, true, u64::MAX)?;
         let dir = file.parent().unwrap_or(Path::new("."));
@@ -209,6 +256,10 @@ impl StagedWrite {
         let file_handle = opts
             .open(&tmp)
             .map_err(Error::io("cannot create a temporary file"))?;
+        // Cleanup of old sync temporaries can skip this file while
+        // its writer is alive. Unsupported locks never prevent a save.
+        #[cfg(unix)]
+        Self::lock_temporary(&file_handle);
         let mut staged = Self {
             target: file.to_owned(),
             temporary: tmp,

@@ -862,6 +862,11 @@ impl Ctx {
                     if let Admin::Activity(query) = command {
                         return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
                     }
+                    if let Admin::AcknowledgeRestart { device, entry } = command {
+                        let repo = vaultos_sync::default_repo(&self.data_dir)?;
+                        return Ok(vaultos_sync::Sync::new(&self.data_dir, &repo)
+                            .acknowledge_restart(&open.store, &device, entry)?);
+                    }
                     // Preserve the usual human-unlock cleanup, except for previews.
                     if first
                         && !matches!(
@@ -1258,7 +1263,11 @@ impl Ctx {
         for (name, bytes) in index.into_iter().chain(log) {
             fs_safe::atomic_write(&target.join(name), &bytes)?;
         }
-        vaultos_sync::activity::backup(dir, target)?;
+        let skipped = vaultos_sync::activity::backup(dir, target)?;
+        if skipped > 0 {
+            eprintln!("The activity backup is incomplete. Skipped {skipped} damaged or unreadable activity segments.");
+            return say("Encrypted vault, audit log, sync index and available activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.");
+        }
         say("Encrypted vault, audit log, sync index and received activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.")
     }
 
