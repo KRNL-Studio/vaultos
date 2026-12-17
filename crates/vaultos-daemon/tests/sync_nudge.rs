@@ -71,12 +71,12 @@ impl Running {
         self.owner.owner("GET", "/status", None).expect("status")["sync"].take()
     }
 
-    fn wait_for_round(&self, previous: &Value, timeout: u64) -> Value {
+    fn wait_for(&self, timeout: u64, done: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + Duration::from_secs(timeout);
         loop {
             let s = self.status();
             assert_ne!(s["halted"], true, "unexpected autosync refusal");
-            if s["state"] == "OK" && &s["lastSyncAt"] != previous {
+            if s["running"] == false && done(&s) {
                 return s;
             }
             assert!(
@@ -119,21 +119,19 @@ fn setup(root: &Path, label: &str, remote: &Path) -> (PathBuf, Store, Sync, Valu
     (home, store, sync, setup["identity"].clone())
 }
 
-#[test]
-fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling() {
-    let root = tempfile::tempdir().expect("test directory");
-    let remote = root.path().join("remote.git");
+fn paired(root: &Path) -> [(PathBuf, Store, Sync); 2] {
+    let remote = root.join("remote.git");
     assert!(Command::new("git")
         .args(["init", "--bare", "--quiet", "-b", "main"])
         .arg(&remote)
-        .env("HOME", root.path())
+        .env("HOME", root)
         .env("GIT_ALLOW_PROTOCOL", "file")
         .status()
         .expect("init bare repo")
         .success());
-    let (primary, mut a, sa, ia) = setup(root.path(), "primary", &remote);
+    let (primary, mut a, sa, ia) = setup(root, "primary", &remote);
     assert_eq!(sa.push_remote(&a, None).expect("start")["delivered"], true);
-    let (server, mut b, sb, ib) = setup(root.path(), "server", &remote);
+    let (server, mut b, sb, ib) = setup(root, "server", &remote);
     sb.approve(
         &mut b,
         ia["id"].as_str().expect("id"),
@@ -155,6 +153,66 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         "human",
     )
     .expect("enable synthetic autosync");
+    [(primary, a, sa), (server, b, sb)]
+}
+
+#[test]
+fn a_nudge_cannot_hide_an_undelivered_push() {
+    let root = tempfile::tempdir().expect("test directory");
+    let [(_, mut a, sa), (server, mut b, sb)] = paired(root.path());
+    // Fetches still work, but the first automatic push cannot reach its destination.
+    assert!(Command::new("git")
+        .current_dir(sb.repo())
+        .args(["remote", "set-url", "--push", "origin"])
+        .arg(root.path().join("missing.git"))
+        .status()
+        .expect("set synthetic push URL")
+        .success());
+    let put = |store: &mut Store, project: &str| {
+        store.create_project(project, "human").expect("project");
+        store
+            .set_item(
+                project,
+                &vaultos_core::Fields {
+                    key: "EXAMPLE".into(),
+                    value: Some(vaultos_core::SecretString::new("synthetic-only")),
+                    ..Default::default()
+                },
+                "human",
+            )
+            .expect("record");
+    };
+    put(&mut b, "Unsent");
+    drop(b);
+    let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("loopback")
+        .local_addr()
+        .expect("address");
+    let receiver = Running::start(&server, &port.to_string());
+    let failed = receiver.wait_for(15, |s| s["state"] == "PUSH_NOT_DELIVERED");
+    assert!(failed["error"].is_string());
+    assert!(failed["lastSyncAt"].is_null());
+    assert_eq!(failed["sent"], 1);
+    put(&mut a, "Incoming");
+    assert_eq!(
+        sa.push_remote(&a, None).expect("incoming push")["delivered"],
+        true
+    );
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+    socket.send_to(&[1], port).expect("nudge");
+    let received = receiver.wait_for(10, |s| s["received"]["added"] == 1);
+    for field in ["state", "error", "lastSyncAt", "lastAttemptAt", "sent"] {
+        assert_eq!(received[field], failed[field], "{field}");
+    }
+    let divergence = sb.git.divergence().expect("divergence");
+    assert_eq!(divergence.behind, 0);
+    assert!(divergence.ahead > 0);
+}
+
+#[test]
+fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling() {
+    let root = tempfile::tempdir().expect("test directory");
+    let [(primary, a, sa), (server, b, sb)] = paired(root.path());
     drop(a);
     drop(b);
 
@@ -163,22 +221,27 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         .local_addr()
         .expect("address");
     let receiver = Running::start(&server, &port.to_string());
-    let first = receiver.wait_for_round(&Value::Null, 15);
+    let first = receiver.wait_for(15, |s| s["state"] == "OK");
     assert_eq!(first["intervalSeconds"], 30);
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("loopback sender");
+    // A pull-only round no longer updates the last full attempt timestamp.
+    // Observe fetches directly in the disposable checkout instead.
+    let fetch_head = sb.repo().join(".git/FETCH_HEAD");
+    std::fs::remove_file(&fetch_head).expect("clear previous fetch");
     for bad in [&[][..], &[0], &[1, 2], &[1; 1024]] {
         socket.send_to(bad, port).expect("bad frame");
     }
     std::thread::sleep(Duration::from_millis(400));
     let after_bad = receiver.status();
-    assert_eq!(after_bad["lastAttemptAt"], first["lastAttemptAt"]);
+    assert!(!fetch_head.exists());
     assert_eq!(after_bad["running"], false);
     let sender = Running::start(&primary, &port.to_string());
     let started = Instant::now();
     sender.push("IMMEDIATE");
-    let received = receiver.wait_for_round(&first["lastSyncAt"], 10);
+    let received = receiver.wait_for(10, |s| s["received"]["added"] == 1);
+    assert!(fetch_head.exists());
     assert!(started.elapsed() < Duration::from_secs(15));
-    assert_eq!(received["received"]["added"], 1);
+    assert_eq!(received["lastSyncAt"], first["lastSyncAt"]);
     assert_eq!(received["sent"], 0);
     assert_eq!(
         sa.git.head(),
@@ -193,16 +256,16 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         socket.send_to(&[1], port).expect("notification");
     }
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(receiver.status()["lastSyncAt"], received["lastSyncAt"]);
-    let coalesced = receiver.wait_for_round(&received["lastSyncAt"], 10);
-    assert_eq!(coalesced["received"]["added"], 0);
+    assert_eq!(receiver.status()["received"], received["received"]);
+    let coalesced = receiver.wait_for(10, |s| s["received"]["added"] == 0);
+    assert_eq!(coalesced["lastSyncAt"], first["lastSyncAt"]);
     assert_eq!(sa.git.head(), sb.git.head());
 
     // No outgoing UDP on this push. A normal interval still fetches the
     // change, and receiving an earlier nudge did not postpone that poll.
     let sender = Running::start(&primary, "off");
     sender.push("POLL");
-    let poll = receiver.wait_for_round(&coalesced["lastSyncAt"], 40);
+    let poll = receiver.wait_for(40, |s| s["lastSyncAt"] != first["lastSyncAt"]);
     assert!(
         started.elapsed() >= Duration::from_secs(24),
         "unexpected early round"

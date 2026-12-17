@@ -111,6 +111,16 @@ struct State {
     next: Option<Instant>,
 }
 
+impl State {
+    fn received(&mut self, plan: &vaultos_sync::Plan) {
+        self.received = Some(json!({
+            "added": plan.added.len(),
+            "updated": plan.updated.len(),
+            "deleted": plan.deleted.len(),
+        }));
+    }
+}
+
 #[derive(Debug)]
 pub struct AutoSync {
     repo: PathBuf,
@@ -392,12 +402,16 @@ impl AutoSync {
         let unlocked = shared.with_store(|store| store.is_unlocked());
         let mut s = self.st();
         s.running = false;
-        s.last_attempt_at = Some(attempt_at.clone());
+        if !pull_only {
+            s.last_attempt_at = Some(attempt_at.clone());
+        }
         let mut halt = None;
         match outcome {
-            Ok((plan, push, problems)) => {
-                let delivered = push.as_ref().is_none_or(|p| p["delivered"] == true);
-                let pushed = push.unwrap_or_default();
+            // A nudge confirms only the incoming changes. In particular it
+            // can't turn a failed push into a successful sync or reset retries.
+            Ok((plan, None, _)) => s.received(&plan),
+            Ok((plan, Some(pushed), problems)) => {
+                let delivered = pushed["delivered"] == true;
                 let failure = (!delivered).then(|| {
                     pushed["code"]
                         .as_str()
@@ -405,7 +419,7 @@ impl AutoSync {
                         .unwrap_or("PUSH_NOT_DELIVERED")
                         .to_owned()
                 });
-                let retried = !pull_only && Self::retry(&mut s, failure.as_deref());
+                let retried = Self::retry(&mut s, failure.as_deref());
                 s.state = if delivered {
                     "OK"
                 } else {
@@ -427,11 +441,7 @@ impl AutoSync {
                     }));
                 }
                 let sent = pushed["written"].as_u64().unwrap_or(0) as usize;
-                s.received = Some(json!({
-                    "added": plan.added.len(),
-                    "updated": plan.updated.len(),
-                    "deleted": plan.deleted.len(),
-                }));
+                s.received(&plan);
                 s.sent = Some(sent);
                 s.conflicts = 0;
                 s.peer_problems = problems;
@@ -519,11 +529,7 @@ impl AutoSync {
         let plan = shared.with_store(|store| sync.reload_and_pull(store, false))?;
         if pull_only {
             // Never turn a forged nudge into a push or a notification loop.
-            return Ok((
-                plan,
-                None,
-                shared.with_store(|store| sync.peer_problems(store)),
-            ));
+            return Ok((plan, None, Vec::new()));
         }
         let staged = shared.with_store(|store| -> Result<_, SyncError> {
             let id = sync.identity(store)?["id"]
