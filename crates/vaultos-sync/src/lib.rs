@@ -684,7 +684,9 @@ struct Index {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transition: Option<Transition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    discarded_changes: Vec<control::AccessChange>,
+    abandoned_heads: Vec<control::AbandonedHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discarded_changes: Vec<control::Discarded>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     control_audit: Vec<control::Outcome>,
     format: u64,
@@ -1280,6 +1282,7 @@ impl Sync {
         let authority = if version == MARKER_VERSION {
             let auth = self.authority(keys)?;
             auth.require_member(keys)?;
+            idx.check_withheld_delivered(&auth)?;
             Some(auth)
         } else {
             if keys.group.is_some()
@@ -1595,6 +1598,9 @@ impl Sync {
                 .retain(|_, e| e.epoch == scopes.epoch(&e.project));
             idx.scopes = scopes.clone();
             idx.authority = authority.as_ref().map(|auth| auth.head().to_owned());
+            if let Some(auth) = &authority {
+                idx.promote_superseded_discards(auth)?;
+            }
             for a in &accepted {
                 idx.seen_manifests.insert(
                     a.id.clone(),
@@ -2776,7 +2782,7 @@ impl Sync {
             "fingerprint": store.content_fingerprint()?,
             "lastPush": idx.last_push,
             "controlPending": idx.control_pending(),
-            "discardedChanges": idx.discarded_changes,
+            "discardedChanges": idx.discarded_changes.iter().map(control::Discarded::summary).collect::<Vec<_>>(),
             "incoming": plan.as_ref().map(|p| json!({
                 "added": p.added.len(),
                 "updated": p.updated.len(),
@@ -2869,6 +2875,7 @@ impl Sync {
             let code = match str_of(&out, "code") {
                 "PAIRING_REQUIRED" => "PAIRING_REQUIRED",
                 "UNSUPPORTED_REPOSITORY" => "UNSUPPORTED_REPOSITORY",
+                "CONTROL_DELIVERED" => "CONTROL_DELIVERED",
                 _ => "SIGNATURE_INVALID",
             };
             state(&mut out, code, Some(e));
@@ -2902,16 +2909,7 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
-        if out["discardedChanges"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-        {
-            state(
-                &mut out,
-                "CONTROL_DISCARDED",
-                Some("Access change discarded. Review the current access and retry, or run vaultos sync dismiss DEVICE_ID_OR_PROJECT_TAG".into()),
-            );
-        } else if out["controlPending"] == true {
+        if out["controlPending"] == true {
             state(
                 &mut out,
                 "CONTROL_PENDING",
@@ -2919,6 +2917,15 @@ impl Sync {
                     "A signed access change is awaiting delivery. Run vaultos sync push, or vaultos sync cancel to abandon it"
                         .into(),
                 ),
+            );
+        } else if out["discardedChanges"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            state(
+                &mut out,
+                "CONTROL_DISCARDED",
+                Some("Access change discarded. Review the current access and retry, or run vaultos sync dismiss DEVICE_ID_OR_PROJECT_TAG".into()),
             );
         } else if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
             state(

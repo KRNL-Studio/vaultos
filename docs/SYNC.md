@@ -348,7 +348,7 @@ vault. The checkout contains the following files.
 | Path | Contents |
 | --- | --- |
 | `vaultos-sync.json` | `VaultOS-Preview`, sync version 4 and a generation after a control change |
-| `devices.json` | Owner-signed history of devices, roles, removals and project policies |
+| `devices.json` | Owner-signed history of devices, roles, removals, project policies and signed abandonments (`void`) |
 | `machines/<id>.json` | A public identity and, for new devices, a signed request bound to this group |
 | `recipients.txt` | Public age keys, checked against the signed device set |
 | `records/<hash>.age`, `tombstones/<hash>.age` | Project-encrypted records and deletions named by the SHA-256 of their references |
@@ -357,23 +357,37 @@ vault. The checkout contains the following files.
 
 Project tags link files in the same project without publishing project or
 item names. Signatures cover ciphertext digests. The authenticated local
-`sync-index.json` remembers the history head, scopes and manifest counters,
-and keys local record hashes so a copy cannot be used to guess values.
+`sync-index.json` remembers the history head, abandoned history heads, scopes
+and manifest counters, and keys local record hashes so a copy cannot be used to
+guess values.
 Back it up with the vault. Losing the index loses rollback protection for
 changes since enrollment. See the [cryptographic specification](audit/CRYPTO.md#sync-format-4).
 
 ## Stop conditions
 
 Finish the initial push and any outstanding Git commits before changing
-access. If a peer pushes first, VaultOS discards the unpublished access
-change, records `sync_discard` in the audit log, and reports `REMOTE_CHANGED`.
-Discarded changes remain visible as `CONTROL_DISCARDED` in `sync status`,
-autosync and the desktop app across later regular sync rounds until you retry
-and deliver the change or acknowledge it with `vaultos sync dismiss TARGET`.
-Run `vaultos sync pull`, review the current devices and projects, then repeat
-the change. Any restrictions already delivered during pairing remain in force.
-A normal sync can continue. Keep `sync-index.json` intact so rollback detection
-still works.
+access. In a non-Git sync folder, access changes apply immediately, report as
+completed and write their audit entries right away. Over Git, if a peer pushes
+first, VaultOS discards the unpublished access change, records `sync_discard`
+in the audit log, and reports `REMOTE_CHANGED`. Discarded changes remain
+visible as `CONTROL_DISCARDED` in `sync status`, autosync and the desktop app
+across later regular sync rounds until you retry and deliver the change or
+dismiss it with `vaultos sync dismiss TARGET`. If the discarded change had
+already been prepared for pushing, `vaultos sync dismiss` checks the remote
+(refusing while offline) and publishes an owner-signed `void` replacement at
+the same history position so neither this device nor any peer can accept the
+withheld entry later. Until Git confirms delivery of that replacement,
+`dismiss` reports `dismissed: false` and `dismissPending: true`, exits nonzero,
+and keeps the notice visible. Once delivered, VaultOS audits `sync_dismiss` and
+records the abandoned history head in `sync-index.json` so any history
+containing it is refused. If a withheld change lands on the remote before its
+replacement is delivered, pulls stop with `CONTROL_DELIVERED`, and `dismiss` or
+`cancel` reports `deliveredOnRemote: true` and audits the delivery so you can
+pull, review access and undo it with a normal removal or change. Run
+`vaultos sync pull`, review the current devices and projects, then repeat the
+change. Any restrictions already delivered during pairing remain in force. A
+normal sync can continue. Keep `sync-index.json` intact so rollback and replay
+detection still work.
 
 A manual push refuses a stale checkout. Pull first. Git refuses automatic
 rebases across changes to the format, device history or recipients. Preserve
@@ -398,12 +412,21 @@ authenticated transition binds the old digests, replacement manifest, history
 and marker.
 
 VaultOS prepares device and project access changes in a private detached Git
-checkout under `sync-control-*/`. The live branch, history pin, counters and
-merge state advance only after Git confirms the exact commit reached the
-remote. If a push stops or its response is lost, keep the private data
-directory, index and Git checkout together. Run `vaultos sync push` to
-finish a `CONTROL_PENDING` change, or `vaultos sync cancel` to abandon an
-undelivered pending change. VaultOS checks for a previous delivery before
-retrying or canceling and clears any stale staging worktree it created. If
+checkout under `sync-control-*/`, refusing symlinks or paths outside its own
+staging folder. The live branch, history pin, counters and merge state advance
+only after Git confirms the exact commit reached the remote. If a push stops or
+its response is lost, keep the private data directory, index and Git checkout
+together. Run `vaultos sync push` to finish a `CONTROL_PENDING` change, or
+`vaultos sync cancel` to abandon an undelivered pending change. An unprepared
+local staging step can be canceled offline, but once a signed entry has been
+prepared for pushing, `vaultos sync cancel` refuses while the remote is
+unreachable, checks whether the remote already received the entry, and
+publishes an owner-signed `void` replacement at the same history position
+through the same pending-until-delivered path. Until Git confirms delivery of
+the `void` replacement, `cancel` reports `canceled: false` and
+`cancelPending: true`, exits nonzero, and keeps the notice visible; if the
+withheld entry reached the remote first, `cancel` reports
+`deliveredOnRemote: true` so you can undo it normally. VaultOS clears any stale
+staging worktree it created without touching unrelated worktrees. If
 interrupted during migration, retry `sync migrate`.
 Finish outstanding access changes and rotations before a portable backup.
