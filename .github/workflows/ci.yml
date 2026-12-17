@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the desktop app's Linux libraries (WebKitGTK, tray, shortcut)
@@ -74,14 +74,7 @@ jobs:
       - name: Upgrade a released vault and exchange changes across the sync migration
         env:
           RELEASED_MAIN: b4dff7554d3fc4a016d2ce56b9511d6923d4fc89
-        run: |
-          cp target/debug/vaultos "$RUNNER_TEMP/vaultos-current"
-          git fetch --no-tags --depth=1 origin "$RELEASED_MAIN"
-          mkdir "$RUNNER_TEMP/released-main"
-          git archive "$RELEASED_MAIN" | tar -x -C "$RUNNER_TEMP/released-main"
-          cargo build --locked --manifest-path "$RUNNER_TEMP/released-main/Cargo.toml" \
-            --target-dir "$GITHUB_WORKSPACE/target" -p vaultos-cli --bin vaultos
-          node scripts/test-project-values-compat.mjs --released target/debug/vaultos "$RUNNER_TEMP/vaultos-current"
+        run: sh scripts/test-released-upgrade.sh
       - name: Package the Linux build
         if: runner.os == 'Linux'
         run: npm run dist:linux
@@ -98,6 +91,64 @@ jobs:
             dist/*.cdx.json
           if-no-files-found: error
           retention-days: 1
+
+  # The same tests on macOS. The sync tests start thousands of Git processes, which takes a
+  # macOS runner longer than the job limit, so they run in parts on separate machines.
+  rust-macos:
+    name: rust-macos (${{ matrix.part }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, sync-1, sync-2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # All parts restore the cache that main saves for this toolchain.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-rust
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'workspace' }}
+      - name: Run one part of the sync tests
+        if: matrix.part != 'workspace'
+        env:
+          PART: ${{ matrix.part }}
+          # These tests mostly wait for Git, so run more of them than there are cores.
+          RUST_TEST_THREADS: 6
+        run: sh scripts/test-sync-part.sh "${PART#sync-}" 2
+      - name: Check formatting and lints
+        if: matrix.part == 'workspace'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p vaultos-desktop --features ui-test --all-targets --locked -- -D warnings
+      - name: Run every other test
+        if: matrix.part == 'workspace'
+        run: |
+          cargo test --workspace --exclude vaultos-sync --locked --no-fail-fast
+          cargo test -p vaultos-sync --test '*' --locked --no-fail-fast
+          cargo test -p vaultos-sync --doc --locked
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.part == 'workspace'
+        with:
+          node-version: 22
+      - name: Upgrade a released vault and exchange changes across the sync migration
+        if: matrix.part == 'workspace'
+        env:
+          RELEASED_MAIN: b4dff7554d3fc4a016d2ce56b9511d6923d4fc89
+        run: sh scripts/test-released-upgrade.sh
+
+  # The required macOS check passes only when every part above passed.
+  rust-macos-result:
+    name: rust (macos-15)
+    needs: rust-macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.rust-macos.result }}
+        run: test "$RESULT" = success
 
   # Each fuzz target briefly, so a parser change that breaks on odd input fails here; fuzz.yml
   # runs them longer every night.
