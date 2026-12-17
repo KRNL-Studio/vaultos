@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
+mod activity;
 mod browser;
 mod items;
 mod leak;
@@ -783,14 +784,15 @@ impl Store {
                 None,
                 Some(format!("the log could not be locked to check it: {e}")),
             ),
-            Ok(_log) => match audit::verify_with(
+            Ok(_log) => match audit::scan(
                 &self.data_dir,
                 &keys.vault_id,
                 &keys.audit_public,
                 anchor.as_ref(),
                 Signatures::AfterAnchor,
+                |_, _| {},
             ) {
-                Ok((report, _)) => (report.head, None),
+                Ok(report) => (report.head, None),
                 Err(e) => (None, Some(e.to_string())),
             },
         };
@@ -1426,14 +1428,12 @@ impl Store {
             held_for_approval: held,
         } = self.approved_values(project, keys)?;
         let shown = target.to_string_lossy().into_owned();
-        self.audit(
+        self.audit_keys(
             "inject",
-            &format!(
-                "{pname} -> {shown} ({} keys, {})",
-                pairs.len(),
-                format.as_str()
-            ),
             actor,
+            &pname,
+            pairs.iter().map(|(k, _)| k.as_str()),
+            crate::activity::Outcome::Recorded,
         )?;
         env::write_env(target, &pairs, format, merge)?;
         Ok(Injected {
@@ -1835,7 +1835,7 @@ impl Store {
 
     /// Decrypts one item's secret and records the reveal in the audit chain.
     pub fn reveal(&mut self, project: &str, key: &str, actor: &str) -> Result<Revealed> {
-        let (revealed, detail) = {
+        let (revealed, project_name) = {
             let st = self.state()?;
             let keys = &self.open()?.keys;
             let pi = st.project(project)?;
@@ -1866,10 +1866,20 @@ impl Store {
                     email: i.meta.email.clone(),
                     url: i.meta.url.clone(),
                 },
-                format!("{}/{}", p.meta.name, i.meta.key),
+                p.meta.name.clone(),
             )
         };
-        self.audit("reveal", &detail, actor)?;
+        if project_name.contains('/') {
+            self.audit_keys(
+                "reveal",
+                actor,
+                &project_name,
+                std::iter::once(revealed.key.as_str()),
+                crate::activity::Outcome::Success,
+            )?;
+        } else {
+            self.audit("reveal", &format!("{project_name}/{}", revealed.key), actor)?;
+        }
         Ok(revealed)
     }
 

@@ -22,7 +22,7 @@ use std::path::Path;
 use std::os::unix::fs::OpenOptionsExt;
 
 pub const FILE: &str = "audit-v4.log";
-const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const MAX_LOG_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +307,23 @@ pub fn verify_with(
     anchor: Option<&AuditHead>,
     signatures: Signatures,
 ) -> Result<(Report, Vec<Entry>)> {
+    let mut entries = Vec::new();
+    let report = scan(dir, vault_id, public, anchor, signatures, |entry, _| {
+        entries.push(entry);
+    })?;
+    Ok((report, entries))
+}
+
+/// Visit only the authenticated prefix, even when the next line is damaged.
+/// Callers hold the log lock. Never interpolate untrusted line contents into errors.
+pub(crate) fn scan(
+    dir: &Path,
+    vault_id: &str,
+    public: &str,
+    anchor: Option<&AuditHead>,
+    signatures: Signatures,
+    mut visit: impl FnMut(Entry, &AuditHead),
+) -> Result<Report> {
     let public: [u8; 32] =
         unb64_array(public, "audit key").map_err(|_| Error::Audit("bad public key".into()))?;
     let path = dir.join(FILE);
@@ -314,62 +331,68 @@ pub fn verify_with(
         None => Vec::new(),
         Some(_) => read_regular(&path, MAX_LOG_BYTES)?,
     };
-    let text = std::str::from_utf8(&bytes).map_err(|_| Error::Audit("not UTF-8".into()))?;
-    let mut entries = Vec::new();
-    let mut prev = GENESIS.to_owned();
-    let mut head = None;
+    let mut head = AuditHead {
+        seq: 0,
+        hash: GENESIS.into(),
+    };
     let mut anchored = anchor.map(|_| false);
-    for (i, line) in text.lines().enumerate() {
-        let n = i as u64 + 1;
-        let e: Entry = serde_json::from_str(line)
+    for raw in bytes.split_inclusive(|b| *b == b'\n') {
+        let n = head.seq + 1;
+        let line = raw
+            .strip_suffix(b"\n")
+            .ok_or_else(|| Error::Audit(format!("entry {n} is incomplete")))?;
+        let e: Entry = serde_json::from_slice(line)
             .map_err(|_| Error::Audit(format!("entry {n} is malformed")))?;
+        if e.at.len() > 40 || crate::model::parse_iso(&e.at).is_none() {
+            return Err(Error::Audit(format!("entry {n} has an invalid time")));
+        }
         if e.seq != n {
             return Err(Error::Audit(format!("entry {n} is out of sequence")));
         }
-        if e.prev != prev {
+        if e.prev != head.hash {
             return Err(Error::Audit(format!(
                 "entry {n} does not follow entry {}",
-                n - 1
+                head.seq
             )));
         }
         let check = signatures == Signatures::All || anchor.is_none_or(|a| n > a.seq);
         if check {
+            // A signature covers the serialized fields. Require the writer's
+            // exact line encoding too, including on an unanchored final line.
+            if serde_json::to_vec(&e).ok().as_deref() != Some(line) {
+                return Err(Error::Audit(format!("entry {n} has an altered encoding")));
+            }
             let sig = unb64(e.sig.as_deref().unwrap_or(""), "signature")
                 .map_err(|_| Error::Audit(format!("entry {n} is unsigned")))?;
             if !verify_ed25519(&public, &signed_bytes(vault_id, &e)?, &sig) {
                 return Err(Error::Audit(format!("entry {n} has an invalid signature")));
             }
         }
-        prev = sha256_hex(line.as_bytes());
-        if let Some(a) = anchor {
-            if a.seq == n {
-                if a.hash != prev {
-                    return Err(Error::Audit(format!(
-                        "entry {n} was rewritten after the vault recorded it"
-                    )));
-                }
-                anchored = Some(true);
-            }
-        }
-        head = Some(AuditHead {
+        head = AuditHead {
             seq: n,
-            hash: prev.clone(),
-        });
-        entries.push(e);
+            hash: sha256_hex(line),
+        };
+        if let Some(a) = anchor.filter(|a| a.seq == n) {
+            if *a != head {
+                return Err(Error::Audit(format!(
+                    "entry {n} was rewritten after the vault recorded it"
+                )));
+            }
+            anchored = Some(true);
+        }
+        visit(e, &head);
     }
     if anchored == Some(false) {
-        return Err(Error::Audit(
-            "entries the vault recorded are missing; the log was cut short or replaced".into(),
-        ));
+        return Err(Error::Audit(format!(
+            "entry {} is missing. The log was cut short or replaced",
+            head.seq + 1
+        )));
     }
-    Ok((
-        Report {
-            entries: entries.len() as u64,
-            head,
-            anchored,
-        },
-        entries,
-    ))
+    Ok(Report {
+        entries: head.seq,
+        head: (head.seq > 0).then_some(head),
+        anchored,
+    })
 }
 
 #[cfg(test)]

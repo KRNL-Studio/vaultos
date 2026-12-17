@@ -954,10 +954,16 @@ fn import(store: &mut Store, cx: &Ctx<'_>, body: &Map<String, Value>) -> Result<
         }
         Ok((keys, refused))
     })?;
-    store.audit(
+    store.audit_keys(
         "import",
-        &format!("{pname}: {} keys", keys.len()),
         &cx.actor,
+        &pname,
+        keys.iter().map(String::as_str),
+        if refused.is_empty() {
+            vaultos_core::activity::Outcome::Success
+        } else {
+            vaultos_core::activity::Outcome::Recorded
+        },
     )?;
     Ok(json!({ "project": pname, "keys": keys, "refused": refused }))
 }

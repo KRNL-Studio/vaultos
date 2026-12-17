@@ -194,7 +194,11 @@ fn environment_holds_unapproved_and_archived_keys() {
 
     let (_, entries) = st.verify_audit().unwrap();
     let last = entries.iter().rev().find(|e| e.action == "run").unwrap();
-    assert_eq!(last.detail, "Example App (1 keys): npm");
+    assert!(last.detail.contains("Example App") && last.detail.contains("AGENT_TOKEN"));
+    assert!(
+        !last.detail.contains("npm"),
+        "human commands stay out of the audit log"
+    );
 }
 
 #[test]
