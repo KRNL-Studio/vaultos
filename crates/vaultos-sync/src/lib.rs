@@ -807,8 +807,33 @@ struct Merge {
 
 struct Dispute {
     reference: String,
+    /// Present only when two devices independently created the same name.
+    local_creation: Option<String>,
     remote_deleted: bool,
     remote_wins: bool,
+}
+
+impl Dispute {
+    fn local_reference(&self) -> &str {
+        self.local_creation.as_deref().unwrap_or(&self.reference)
+    }
+
+    fn edits(local_reference: &str, lo: &SyncRecord, rp: &Payload) -> Self {
+        let (lrev, rrev) = (lo.record.rev.max(1), rp.record.rev.max(1));
+        let lts = ms_or_epoch(&lo.record.updated_at);
+        let rts = ms_or_epoch(&rp.record.updated_at);
+        // Equal revision and timestamp must break the same way on every
+        // device, or accepting the automatic winners never converges.
+        let remote_wins = rrev > lrev
+            || (rrev == lrev
+                && (later(rts, lts) || (rts.is_some() && rts == lts && rp.hash > lo.hash)));
+        Self {
+            reference: rp.reference.clone(),
+            local_creation: (local_reference != rp.reference).then(|| local_reference.to_owned()),
+            remote_deleted: false,
+            remote_wins,
+        }
+    }
 }
 
 impl Merge {
@@ -2429,6 +2454,7 @@ impl Sync {
                 {
                     disputes.push(Dispute {
                         reference: reference.clone(),
+                        local_creation: None,
                         remote_deleted: false,
                         remote_wins: !deleted_here,
                     });
@@ -2463,21 +2489,11 @@ impl Sync {
                 plan.unchanged += 1;
                 continue;
             }
-            let lts = ms_or_epoch(&lo.record.updated_at);
-            let rts = ms_or_epoch(&rp.record.updated_at);
-            // Equal revision and timestamp must break the same way on every device, or each
-            // keeps its own version and accepting conflicts never converges. Hash decides.
-            let remote_wins = rrev > lrev
-                || (rrev == lrev
-                    && (later(rts, lts) || (rts.is_some() && rts == lts && rp.hash > lo.hash)));
-            disputes.push(Dispute {
-                reference: reference.clone(),
-                remote_deleted: false,
-                remote_wins,
-            });
-            if remote_wins {
+            let dispute = Dispute::edits(reference, lo, rp);
+            if dispute.remote_wins {
                 plan.updated.push(rp.clone());
             }
+            disputes.push(dispute);
         }
         for (reference, t) in &remote_tombs {
             let Some(lo) = local.get(reference) else {
@@ -2493,6 +2509,7 @@ impl Sync {
             if base.contains_key(&opaque(reference)) && !base_is(reference, &lo.hash) {
                 disputes.push(Dispute {
                     reference: reference.clone(),
+                    local_creation: None,
                     remote_deleted: true,
                     remote_wins,
                 });
@@ -2501,9 +2518,35 @@ impl Sync {
                 plan.deleted.push(reference.clone());
             }
         }
+        // Two new IDs can occupy the same project/key. Only pair items
+        // absent on the other side and without a shared base or deletion.
+        // A rename or a concurrent edit of an existing ID is handled above.
+        if !plan.added.is_empty() {
+            let mut new_here: BTreeMap<_, _> = local
+                .iter()
+                .filter(|(reference, _)| {
+                    !remote.contains_key(*reference)
+                        && !remote_tombs.contains_key(*reference)
+                        && !local_tombs.contains_key(*reference)
+                        && !base.contains_key(&opaque(reference))
+                })
+                .map(|(reference, lo)| ((&lo.project_id, &lo.record.key), (reference, lo)))
+                .collect();
+            for rp in &plan.added {
+                if local_tombs.contains_key(&rp.reference)
+                    || remote_tombs.contains_key(&rp.reference)
+                    || base.contains_key(&opaque(&rp.reference))
+                {
+                    continue;
+                }
+                if let Some((reference, lo)) = new_here.remove(&(&rp.project_id, &rp.record.key)) {
+                    disputes.push(Dispute::edits(reference, lo, rp));
+                }
+            }
+        }
         for dispute in &disputes {
             let reference = &dispute.reference;
-            let lo = local.get(reference);
+            let lo = local.get(dispute.local_reference());
             let rp = remote.get(reference).filter(|_| !dispute.remote_deleted);
             plan.conflicts.push(json!({
                 "ref": reference,

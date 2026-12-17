@@ -57,7 +57,9 @@ fn summary(c: &Conflict) -> String {
     for name in &c.changed_custom_fields {
         fields.push_str(&format!(", {name:?}"));
     }
-    let note = if c.copy_omits_attachments {
+    let note = if c.separate_items {
+        " These are separate items with the same name. Keeping one moves the other to Trash under the new name."
+    } else if c.copy_omits_attachments {
         " The copy will not include attachments."
     } else {
         ""
@@ -206,7 +208,7 @@ pub(super) fn resolve(
         let mut choices = Vec::new();
         for c in &review.conflicts {
             let choice = chosen[&c.id];
-            let plan = match choice {
+            let mut plan = match choice {
                 Choice::Local => format!("Keep this device's version · {}", describe(&c.local)),
                 Choice::Remote => format!("Keep the other version · {}", describe(&c.remote)),
                 Choice::Both => format!(
@@ -216,6 +218,12 @@ pub(super) fn resolve(
                     c.both_name
                 ),
             };
+            if c.separate_items && choice != Choice::Both {
+                plan.push_str(&format!(
+                    " · move the other item to Trash as {:?}",
+                    c.both_name
+                ));
+            }
             writeln!(tty, "{plan}").map_err(terminal_error)?;
             choices.push(ConflictChoice {
                 id: c.id.clone(),

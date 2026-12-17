@@ -76,7 +76,7 @@ fn prepare(root: &Path, store: &mut Store, action: &str) -> Result<()> {
     admit(&owner, store, &joined["identity"])?;
     push(&owner, store)?;
     peer_sync.pull_remote(&mut peer, false)?;
-    for key in ["FIRST", "SECOND"] {
+    for key in ["FIRST", "SECOND", "NEW"] {
         set(store, "Tools", key, "synthetic-here", HUMAN)?;
         set(&mut peer, "Tools", key, "synthetic-away", HUMAN)?;
     }

@@ -270,9 +270,9 @@ A one-sided edit normally merges automatically. Concurrent edits require
 the higher revision, then the later edit time, with deterministic tie
 breaking. Once accepted, the winners become the basis of the next push,
 including when both versions had the same revision. A project or key name
-already used by another ID stops the merge. If both devices independently
-created the same key, review names the project and key. Rename or move
-the item on this device and open the review again. Before applying
+already used by another ID can stop the merge. If both devices independently
+created the same key, review offers the same three choices as for edits.
+Before applying
 changes in a single save, a pull backs up `vault.enc` under `backups/`,
 keeping the latest 20 copies and any from the last 30 days.
 
@@ -309,6 +309,10 @@ controlling terminal only. Each reveal is audited.
   human-owned and has no delegated editors. A pending value stays pending.
   Attachment files are bound to their original item and do not travel
   with a copy.
+- If two devices created **separate items with the same name**, the review
+  shows both and proposes a free name. **Keep both** renames the second
+  item. Keeping just one moves the other to Trash under that proposed name.
+  Both items keep their own IDs and attachment references.
 - **Use the newer version for all** (`n`) uses the edit or deletion time
   on each item. Check the selections if the clocks differ. Equal times
   use the automatic winner.

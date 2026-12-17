@@ -49,6 +49,7 @@ pub struct Conflict {
     pub password: &'static str,
     pub concealed_fields: &'static str,
     pub newer: Choice,
+    pub separate_items: bool,
     pub both_name: String,
     pub copy_omits_attachments: bool,
 }
@@ -198,6 +199,20 @@ impl Merge {
         if !self.checked.scopes.allows(&tag, &self.keys.machine_id) {
             return Err(denied());
         }
+        if let Some(reference) = &d.local_creation {
+            // The second ID must really be local-only. Never overwrite an
+            // unreadable file or a deletion belonging to another writer.
+            let name = opaque(reference);
+            if scope::tomb_tag(reference)? != tag
+                || ["records", "tombstones"].iter().any(|dir| {
+                    self.checked
+                        .files
+                        .contains_key(&format!("{dir}/{name}.age"))
+                })
+            {
+                return Err(denied());
+            }
+        }
         let name = opaque(&d.reference);
         let mut writer = None;
         for (dir, readable) in [
@@ -236,7 +251,7 @@ impl Merge {
     }
 
     fn records(&self, d: &Dispute) -> (Option<&Record>, Option<&Record>) {
-        let local = self.local.get(&d.reference).map(|r| &r.record);
+        let local = self.local.get(d.local_reference()).map(|r| &r.record);
         let remote = self
             .remote
             .get(&d.reference)
@@ -251,7 +266,7 @@ impl Merge {
         let named = a
             .or(b)
             .ok_or_else(|| SyncError::plain("Missing conflict item"))?;
-        let here = self.local.get(&d.reference);
+        let here = self.local.get(d.local_reference());
         let there = self.remote.get(&d.reference);
         let project = here
             .map(|r| &r.project_name)
@@ -264,7 +279,7 @@ impl Merge {
             device: self.keys.label.clone(),
             updated_at: a
                 .map(|r| &r.updated_at)
-                .or_else(|| self.local_tombs.get(&d.reference))
+                .or_else(|| self.local_tombs.get(d.local_reference()))
                 .ok_or_else(|| SyncError::plain("Missing local deletion"))?
                 .clone(),
             state: state(a),
@@ -310,8 +325,9 @@ impl Merge {
         }
         let mut row = Conflict {
             id: String::new(),
+            separate_items: d.local_creation.is_some(),
             both_name: copy_name(&copy.key, used),
-            copy_omits_attachments: !copy.attachments.is_empty(),
+            copy_omits_attachments: d.local_creation.is_none() && !copy.attachments.is_empty(),
             changed_custom_fields: changed_custom_fields(a, b),
             local,
             remote,
@@ -332,9 +348,8 @@ impl Merge {
         Ok(row)
     }
 
-    /// Independently created items have different IDs, so choosing a version
-    /// of another item cannot fix their name clash. Apply one-sided moves
-    /// first and leave names that depend on a choice to the final vault check.
+    /// Apply one-sided moves first. Check for any other collisions that no
+    /// choice can fix before asking the owner to confirm the whole batch.
     pub(super) fn check_names(&self) -> Result<()> {
         let mut items: BTreeMap<_, _> = self
             .local
@@ -352,7 +367,7 @@ impl Merge {
         }
         for d in &self.disputes {
             let (a, b) = self.records(d);
-            if a.map(|r| &r.key) != b.map(|r| &r.key) {
+            if d.local_creation.is_some() || a.map(|r| &r.key) != b.map(|r| &r.key) {
                 items.remove(&d.reference);
             }
         }
@@ -505,18 +520,31 @@ impl Merge {
             };
             let mut copy = None;
             if let Some(loser) = other {
-                if choice == Choice::Both {
+                if choice == Choice::Both || row.separate_items {
                     let mut record = loser.clone();
                     record.key.clone_from(&row.both_name);
-                    record.id = vaultos_core::crypto::random_id();
-                    record.rev = 1;
-                    record.created_at.clone_from(&stamp);
-                    record.created_by = HUMAN.to_owned();
                     record.updated_at.clone_from(&stamp);
                     record.owner = HUMAN.to_owned();
                     record.editable_by.clear();
-                    // Attachment boxes are bound to the original ID.
-                    record.attachments.clear();
+                    if row.separate_items {
+                        // The second item already has its own ID, history
+                        // and attachments. A rename keeps them recoverable.
+                        record.rev = record
+                            .rev
+                            .checked_add(1)
+                            .ok_or_else(|| SyncError::plain("Record revision exhausted"))?;
+                        record.modified_by = HUMAN.to_owned();
+                        if choice != Choice::Both {
+                            record.trashed_at.clone_from(&stamp);
+                        }
+                    } else {
+                        record.id = vaultos_core::crypto::random_id();
+                        record.rev = 1;
+                        record.created_at.clone_from(&stamp);
+                        record.created_by = HUMAN.to_owned();
+                        // Attachment boxes are bound to the original ID.
+                        record.attachments.clear();
+                    }
                     copy = Some(payload(record));
                 } else if keep.is_some() {
                     recovery.versions.push(SyncRecord {

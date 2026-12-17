@@ -67,9 +67,13 @@ function conflictCard(parent, item, choices, update) {
         ? `Keep both preserves the deletion and saves the edit as ${item.bothName}.`
         : `Keep both saves the other version as ${item.bothName}.`;
     if (!edited.length) copy.textContent = `Keep both saves a copy in Trash as ${item.bothName}.`;
+    if (item.separateItems) copy.textContent = "These are separate items with the same name. " + copy.textContent
+        + ` Keeping one moves the other to Trash as ${item.bothName}.`;
     if (item.copyOmitsAttachments) copy.textContent += " The copy will not include attachments.";
     copy.id = "copy-name-" + ++fieldIds;
-    inputs.get("both").setAttribute("aria-describedby", copy.id);
+    for (const [choice, input] of inputs) {
+        if (choice === "both" || item.separateItems) input.setAttribute("aria-describedby", copy.id);
+    }
     body.append(group, copy);
     return () => {
         choices.set(item.id, item.newer);

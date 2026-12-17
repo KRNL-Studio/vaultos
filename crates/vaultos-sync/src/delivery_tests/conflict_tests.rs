@@ -802,32 +802,120 @@ fn accepting_equal_revision_local_winners_survives_a_restart_and_ordinary_push()
 }
 
 #[test]
-fn independent_creations_are_named_before_confirming_unrelated_choices() {
+fn independent_creations_can_be_resolved_alongside_an_edit_without_losing_either_id() {
     let root = tempfile::tempdir().expect("temporary home");
     let (mut a, mut b) = pair(root.path());
     tests::set(&mut a.store, "KEY", "base");
+    tests::set(&mut a.store, "NEW_COPY", "reserved");
     a.push();
     b.pull();
     for (peer, value) in [(&mut a, "synthetic-here"), (&mut b, "synthetic-there")] {
-        tests::set(&mut peer.store, "KEY", value);
-        tests::set(&mut peer.store, "NEW", value);
+        for key in ["KEY", "NEW", "KEEP_HERE", "KEEP_THERE"] {
+            tests::set(&mut peer.store, key, value);
+        }
     }
+    b.store
+        .add_attachment("Example", "NEW", "example.txt", b"fixture", HUMAN)
+        .expect("bound to the second item");
+    let item = |p: &Peer, key: &str| {
+        p.store
+            .find_item("Example", key)
+            .expect("lookup")
+            .expect("item")
+    };
+    let (here, there) = (item(&a, "NEW"), item(&b, "NEW"));
     b.push();
     let saves = a.store.change_count();
-    let err = a.sync.conflicts(&mut a.store).expect_err("name conflict");
-    assert!(err.message.contains("Example") && err.message.contains("NEW"));
-    assert!(err.message.contains("Rename") && !err.message.contains("synthetic-"));
+    let review = a.review();
+    assert_eq!(review.conflicts.len(), 4);
+    assert_eq!(
+        review.conflicts.iter().filter(|c| c.separate_items).count(),
+        3
+    );
+    let new = review
+        .conflicts
+        .iter()
+        .find(|r| r.local.key == "NEW")
+        .expect("named collision");
+    assert!(new.separate_items && !new.copy_omits_attachments);
+    assert_eq!(new.local.project, "Example");
+    assert_eq!(new.both_name, "NEW_COPY_2");
+    assert!(!json!(&review).to_string().contains("synthetic-"));
+    for (side, value) in [
+        (Side::Local, "synthetic-here"),
+        (Side::Remote, "synthetic-there"),
+    ] {
+        let opened = a
+            .sync
+            .reveal_conflict(&mut a.store, &new.id, side)
+            .expect("reveal selected side");
+        assert!(opened.open()["value"] == value);
+    }
+    let err = a
+        .sync
+        .push_remote(&mut a.store, None)
+        .expect_err("still undecided");
+    assert_eq!((err.code, err.conflicts), ("CONFLICTS_PENDING", 4));
+    assert_eq!(a.store.change_count(), saves);
+    b.check_value("NEW", "synthetic-there");
+    a.settle(
+        &review,
+        &select(&review, |key| match key {
+            "NEW" => Choice::Both,
+            "KEEP_HERE" => Choice::Local,
+            _ => Choice::Remote,
+        }),
+    );
+    b.pull();
+    for peer in [&mut a, &mut b] {
+        assert!(peer.review().conflicts.is_empty());
+        peer.check_value("NEW", "synthetic-here");
+        peer.check_value("NEW_COPY", "reserved");
+        peer.check_value("NEW_COPY_2", "synthetic-there");
+        assert_eq!(item(peer, "NEW").id, here.id);
+        assert_eq!(item(peer, "NEW_COPY_2").id, there.id);
+        assert_eq!(item(peer, "NEW_COPY_2").attachments.len(), 1);
+        peer.check_value("KEY", "synthetic-there");
+        peer.check_value("KEEP_HERE", "synthetic-here");
+        peer.check_value("KEEP_THERE", "synthetic-there");
+        assert_eq!(peer.store.list_trash(HUMAN).expect("trash").len(), 2);
+    }
+    for (key, value) in [
+        ("KEEP_HERE_COPY", "synthetic-there"),
+        ("KEEP_THERE_COPY", "synthetic-here"),
+    ] {
+        a.store
+            .restore_item("Example", key, HUMAN)
+            .expect("recover loser");
+        a.check_value(key, value);
+    }
+}
+
+#[test]
+fn an_unrelated_rename_collision_names_the_project_and_key_before_confirmation() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut a, mut b) = pair(root.path());
+    tests::set(&mut a.store, "KEY", "base");
+    tests::set(&mut a.store, "OLD", "original");
+    a.push();
+    b.pull();
+    tests::set(&mut a.store, "KEY", "synthetic-here");
+    a.change("OLD", |r| r.key = "NEW".into());
+    tests::set(&mut b.store, "KEY", "synthetic-there");
+    tests::set(&mut b.store, "NEW", "synthetic-added");
+    b.push();
+    let saves = a.store.change_count();
+    let error = a.sync.conflicts(&mut a.store).expect_err("name conflict");
+    assert!(error.message.contains("Example") && error.message.contains("NEW"));
+    assert!(error.message.contains("Rename") && !error.message.contains("synthetic-"));
     assert_eq!(a.store.change_count(), saves);
     a.change("NEW", |r| r.key = "NEW_HERE".into());
     let review = a.review();
     assert_eq!(review.conflicts.len(), 1);
     a.settle(&review, &select(&review, |_| Choice::Remote));
     b.pull();
-    for peer in [&mut a, &mut b] {
-        peer.check_value("NEW", "synthetic-there");
-        peer.check_value("NEW_HERE", "synthetic-here");
-        peer.check_value("KEY", "synthetic-there");
-    }
+    b.check_value("NEW", "synthetic-added");
+    b.check_value("NEW_HERE", "original");
 }
 
 #[test]

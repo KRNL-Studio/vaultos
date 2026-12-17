@@ -1111,7 +1111,7 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
     }
     a.push();
     b.pull();
-    for key in ["LEFT", "RIGHT"] {
+    for key in ["LEFT", "RIGHT", "NEW"] {
         a.put("Work", key, "synthetic-local");
         b.put("Work", key, "synthetic-other");
     }
@@ -1124,17 +1124,22 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
     let text = a.run(&["sync", "conflicts"], "");
     let text = std::str::from_utf8(&text.stdout).expect("plain listing");
     assert!(text.contains("LEFT") && text.contains("Office") && text.contains("Value different"));
+    assert!(text.contains("separate items") && text.contains("NEW_COPY"));
     assert!(!text.contains("synthetic-"));
     let list = a.sync(&["conflicts", "--json"]);
     assert!(!list.to_string().contains("synthetic-"));
     let rows = list["conflicts"].as_array().expect("rows");
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .any(|row| row["separateItems"] == true && row["local"]["key"] == "NEW"));
     let push = a.run(&["sync", "push"], "");
     assert!(!push.status.success());
     assert!(String::from_utf8_lossy(&push.stderr).contains("Concurrent changes need review"));
     b.pull();
     b.read("Work", "LEFT", "synthetic-other");
     b.read("Work", "RIGHT", "synthetic-other");
+    b.read("Work", "NEW", "synthetic-other");
     let choice = |row: &Value| {
         let keep = if row["local"]["key"] == "LEFT" {
             "both"
@@ -1143,14 +1148,16 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
         };
         format!("{}={keep}", row["id"].as_str().expect("id"))
     };
-    let (first, second) = (choice(&rows[0]), choice(&rows[1]));
+    let (first, second, third) = (choice(&rows[0]), choice(&rows[1]), choice(&rows[2]));
     let digest = list["digest"].as_str().expect("digest");
     for invalid in [
         vec![],
         vec!["--non-interactive"],
         vec!["--choice", &first],
         vec!["--digest", digest, "--choice", &first],
-        vec!["--digest", digest, "--choice", &first, "--choice", &first],
+        vec![
+            "--digest", digest, "--choice", &first, "--choice", &first, "--choice", &third,
+        ],
     ] {
         let args = [&["sync", "resolve"][..], &invalid].concat();
         assert!(!a.run(&args, "").status.success());
@@ -1160,6 +1167,7 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
     let stale = a.run(
         &[
             "sync", "resolve", "--digest", digest, "--choice", &first, "--choice", &second,
+            "--choice", &third,
         ],
         "",
     );
@@ -1170,7 +1178,7 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
     a.read("Work", "RIGHT", "synthetic-local");
     let review = &out["review"];
     let fresh = review["conflicts"].as_array().expect("new conflicts");
-    assert_eq!(fresh.len(), 2);
+    assert_eq!(fresh.len(), 3);
     let saved = a.sync(&[
         "resolve",
         "--non-interactive",
@@ -1180,15 +1188,18 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
         &choice(&fresh[0]),
         "--choice",
         &choice(&fresh[1]),
+        "--choice",
+        &choice(&fresh[2]),
     ]);
     assert_eq!(saved["status"], "saved");
     assert_eq!(saved["delivered"], true);
-    assert_eq!(saved["resolved"], 2);
+    assert_eq!(saved["resolved"], 3);
     b.pull();
     for peer in [&a, &b] {
         peer.read("Work", "LEFT", "synthetic-local");
         peer.read("Work", "LEFT_COPY", "synthetic-other");
         peer.read("Work", "RIGHT", "synthetic-changed");
+        peer.read("Work", "NEW", "synthetic-other");
         assert_eq!(peer.sync(&["conflicts", "--json"])["conflicts"], json!([]));
     }
 }

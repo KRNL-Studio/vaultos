@@ -387,8 +387,9 @@ or use `vaultos sync conflicts --json` and `vaultos sync resolve` with exclusive
 vault access. Viewing conflicts leaves pushes blocked. If a pending access
 change prevents resolution, the human can use `vaultos sync cancel`,
 check the cancellation result, resolve the conflicts, then review access
-again. If both devices independently added the same key, the human must
-rename or move the named item first. Only the human chooses which versions to keep. A changed
+again. If two devices independently added the same key, keeping one moves
+the other to Trash under the proposed name. Keeping both renames the
+second item. Only the human chooses which versions to keep. A changed
 review needs fresh confirmation. Never reveal either side, resolve conflicts
 or run `accept-conflicts` on an agent's behalf. `vault_status` shows only
 the sync state and flags. The reason for a halt is in `vaultos status`.
