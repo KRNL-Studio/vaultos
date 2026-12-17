@@ -5,7 +5,6 @@
 #![allow(clippy::unwrap_used, reason = "test")]
 
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1867,6 +1866,7 @@ fn interrupt_during_rotation_waits_for_both_replacements_and_cleanup() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
     use vaultos_core::fs_safe;
     let env = Env::with_vault();
