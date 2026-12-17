@@ -15,6 +15,7 @@ const remoteCommands = new Map([
 
 const remoteFields = new Map([
     [ "agent", "Agent" ], [ "agentId", "Agent ID" ], [ "removeProjects", "Remove access to" ],
+    [ "credentialExpiresAt", "Credential expires" ],
     [ "projects", "Projects" ], [ "createProject", "Create project" ],
     [ "renameTo", "Rename to" ], [ "newKeys", "New keys" ], [ "replaceKeys", "Overwrite" ],
     [ "keys", "Keys" ], [ "scopes", "Scopes" ], [ "folders", "Folders" ],
@@ -52,6 +53,8 @@ function remoteRow(list, label, values) {
     list.appendChild(line);
 }
 
+let activeRemoteReview;
+
 function reviewRemote(request, more = 0) {
     const modal = el('<div class="modal remote-modal" role="dialog" aria-modal="true"><div class="box wide card"><div class="card-head"><h2 class="card-title"></h2></div><div class="card-body"><div class="remote-origin"><span class="label">Paired server</span><strong><bdi></bdi></strong><span class="mono"></span></div><dl class="remote-details" tabindex="0"></dl><p class="note"></p><div class="remote-actions btnrow"></div><div class="err" role="alert"></div><div class="remote-footer"><button class="btn ghost sm">Review later</button><button class="btn danger sm">Deny</button></div></div></div></div>');
     modal.querySelector(".card-title").textContent = remoteTitle(request);
@@ -71,10 +74,25 @@ function reviewRemote(request, more = 0) {
     const error = modal.querySelector(".err");
     const [later, deny] = modal.querySelectorAll("button");
     const choices = [deny];
-    const close = openModal(modal, () => close());
-    let deciding = false;
+    const dismiss = openModal(modal, () => close());
+    let deciding = false, closed = false, withdrawn = false;
+    function close() {
+        if (closed) return;
+        closed = true;
+        activeRemoteReview = undefined;
+        dismiss();
+    }
+    function withdraw() {
+        withdrawn = true;
+        if (!deciding) {
+            close();
+            announce("This request is no longer waiting.");
+        }
+    }
+    activeRemoteReview = { id: request.id, withdraw };
     async function decide(choice) {
-        if (deciding) return;
+        if (deciding || closed) return;
+        if (withdrawn || Date.now() >= request.expiresAt * 1000) return withdraw();
         deciding = true;
         for (const button of choices) button.disabled = true;
         error.textContent = "";
@@ -84,9 +102,10 @@ function reviewRemote(request, more = 0) {
             announce("Decision queued for delivery.");
             await refreshRemoteApprovals(false);
         } catch (e) {
+            deciding = false;
+            if (withdrawn) return withdraw();
             error.textContent = cleanError(e);
             for (const button of choices) button.disabled = false;
-            deciding = false;
         }
     }
     later.onclick = close;
@@ -124,6 +143,9 @@ async function refreshRemoteApprovals(popup, target = document.querySelector(".r
     try {
         const requests = await window.vault.remoteApprovals();
         if (!isUnlockedView() || version !== remoteRevision) return;
+        if (activeRemoteReview && !requests.some(r => r.id === activeRemoteReview.id)) {
+            activeRemoteReview.withdraw();
+        }
         if (target) renderRemoteApprovals(target, requests);
         if (popup && requests.length && !document.querySelector(".modal") &&
             !document.activeElement?.matches("input, textarea, [contenteditable]")) {

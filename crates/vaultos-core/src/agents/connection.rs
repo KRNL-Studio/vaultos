@@ -129,9 +129,14 @@ impl Store {
             let hash = a
                 .pending_access
                 .as_ref()
-                .and_then(|p| p.enrollment_hash.as_ref())
-                .unwrap_or(&a.token_hash);
-            if token.is_empty() || !ct_eq(token_hash(token.expose()).as_bytes(), hash.as_bytes()) {
+                .and_then(|p| p.enrollment_hash.as_deref())
+                .or_else(|| a.credential_hash());
+            if token.is_empty()
+                || a.one_use()
+                || !hash.is_some_and(|hash| {
+                    ct_eq(token_hash(token.expose()).as_bytes(), hash.as_bytes())
+                })
+            {
                 return Err(Error::Conflict("The agent already exists but its private token file is missing or does not match. Restore it, explicitly reissue the token or choose another --name.".into()));
             }
         } else if !token.is_empty() {
@@ -261,6 +266,7 @@ impl Store {
                 .ok_or_else(stale)?;
             if !seen.insert(&reviewed.id)
                 || agent.revoked_at.is_some()
+                || (approve && !reviewed.enrollment && agent.credential_hash().is_none())
                 || agent.review(self)?.as_ref() != Some(reviewed)
             {
                 return Err(stale());

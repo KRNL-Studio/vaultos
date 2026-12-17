@@ -245,11 +245,11 @@ impl Remote {
     }
 
     pub(crate) fn review_ids(&self) -> Vec<String> {
-        let mut state = self.state();
-        state.prune();
-        state
+        let at = now();
+        self.state()
             .reviews
             .iter()
+            .filter(|review| review.expires_at > at)
             .map(|review| review.id.clone())
             .collect()
     }

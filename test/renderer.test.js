@@ -223,3 +223,20 @@ test("remote popups skip active editors, bad text and stale lists after a lock",
     assert.equal(context.modal, undefined);
     assert.deepEqual(actions, []);
 });
+
+test("withdrawn and expired reviews close without submitting an old selection", async () => {
+    for (const expired of [ false, true ]) {
+        const { context, actions } = remotePage();
+        const request = remoteRequest();
+        if (expired) request.expiresAt = Math.floor(Date.now() / 1000) - 1;
+        context.reviewRemote(request);
+        const button = context.modal.querySelector(".remote-actions").children[0];
+        if (!expired) {
+            await context.refreshRemoteApprovals(false);
+            assert.ok(context.closed);
+        }
+        await button.onclick();
+        assert.ok(context.closed);
+        assert.deepEqual(actions, []);
+    }
+});

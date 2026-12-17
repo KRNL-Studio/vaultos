@@ -155,13 +155,17 @@ impl Wait<'_> {
             self.client
                 .owner_within("POST", "/remote/request", Some(&body), STATUS_TIMEOUT);
         scrub_json(&mut body);
-        let mut request = submitted.map_err(|e| {
-            if e.status == Some(503) {
-                unavailable(&e.message)
-            } else {
-                Fail::from(e)
+        // A definitive refusal means no request was queued. A transport
+        // error is ambiguous, so never retry it with local credentials.
+        let mut request = match submitted {
+            Ok(request) => request,
+            Err(e) if self.tty.is_some() && matches!(e.status, Some(400 | 429 | 503)) => {
+                eprintln!("Remote approval unavailable. {}", e.message);
+                return Ok(None);
             }
-        })?;
+            Err(e) if e.status == Some(503) => return Err(unavailable(&e.message)),
+            Err(e) => return Err(e.into()),
+        };
         let response = self.wait(&request, credential);
         scrub_json(&mut request);
         response

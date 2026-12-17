@@ -896,7 +896,13 @@ impl Ctx {
             if review["access"] != true && !matches!(choice.as_str(), "once" | "deny") {
                 return Err(Fail::usage("An admin command can only be approved once"));
             }
-            self.confirm_review(review, &format!("Send this decision ({choice})?"))?;
+            let question =
+                if review["description"]["command"] == "approve-requests" && choice == "once" {
+                    "Grant all listed access until revoked?".to_owned()
+                } else {
+                    format!("Send this decision ({choice})?")
+                };
+            self.confirm_review(review, &question)?;
             send(Admin::DecideRemote { id, choice })
         })?)
     }

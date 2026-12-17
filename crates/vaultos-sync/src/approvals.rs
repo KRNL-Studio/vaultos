@@ -67,6 +67,7 @@ impl Command {
 pub enum Field {
     Agent,
     AgentId,
+    CredentialExpiresAt,
     Projects,
     RemoveProjects,
     CreateProject,

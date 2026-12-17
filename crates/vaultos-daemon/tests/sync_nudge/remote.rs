@@ -377,7 +377,9 @@ fn remote_enrollment_is_delivered_privately_and_spent_once_even_after_restart() 
     assert!(enrolled.request("GET", "/projects", None).is_err());
 
     let reissue = pair.approved(enroll, "hour");
-    let (token, _) = Client::take_enrollment(reissue).expect("issued");
+    let (token, summary) = Client::take_enrollment(reissue).expect("issued");
+    assert_eq!(summary["oneUse"], false);
+    assert!(summary["credentialExpiresAt"].is_string());
     let hour = Client::with_token(pair.server_home.join("data"), Some(token));
     let expires =
         hour.request("GET", "/whoami", None).expect("timed")["credentialExpiresAt"].clone();
@@ -390,6 +392,27 @@ fn remote_enrollment_is_delivered_privately_and_spent_once_even_after_restart() 
     assert!(hour
         .request("GET", "/projects/Project/secrets", None)
         .is_ok());
+    hour.request(
+        "POST",
+        "/access/request",
+        Some(&json!({
+            "project":"Other","scopes":["read"],"reason":"Check another project"
+        })),
+    )
+    .expect("a live hourly enrollment can ask for a separate project");
+    let reviews = pair.transfer();
+    assert!(reviews[0]["description"]["details"]
+        .to_string()
+        .contains("credentialExpiresAt"));
+    pair.decide(&reviews[0], "once");
+    assert!(hour.request("GET", "/projects/Other/secrets", None).is_ok());
+    assert!(hour
+        .request("GET", "/projects/Other/secrets", None)
+        .is_err());
+    assert_eq!(
+        hour.request("GET", "/whoami", None).expect("identity")["credentialExpiresAt"],
+        expires
+    );
     pair.approved(json!({"revoke":{"name":"NewAgent"}}), "once");
     assert!(hour.request("GET", "/whoami", None).is_err());
 }
@@ -843,4 +866,48 @@ fn remote_approve_all_is_one_explicit_command_for_the_exact_displayed_set() {
     assert!(later
         .request("GET", "/projects/Project/secrets", None)
         .is_err());
+}
+
+#[test]
+fn remote_once_permits_one_job_and_project_revocation_still_stops_it() {
+    let pair = Pair::new();
+    let work = pair.server_home.join("work");
+    std::fs::create_dir(&work).expect("work directory");
+    let work = work.canonicalize().expect("directory");
+    admin(
+        &pair.server.owner,
+        json!({"grant":{
+            "name":"Reader", "roots":{"only":[work]}, "commands":["/bin/sh -c"]
+        }}),
+    );
+    pair.access("run");
+    let reviews = pair.transfer();
+    let details = reviews[0]["description"]["details"].to_string();
+    assert!(details.contains("allowedCommands") && details.contains("folders"));
+    pair.decide(&reviews[0], "once");
+    let command = json!({"project":"Project","cwd":work,"command":["/bin/sh","-c","sleep 60"],"path":"/usr/bin:/bin"});
+    let job = pair
+        .agent
+        .request("POST", "/jobs/start", Some(&command))
+        .expect("first launch");
+    let status = || {
+        pair.agent.request(
+            "POST",
+            "/jobs",
+            Some(&json!({"action":"status","job_id":job["jobId"]})),
+        )
+    };
+    assert!(status().is_ok());
+    assert!(pair
+        .agent
+        .request("POST", "/jobs/start", Some(&command))
+        .is_err());
+    admin(
+        &pair.server.owner,
+        json!({"grant":{"name":"Reader","projects":{"add":[],"remove":["Project"]}}}),
+    );
+    assert_eq!(
+        status().expect_err("no access after revocation").status,
+        Some(404)
+    );
 }

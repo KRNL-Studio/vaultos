@@ -78,6 +78,9 @@ impl Preview {
         agent.last_seen_at = None;
         self.field(Field::Agent, &agent.name);
         self.field(Field::AgentId, &agent.id);
+        if let Some(expires) = agent.credential_expiry() {
+            self.field(Field::CredentialExpiresAt, &expires);
+        }
         self.targets.push(json!(agent));
     }
 
@@ -138,7 +141,11 @@ impl Preview {
     }
 
     fn access_review(&mut self, store: &Store, review: &AccessReview) -> Result<()> {
-        self.agent(agent_by_id(store, &review.agent_id)?);
+        let agent = agent_by_id(store, &review.agent_id)?;
+        if !review.enrollment && agent.credential_hash().is_none() {
+            return Err(changed());
+        }
+        self.agent(agent);
         if review.enrollment {
             self.field(Field::Metadata, "Activate a new credential");
         }
@@ -385,7 +392,7 @@ impl Preview {
                 }
                 let name = preview["name"].as_str().ok_or_else(changed)?;
                 if let Some(a) = store.find_agent(name)? {
-                    if a.limited() {
+                    if a.one_use() {
                         return Err(changed());
                     }
                     self.list(Field::AllowedCommands, &a.run_commands);
@@ -457,7 +464,7 @@ impl Operation {
                 reason,
             } => {
                 let agent = agent_by_id(store, agent_id)?;
-                if agent.credential_hash().is_none() || agent.limited() {
+                if agent.credential_hash().is_none() || agent.one_use() {
                     return Err(changed());
                 }
                 if scopes.iter().any(|s| s == "run") {
@@ -584,7 +591,7 @@ impl Operation {
                     let grant = matches!(command, Admin::Grant { .. })
                         .then(|| command.grant_plan(s))
                         .transpose()?;
-                    let out = command.execute(s)?;
+                    let mut out = command.execute(s)?;
                     if let Some(plan) = grant {
                         if out["roots"] != json!(plan.roots)
                             || out["projects"] != json!(plan.projects)
@@ -593,11 +600,11 @@ impl Operation {
                         }
                     }
                     if enroll && choice != Choice::UntilRevoked {
-                        s.limit_enrollment(
-                            out["id"].as_str().ok_or_else(changed)?,
-                            issued,
-                            choice == Choice::Once,
-                        )?;
+                        let id = out["id"].as_str().ok_or_else(changed)?;
+                        s.limit_enrollment(id, issued, choice == Choice::Once)?;
+                        let limited = agent_by_id(s, id)?;
+                        out["credentialExpiresAt"] = json!(limited.credential_expiry());
+                        out["oneUse"] = json!(limited.one_use());
                     }
                     if let Some(id) = out["id"].as_str() {
                         end = Some((id.to_string(), revocations));
