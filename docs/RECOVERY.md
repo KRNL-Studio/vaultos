@@ -31,10 +31,11 @@ For actual replacement, quit all processes owning that **preview** directory, pr
 ## Recovering a sync group
 
 Keep the vault and its matching sync index together. The index remembers
-verified project policies and the latest counters seen from peers. A restored
+verified project policies, abandoned history heads from canceled or dismissed
+access changes, and the latest counters seen from peers. A restored
 vault can still contain records from projects the device can no longer sync.
 Check local grants before giving agents access to those records. Any remaining owner can [remove a lost or compromised device](SYNC.md#remove-a-device)
-and change project lists. When removing a compromised server or device, revoke its Git access at the repository host first so it cannot keep pushing and block delivery of the signed removal. A project awaiting re-encryption still needs a
+and change project lists. When removing a compromised server or device, revoke its Git access at the repository host first so it cannot keep pushing and block delivery of the signed removal. Canceling or dismissing a prepared access change requires reaching the Git remote so VaultOS can publish a signed abandonment (`void` entry); if a withheld change reached the remote first, pulls stop with `CONTROL_DELIVERED` until you acknowledge it with `vaultos sync cancel` or `vaultos sync dismiss`, pull, and undo it with a normal removal or change. A project awaiting re-encryption still needs a
 previous recipient with a readable copy. Preserve that vault until the
 rotation completes. If you lose the last owner, restore a trusted backup
 or start a fresh group. An agent server cannot make itself an owner.
