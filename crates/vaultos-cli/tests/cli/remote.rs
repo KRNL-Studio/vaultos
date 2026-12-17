@@ -244,6 +244,14 @@ fn no_eligible_project_owner_refuses_remote_approval_immediately() {
     let keys = server.env.admin(&["keys", "Demo"]).json();
     assert_eq!(keys.as_array().expect("original fixture").len(), 1);
     assert_eq!(keys[0]["key"], "FIXTURE");
+    confirm_at_terminal(
+        &server,
+        &["project", "rename", "Demo", "FromTerminal"],
+        false,
+    );
+    server.round();
+    owner.round();
+    assert!(owner.handle.remote_ids().is_empty());
 }
 
 #[test]
@@ -333,6 +341,13 @@ fn remote_cli_approval_denial_pending_and_private_enrollment() {
 #[test]
 fn remote_cli_enter_cancels_before_password_and_never_replays() {
     let (owner, server) = pair();
+    confirm_at_terminal(&server, &["project", "create", "FromTerminal"], true);
+    server.round();
+    owner.round();
+    assert!(owner.handle.remote_ids().is_empty());
+}
+
+fn confirm_at_terminal(server: &Device, args: &[&str], expect_wait: bool) {
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty returns two fresh descriptors; only the parent keeps
     // the nonblocking master. Stdio duplicates the slave onto the child's fd 0.
@@ -348,8 +363,10 @@ fn remote_cli_enter_cancels_before_password_and_never_replays() {
         assert_eq!(libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK), 0);
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
-    let mut command = server.command(false, &["project", "create", "FromTerminal"]);
-    command.stdin(terminal);
+    let mut command = server.command(false, args);
+    command
+        .stderr(terminal.try_clone().expect("terminal stderr"))
+        .stdin(terminal);
     // SAFETY: after fork the child only makes async-signal-safe system calls.
     unsafe {
         command.pre_exec(|| {
@@ -375,7 +392,7 @@ fn remote_cli_enter_cancels_before_password_and_never_replays() {
             writeln!(tty).expect("Enter");
             enter = true;
         }
-        if enter && !typed && transcript.contains("Master password: ") {
+        if !typed && transcript.contains("Master password: ") {
             writeln!(tty, "{PW}").expect("password");
             typed = true;
         }
@@ -389,13 +406,13 @@ fn remote_cli_enter_cancels_before_password_and_never_replays() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        enter && typed && transcript.contains("approval on your Mac") && !transcript.contains(PW)
-    );
+    assert!(typed && !transcript.contains(PW));
+    assert_eq!(enter, expect_wait);
+    assert_eq!(transcript.contains("approval on your Mac"), expect_wait);
+    if !expect_wait {
+        assert!(transcript.contains("No paired owner has access"));
+    }
     assert_eq!(collect(child, 0)["name"], "FromTerminal");
-    server.round();
-    owner.round();
-    assert!(owner.handle.remote_ids().is_empty());
 }
 
 #[test]

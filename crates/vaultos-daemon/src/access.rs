@@ -415,3 +415,26 @@ pub(crate) async fn request(
         "expiresAt": grant.expires_at,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_pause_is_shared_by_agent_and_expires_after_one_minute() {
+        let access = Access::default();
+        access.decline("reader");
+        assert_eq!(
+            access
+                .check_declined("reader")
+                .expect_err("cooldown")
+                .status,
+            429
+        );
+        assert!(access.check_declined("other").is_ok());
+        assert_eq!(DECLINED_PAUSE, Duration::from_secs(60));
+        lock(&access.declined).insert("reader".into(), Instant::now() - DECLINED_PAUSE);
+        assert!(access.check_declined("reader").is_ok());
+        assert!(lock(&access.declined).is_empty());
+    }
+}

@@ -2478,7 +2478,7 @@ window.vault.onUnlocked(() => {
 });
 
 window.vault.onCommand(() => runCommand());
-window.vault.onRemoteReview(() => refreshRemoteApprovals(true));
+window.vault.onRemoteReview(id => refreshRemoteApprovals(id));
 window.vault.onRemoteUpdate(() => refreshRemoteApprovals(false));
 
 document.addEventListener("keydown", e => {

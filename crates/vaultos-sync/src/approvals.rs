@@ -114,10 +114,13 @@ impl Description {
     fn valid(&self) -> bool {
         (1..=64).contains(&self.details.len())
             && self.details.iter().map(|(_, v)| v.len()).sum::<usize>() <= 256
-            && self
-                .details
-                .iter()
-                .all(|(_, v)| v.iter().all(|s| displayable(s)))
+            && self.details.iter().all(|(field, values)| {
+                values.iter().all(|s| {
+                    displayable(s)
+                        && (*field != Field::Scopes
+                            || vaultos_core::agents::ALL_SCOPES.contains(&s.as_str()))
+                })
+            })
             && serde_json::to_vec(self).is_ok_and(|v| v.len() <= MAX_DESCRIPTION)
     }
 }
@@ -368,11 +371,19 @@ impl Channel {
     /// Preflight for local queues. The signed request always repeats the
     /// eligibility check against the current history at publication time.
     pub fn can_review_project(&self, project: &str) -> bool {
-        let tag = scope::project_tag(project);
+        !self.eligible_owners([project]).is_empty()
+    }
+
+    fn eligible_owners<'a>(&self, projects: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+        let tags: Vec<_> = projects.into_iter().map(scope::project_tag).collect();
         self.auth
             .devices
             .values()
-            .any(|d| d.role == Role::Owner && self.auth.scopes.allows(&tag, &d.id))
+            .filter(|d| {
+                d.role == Role::Owner && tags.iter().all(|tag| self.auth.scopes.allows(tag, &d.id))
+            })
+            .map(|d| d.id.clone())
+            .collect()
     }
 
     /// Project IDs come from the locally resolved operation. An owner must
@@ -401,16 +412,7 @@ impl Channel {
         {
             return Err(unavailable());
         }
-        let tags: Vec<_> = projects.iter().map(|id| scope::project_tag(id)).collect();
-        let owners: BTreeSet<_> = self
-            .auth
-            .devices
-            .values()
-            .filter(|d| {
-                d.role == Role::Owner && tags.iter().all(|tag| self.auth.scopes.allows(tag, &d.id))
-            })
-            .map(|d| d.id.clone())
-            .collect();
+        let owners = self.eligible_owners(projects.iter().map(String::as_str));
         if owners.is_empty() {
             return Err(SyncError::new("NO_REVIEWER",
                 "No paired owner has access to all selected projects. Use the password on this device."));

@@ -300,6 +300,11 @@ fn review_text_rejects_the_same_invisible_characters_as_the_renderer() {
     }
     assert!(displayable("Build server 東京"));
     assert!(!displayable("    "));
+    let mut invalid_scope = description(Command::RequestAccess);
+    invalid_scope
+        .details
+        .push((Field::Scopes, vec!["reveal as read".into()]));
+    assert!(!invalid_scope.valid());
 }
 
 #[test]

@@ -432,13 +432,30 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 /* The labels stay separate from any text supplied by a paired server. */
 .remote-request, .remote-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .remote-request { padding: 10px 0; border-top: 1px solid var(--divider); overflow-wrap: anywhere; }
-.remote-request bdi, .remote-origin strong, .remote-origin .mono, .remote-field bdi { display: block; }
+.remote-request bdi, .remote-request time, .remote-field bdi { display: block; }
 .remote-request .btn { flex: none; }
-.remote-modal .box { overflow: auto; max-height: 100%; overflow-wrap: anywhere; }
-.remote-modal .card-body { min-width: 0; }
-.remote-origin .mono { font-size: 11px; color: var(--soft); }
-.remote-details { margin: 0; max-height: 43vh; overflow: auto; }
+.remote-modal .box { display: flex; flex-direction: column; max-height: 100%; overflow-wrap: anywhere; }
+.remote-modal .card-head { flex: none; }
+.remote-modal .box .card-body { min-height: 0; min-width: 0; gap: 8px; }
+.remote-modal .card-body > :not(.remote-details) { flex: none; }
+.remote-modal time.note, .remote-modal .remote-expiry { font-size: 12px; color: var(--soft); margin: 0; }
+.remote-modal .err:empty { display: none; }
+.remote-overview { display: grid; gap: 6px; }
+.remote-overview .remote-field { display: grid; grid-template-columns: 82px minmax(0, 1fr); padding: 0; border: 0; }
+.remote-overview .remote-field dd { display: flex; align-items: baseline; gap: 3px 6px; flex-wrap: wrap; margin: 0; font-weight: 600; }
+.remote-overview .remote-field dt { padding-top: 1px; }
+.remote-overview .remote-risk { border-radius: 4px; padding: 0 5px; color: var(--warn-text); background: var(--warn-tint); border: 1px solid var(--warn-line); }
+.remote-more { color: var(--soft); font-size: 11px; font-weight: 400; }
+.remote-details { margin: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; border-bottom: 1px solid var(--border); }
+.remote-progress { font-size: 12px; min-height: 18px; color: var(--amber-text); font-weight: 600; }
 .remote-field { padding: 7px 0; border-top: 1px solid var(--divider); }
 .remote-field dt { color: var(--soft); font-size: 12px; }
 .remote-field dd { margin: 2px 0 0; white-space: pre-wrap; }
 .remote-actions .btn { flex: 1 0 auto; }
+@media (max-height: 620px), (max-width: 410px) {
+  .modal.remote-modal { padding: 10px; }
+  .remote-modal .box .card-body, .remote-overview { gap: 4px; }
+  .remote-overview .remote-field { grid-template-columns: 76px minmax(0, 1fr); }
+  .remote-modal .card-head { padding-top: 8px; }
+  .remote-modal .box .card-body { padding: 6px 10px 10px; }
+}

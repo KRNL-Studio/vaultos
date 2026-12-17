@@ -14,9 +14,9 @@
     }).catch(e => {
         throw new Error(typeof e === "string" ? e : e && e.message || "The operation failed. Please retry.");
     });
-    const on = name => fn => {
+    const on = (name, payload = false) => fn => {
         let unlisten = null, stopped = false;
-        current.listen(name, () => fn()).then(u => {
+        current.listen(name, event => payload ? fn(event.payload) : fn()).then(u => {
             if (stopped) u(); else unlisten = u;
         });
         return () => {
@@ -49,7 +49,7 @@
     }
     const vault = api("vault", [ "state", "providers", "takeCommand", "search", "getDesktopPrefs", "setDesktopPrefs", "checkUpdate", "installUpdate", "chooseFolder", "setAgentAccess", "copy", "init", "unlock", "unlockTouchId", "upgrade", "confirmHuman", "lock", "projects", "createProject", "deleteProject", "secrets", "setSecret", "deleteSecret", "reveal", "getSettings", "setSettings", "changePassword", "secretKeyState", "setSecretKey", "removeSecretKey", "saveEmergencyKit", "agents", "enrolAgent", "reissueAgent", "revokeAgent", "setAgentScopes", "setAgentRunCommands", "allScopes", "delegate", "adopt", "approveInject", "approveInjectAll", "pending", "accessRequests", "decideAccess", "remoteApprovals", "decideRemote", "revokeProjectAccess", "history", "revert", "syncStatus", "syncPush", "syncPull", "syncInit", "syncSetup", "syncPending", "syncScopes", "syncRole", "syncApprove", "syncIdentity", "syncTrust", "syncDevices", "syncDismiss", "syncUntrust", "trash", "restoreSecret", "purgeSecret", "emptyTrash", "generate", "generateSshKey", "browsers", "setUpBrowsers", "removeBrowserHelper", "unpairBrowser", "accessGrants", "endAccess", "strength", "otp", "copyOtp", "addAttachment", "saveAttachment", "removeAttachment", "itemHistory", "restoreVersion", "watchtower", "breachCheck", "scanFolder", "saveLeakIndex", "importFile", "previewEnv", "importEnv", "cancelEnv", "quit" ]);
     vault.exportProject = project => invoke("vault", "export", [ project ]);
-    vault.onRemoteReview = on("vault:remote-review");
+    vault.onRemoteReview = on("vault:remote-review", true);
     vault.onRemoteUpdate = on("vault:remote-update");
     vault.onLocked = on("vault:locked");
     vault.onUnlocked = on("vault:unlocked");

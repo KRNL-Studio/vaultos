@@ -820,7 +820,7 @@ pub(crate) fn added(
         })
         .collect();
     if !keys.is_empty() {
-        if let Ok(approval) = shared.remote.queue_keys(
+        match shared.remote.queue_keys(
             shared,
             store,
             agent,
@@ -828,9 +828,14 @@ pub(crate) fn added(
             keys,
             crate::enrollment::caller(&Peer::of(pid)),
         ) {
-            reply.body["approval"] = approval;
-        } else if crate::autosync::settings(store).0 {
-            reply.body["approval"] = json!({"status":"unavailable"});
+            Ok(approval) => reply.body["approval"] = approval,
+            Err(error) if crate::autosync::settings(store).0 => {
+                reply.body["approval"] = json!({"status":"unavailable"});
+                if error.status == 503 {
+                    reply.body["approval"]["message"] = error.body["error"].clone();
+                }
+            }
+            Err(_) => {}
         }
     }
 }

@@ -75,8 +75,7 @@ fn finished(status: &str, id: &Value, expires: &Value) -> Result<Fail> {
         result["expiresAt"] = expires.clone();
     }
     if status == "canceled" {
-        result["message"] =
-            json!("The wait ended before a credential could be collected. Request canceled.");
+        result["message"] = json!("The wait ended and the request was canceled.");
     }
     emit(&result)?;
     Ok(Fail::quiet(code))
@@ -218,9 +217,10 @@ impl Wait<'_> {
 
     pub fn keys(self, mut summary: Value) -> Result<Value> {
         if summary["approval"]["status"] == "unavailable" {
-            return Err(unavailable(
-                "Stored the keys locally. Review pending keys with the owner before injection.",
-            ));
+            let why = summary["approval"]["message"]
+                .as_str()
+                .unwrap_or("Review pending keys with the owner before injection.");
+            return Err(unavailable(&format!("Stored the keys locally. {why}")));
         }
         if summary["approval"]["status"] == "pending" {
             let approved = self

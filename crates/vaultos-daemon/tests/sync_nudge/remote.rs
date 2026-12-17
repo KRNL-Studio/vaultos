@@ -1107,3 +1107,44 @@ fn denied_remote_agent_shares_the_local_cooldown_and_cannot_alert_via_keys() {
         "pending"
     );
 }
+
+#[test]
+fn six_agent_reviews_leave_two_owner_slots_at_both_ends() {
+    let pair = Pair::new();
+    for name in ["Reader", "Other agent"] {
+        admin(
+            &pair.server.owner,
+            json!({"grant":{"name":name,"projects":{"add":["Project"],"remove":[]}}}),
+        );
+    }
+    let enroll = admin(
+        &pair.server.owner,
+        json!({"enroll":{
+            "name":"Third agent", "scopes":["read","add"],"projects":{"only":["Other","Project"]}
+        }}),
+    );
+    let (token, _) = Client::take_enrollment(enroll).expect("issue third agent");
+    let third = Client::with_token(pair.server_home.join("data"), Some(token));
+    for (i, agent) in [&pair.agent, &pair.other, &third].into_iter().enumerate() {
+        for project in ["Other", "Project"] {
+            added_key(agent, project, &format!("BATCH_{i}"));
+        }
+    }
+    assert_eq!(pair.transfer().len(), 6);
+    let waiting = pair
+        .agent
+        .request(
+            "POST",
+            "/access/request",
+            Some(&json!({"project":"Project","scopes":["reveal"],"reason":"More requests"})),
+        )
+        .expect_err("agent cap");
+    assert_eq!(waiting.status, Some(429));
+    let create = |name: &str| pair.request(json!({"createProject":{"name":name}}));
+    create("OwnerOne");
+    create("OwnerTwo");
+    let list = pair.transfer();
+    assert_eq!(list.len(), 8);
+    let listed = serde_json::to_string(&list).expect("value-free list");
+    assert!(listed.contains("OwnerOne") && listed.contains("OwnerTwo"));
+}

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 const TRAY: &str = "main";
@@ -617,16 +617,20 @@ struct RemoteAlerts {
 }
 
 impl RemoteAlerts {
-    fn update(&mut self, ids: Vec<String>, now: Instant) -> (bool, bool) {
+    fn update(&mut self, ids: Vec<String>, now: Instant) -> (bool, Option<String>) {
         if self.ids == ids {
-            return (false, false);
+            return (false, None);
         }
-        let alert = ids.iter().any(|id| !self.ids.contains(id))
-            && self
-                .last
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30));
+        let alert = ids
+            .iter()
+            .find(|id| !self.ids.contains(id))
+            .filter(|_| {
+                self.last
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30))
+            })
+            .cloned();
         self.ids = ids;
-        if alert {
+        if alert.is_some() {
             self.last = Some(now);
         }
         (true, alert)
@@ -652,7 +656,7 @@ pub fn watch(app: AppHandle) {
                     continue;
                 }
                 refresh_tray(&app);
-                if alert && lock(&s.prefs).notify_remote_approvals {
+                if let Some(id) = alert.filter(|_| lock(&s.prefs).notify_remote_approvals) {
                     let body = match alerts.ids.len() {
                         1 => "1 request is waiting in Projects.".to_owned(),
                         n => format!("{n} requests are waiting in Projects."),
@@ -661,7 +665,7 @@ pub fn watch(app: AppHandle) {
                     if s.human_unlocked() && !was_locked && s.prompting.load(Ordering::SeqCst) == 0
                     {
                         show_main(&app, None);
-                        s.emit(MAIN, "vault:remote-review");
+                        let _ = app.emit_to(MAIN, "vault:remote-review", id);
                         continue;
                     }
                 }
@@ -714,25 +718,43 @@ mod remote_tests {
         let now = Instant::now();
         assert_eq!(
             alerts.update(vec!["first".into(), "second".into()], now),
-            (true, true)
+            (true, Some("first".into()))
         );
         assert_eq!(
             alerts.update(vec!["first".into(), "second".into()], now),
-            (false, false)
+            (false, None)
         );
         for i in 1..30 {
             assert_eq!(
                 alerts.update(vec![format!("new-{i}")], now + Duration::from_secs(i)),
-                (true, false)
+                (true, None)
             );
         }
         assert_eq!(
             alerts.update(vec![], now + Duration::from_secs(30)),
-            (true, false)
+            (true, None)
         );
         assert_eq!(
             alerts.update(vec!["next".into()], now + Duration::from_secs(31)),
-            (true, true)
+            (true, Some("next".into()))
+        );
+    }
+
+    #[test]
+    fn alerts_identify_the_new_request_even_with_an_older_review_waiting() {
+        let mut alerts = RemoteAlerts::default();
+        let now = Instant::now();
+        alerts.update(vec!["old".into()], now);
+        assert_eq!(
+            alerts.update(
+                vec!["old".into(), "new".into()],
+                now + Duration::from_secs(31)
+            ),
+            (true, Some("new".into()))
+        );
+        assert_eq!(
+            alerts.update(vec!["old".into()], now + Duration::from_secs(62)),
+            (true, None)
         );
     }
 }

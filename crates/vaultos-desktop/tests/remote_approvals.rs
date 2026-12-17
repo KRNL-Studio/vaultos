@@ -77,14 +77,42 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
     desktop.push_remote(&mut owner, None).expect("publish");
     server.pull_remote(&mut agent, false).expect("verify");
     let channel = server.approval_channel(&agent).expect("current group");
+    // Put the risky scopes last on purpose. A caller controls the length
+    // of the preceding command/folder lists and the order on the wire.
     let access = channel
         .request(
             Description {
                 command: Action::RequestAccess,
                 details: vec![
-                    (Field::Agent, vec!["Test reader".into()]),
-                    (Field::Projects, vec!["Demo <project>".into()]),
-                    (Field::Scopes, vec!["read".into()]),
+                    (
+                        Field::Agent,
+                        vec![format!("Test reader {} end-agent", "builder".repeat(16))],
+                    ),
+                    (
+                        Field::Projects,
+                        vec![format!(
+                            "Demo <project> {} end-project",
+                            "service".repeat(24)
+                        )],
+                    ),
+                    (
+                        Field::AllowedCommands,
+                        (1..=30)
+                            .map(|i| format!("build-{i} --package {}", "web".repeat(15)))
+                            .collect(),
+                    ),
+                    (
+                        Field::Folders,
+                        (1..=16)
+                            .map(|i| format!("/synthetic/{i}/{}", "workspace/".repeat(7)))
+                            .collect(),
+                    ),
+                    (
+                        Field::Scopes,
+                        vec!["read".into(), "run".into(), "reveal".into()],
+                    ),
+                    (Field::Caller, vec!["Synthetic caller".into()]),
+                    (Field::Reason, vec!["Review through the last line".into()]),
                 ],
             },
             "1".repeat(64),
@@ -92,7 +120,7 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
         )
         .expect("access");
     let command = channel
-        .request(
+        .request_at(
             Description {
                 command: Action::Edit,
                 details: vec![
@@ -102,13 +130,14 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
             },
             "2".repeat(64),
             &Default::default(),
+            vaultos_sync::approvals::now() - 30,
         )
         .expect("edit");
     let staged = server
         .stage_with_approvals(
             &agent,
             None,
-            Some(&[access.packet().clone(), command.packet().clone()]),
+            Some(&[command.packet().clone(), access.packet().clone()]),
         )
         .expect("stage");
     assert_eq!(server.deliver(&staged)["delivered"], true);
