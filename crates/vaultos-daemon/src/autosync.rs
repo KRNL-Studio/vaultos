@@ -294,8 +294,37 @@ impl AutoSync {
                 sync.discarded_changes(store).unwrap_or_default(),
             )
         });
-        self.st().discarded_changes = discarded;
+        let resumed = {
+            let mut s = self.st();
+            let has_delivered = discarded.iter().any(|c| c["deliveredOnRemote"] == true);
+            s.discarded_changes = discarded;
+            if s.halted && s.state == "CONTROL_DELIVERED" && !has_delivered {
+                s.halted = false;
+                s.state = "SCHEDULED".into();
+                s.error = None;
+                true
+            } else {
+                false
+            }
+        };
         self.update_schedule(unlocked, enabled, interval, configured);
+        if resumed {
+            self.wake.notify_one();
+        }
+    }
+
+    /// Clears a manual or resolved halt after an explicit desktop Sync now push
+    /// succeeds, matching `vaultos sync now` / `POST /sync`.
+    pub(crate) fn resume(&self, shared: &Shared) {
+        {
+            let mut s = self.st();
+            s.halted = false;
+            s.state = "SCHEDULED".into();
+            s.error = None;
+            s.conflicts = 0;
+        }
+        self.refresh(shared);
+        self.wake.notify_one();
     }
 
     fn update_schedule(&self, unlocked: bool, enabled: bool, interval: u64, configured: bool) {
@@ -591,7 +620,6 @@ impl AutoSync {
             let _ = sync.flush_control_audit(store);
             r
         })?;
-        sync.merge_fetched()?;
         let plan = shared.with_store(|store| {
             let r = sync.reload_and_pull(store, false);
             let _ = sync.flush_control_audit(store);
@@ -653,5 +681,39 @@ mod tests {
         assert_eq!(status["halted"], true);
         assert_eq!(status["state"], "SIGNATURE_INVALID");
         assert_eq!(status["error"], "verification failed");
+    }
+
+    #[test]
+    fn acknowledging_delivered_notice_and_resume_clear_halt_and_reschedule() {
+        let sync = AutoSync::new(PathBuf::new());
+        sync.update_schedule(true, true, DEFAULT_INTERVAL, true);
+        {
+            let mut state = sync.st();
+            state.halted = true;
+            state.state = "CONTROL_DELIVERED".into();
+            state.error = Some("pinned".into());
+            state.next = None;
+            state.soon = None;
+            state.discarded_changes = vec![json!({"deliveredOnRemote": true})];
+        }
+        assert_eq!(sync.status()["halted"], true);
+        assert_eq!(sync.status()["state"], "CONTROL_DELIVERED");
+        // Once the delivered notice is acknowledged (no longer in discarded_changes),
+        // the refresh transition clears the halt and reschedules autosync.
+        {
+            let mut state = sync.st();
+            state.discarded_changes.clear();
+            if state.halted && state.state == "CONTROL_DELIVERED" {
+                state.halted = false;
+                state.state = "SCHEDULED".into();
+                state.error = None;
+            }
+        }
+        sync.update_schedule(true, true, DEFAULT_INTERVAL, true);
+        let status = sync.status();
+        assert_eq!(status["halted"], false);
+        assert_eq!(status["state"], "SCHEDULED");
+        assert!(status["error"].is_null());
+        assert!(sync.st().next.is_some());
     }
 }

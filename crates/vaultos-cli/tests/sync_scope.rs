@@ -383,7 +383,8 @@ fn pair_checks_both_codes_and_limits_private_projects_before_adding_the_first_re
     let request: Value = serde_json::from_slice(&request.stdout).expect("request");
     assert_eq!(request["pending"], true);
     assert_eq!(a.sync(&["pending"])["pending"][0]["id"], server.id);
-    // Even a normal push by the owner while deciding shares no keys with the requester.
+    // Even a normal pull and push by the owner while deciding shares no keys with the requester.
+    a.pull();
     a.push();
     assert_eq!(server.decryptable(&records()), 0);
     assert!(!server.run(&["sync", "pull"], "").status.success());

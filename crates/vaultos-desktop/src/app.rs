@@ -299,6 +299,15 @@ impl App {
         }
     }
 
+    pub fn resume_sync(&self) {
+        if let Some(h) = self.handle() {
+            h.resume_sync();
+        }
+        if let Some(app) = self.tauri.get() {
+            ui::refresh_tray(app);
+        }
+    }
+
     pub fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
     }
