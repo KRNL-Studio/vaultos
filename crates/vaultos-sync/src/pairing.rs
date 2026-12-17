@@ -104,12 +104,11 @@ impl Sync {
         self.dir("machines").join(format!("{id}.json"))
     }
 
-    fn request(&self, id: &str, group: &str) -> Result<Value> {
+    fn parse_request(id: &str, group: &str, mut file: Value) -> Result<Value> {
         let invalid = || SyncError::plain("Invalid or missing pairing request");
         if !is_hex(id, 16) {
             return Err(invalid());
         }
-        let mut file = read_json(&self.machine(id), MAX_SMALL).map_err(|_| invalid())?;
         let signature = file
             .as_object_mut()
             .and_then(|v| v.remove("signature"))
@@ -128,6 +127,12 @@ impl Sync {
             return Err(invalid());
         }
         Ok(identity_entry(&file))
+    }
+
+    fn request(&self, id: &str, group: &str) -> Result<Value> {
+        let invalid = || SyncError::plain("Invalid or missing pairing request");
+        let file = read_json(&self.machine(id), MAX_SMALL).map_err(|_| invalid())?;
+        Self::parse_request(id, group, file)
     }
 
     pub fn identity(&self, store: &Store) -> Result<Value> {
@@ -183,12 +188,33 @@ impl Sync {
         Ok(json!({ "joined": joined, "identity": identity }))
     }
 
+    fn remote_request(&self, id: &str, group: &str) -> Result<Value> {
+        let bytes = self
+            .git
+            .remote_file(&format!("machines/{id}.json"), MAX_SMALL as usize)
+            .map_err(|_| SyncError::plain("Invalid or missing pairing request"))?;
+        let file: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| SyncError::plain("Invalid or missing pairing request"))?;
+        Self::parse_request(id, group, file)
+    }
+
+    fn remote_is_ahead(&self) -> bool {
+        self.git.is_repo()
+            && self.git.remote_head().is_some()
+            && self.git.divergence().is_ok_and(|d| d.behind > 0)
+    }
+
     /// On a new device show only possible sponsors. On an owner show
     /// self-signed requests. Neither a label nor a request grants access.
     pub fn pending(&self, store: &Store) -> Result<Value> {
         let keys = self.keys(store)?;
         self.ensure_dirs()?;
-        let auth = self.read_history()?;
+        let from_remote = self.remote_is_ahead();
+        let auth = if from_remote {
+            self.read_remote_history()?
+        } else {
+            self.read_history()?
+        };
         let mut out = Vec::new();
         let mut show = |entry: Value| {
             out.push(json!({
@@ -208,10 +234,25 @@ impl Sync {
         } else {
             auth.verify_pin(&keys, &self.read_index(&keys)?)?;
             if auth.require_owner(&keys.machine_id).is_ok() {
-                for file in self.sync_files("machines") {
+                let files = if from_remote {
+                    self.git
+                        .remote_list_dir("machines")
+                        .map_err(SyncError::plain)?
+                        .into_iter()
+                        .filter(|f| sync_file(&format!("machines/{f}")))
+                        .collect()
+                } else {
+                    self.sync_files("machines")
+                };
+                for file in files {
                     let id = &file[..16];
                     if !auth.devices.contains_key(id) && !auth.retired.contains_key(id) {
-                        if let Ok(entry) = self.request(id, auth.root()) {
+                        let req = if from_remote {
+                            self.remote_request(id, auth.root())
+                        } else {
+                            self.request(id, auth.root())
+                        };
+                        if let Ok(entry) = req {
                             show(entry);
                         }
                     }
@@ -226,13 +267,24 @@ impl Sync {
     /// repeats this check, so a substituted file never inherits approval.
     pub fn verify_request(&self, store: &Store, id: &str, confirmed: &str) -> Result<()> {
         let keys = self.keys(store)?;
-        let auth = self.authority(&keys)?;
+        let from_remote = self.remote_is_ahead();
+        let auth = if from_remote {
+            let remote = self.read_remote_history()?;
+            remote.verify_pin(&keys, &self.read_index(&keys)?)?;
+            remote
+        } else {
+            self.authority(&keys)?
+        };
         auth.require_member(&keys)?;
         auth.require_owner(&keys.machine_id)?;
         if auth.devices.contains_key(id) || auth.retired.contains_key(id) {
             return Err(SyncError::plain("This device is not awaiting pairing"));
         }
-        let identity = self.request(id, auth.root())?;
+        let identity = if from_remote {
+            self.remote_request(id, auth.root())?
+        } else {
+            self.request(id, auth.root())?
+        };
         compare(&code(&fingerprint(&identity, auth.root())), confirmed)
     }
 
@@ -268,7 +320,11 @@ impl Sync {
             // Re-read the signed request and review against the latest state.
             self.refresh_control(store, &keys)?;
         } else if self.git.is_repo() {
-            self.fetch()?;
+            self.fetch_refs()?;
+            if self.git.divergence().is_ok_and(|d| d.behind > 0) {
+                self.read_remote_history()?;
+                self.merge_fetched()?;
+            }
         }
         self.ensure_dirs()?;
         let auth = self.read_history()?;
@@ -503,6 +559,25 @@ impl Sync {
             return Ok(
                 json!({"id":id, "label":r.label, "removed":true, "delivered":true, "pending":false, "confirmedRemovalFrom":r.by_label}),
             );
+        }
+        // When verify-before-move leaves the checkout untouched because a peer's
+        // removal on the remote awaits confirmation, inspect the fetched remote
+        // history directly so confirming it does not require moving HEAD first.
+        if self.remote_is_ahead() {
+            let remote_auth = self.read_remote_history()?;
+            let mut idx = self.read_index(&keys)?;
+            remote_auth.verify_pin(&keys, &idx)?;
+            remote_auth.require_member(&keys)?;
+            if let Some(r) = remote_auth.removed.get(id) {
+                idx.confirmed.insert(id.to_owned());
+                idx.seen_manifests.remove(id);
+                idx.clear_remote_confirmed_removal(id);
+                self.write_index(&keys, &mut idx)?;
+                store.audit("sync_confirm_removal", id, "human")?;
+                return Ok(
+                    json!({"id":id, "label":r.label, "removed":true, "delivered":true, "pending":false, "confirmedRemovalFrom":r.by_label}),
+                );
+            }
         }
         auth.require_owner(&keys.machine_id)?;
         let label = auth

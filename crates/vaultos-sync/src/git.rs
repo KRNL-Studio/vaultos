@@ -105,14 +105,6 @@ fn scrub_urls(text: &str) -> String {
     out
 }
 
-/// Git's own control files, wherever they are.
-fn control_file(rel: &str) -> bool {
-    matches!(
-        rel.rsplit('/').next().unwrap_or(rel),
-        ".gitignore" | ".gitattributes" | ".gitmodules"
-    )
-}
-
 fn clean_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -178,7 +170,12 @@ fn check_staging_checkout(path: &Path) -> Result<(), String> {
 /// Runs `git` with the arguments every sync command uses. Every path VaultOS hands Git is a
 /// file or folder name, never a pattern: without `--literal-pathspecs` a stray file named
 /// `records/*` would match every record.
-fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) -> Out {
+fn run_raw(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(String, String)],
+) -> Result<Vec<u8>, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "--literal-pathspecs",
@@ -193,15 +190,7 @@ fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) 
     .stderr(Stdio::piped())
     .envs(GIT_ENV)
     .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let fail = |error: String| Out {
-        ok: false,
-        out: String::new(),
-        error,
-    };
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return fail(format!("cannot run git: {e}")),
-    };
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
     let (tx, rx) = mpsc::channel();
     for (which, pipe) in [
         (
@@ -254,23 +243,51 @@ fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) 
             Err(_) => break,
         }
     }
-    let stdout = String::from_utf8_lossy(&stdout).trim_end().to_owned();
-    let stderr = String::from_utf8_lossy(&stderr).into_owned();
     match status {
-        Some(s) if s.success() => Out {
+        Some(s) if s.success() => {
+            #[cfg(test)]
+            if matches!(
+                args.first().copied(),
+                Some("fetch" | "push" | "merge" | "reset" | "rebase" | "commit")
+            ) || (args.first().copied() == Some("worktree")
+                && matches!(args.get(1).copied(), Some("add" | "remove")))
+            {
+                let label = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+                crate::crash_hook::record_and_maybe_crash("git", label);
+            }
+            Ok(stdout)
+        }
+        Some(s) => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            let stdout = String::from_utf8_lossy(&stdout);
+            Err(first_lines(&format!(
+                "{stderr} {stdout} git exited with {}",
+                s.code()
+                    .map_or_else(|| "a signal".into(), |c| c.to_string())
+            )))
+        }
+        None => {
+            let stderr = String::from_utf8_lossy(&stderr);
+            Err(first_lines(&format!(
+                "{stderr} git stopped after {}s; the remote may have timed out",
+                timeout.as_secs()
+            )))
+        }
+    }
+}
+
+fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) -> Out {
+    match run_raw(repo, args, timeout, env) {
+        Ok(stdout) => Out {
             ok: true,
-            out: stdout,
+            out: String::from_utf8_lossy(&stdout).trim_end().to_owned(),
             error: String::new(),
         },
-        Some(s) => fail(first_lines(&format!(
-            "{stderr} {stdout} git exited with {}",
-            s.code()
-                .map_or_else(|| "a signal".into(), |c| c.to_string())
-        ))),
-        None => fail(first_lines(&format!(
-            "{stderr} git stopped after {}s; the remote may have timed out",
-            timeout.as_secs()
-        ))),
+        Err(error) => Out {
+            ok: false,
+            out: String::new(),
+            error,
+        },
     }
 }
 
@@ -555,18 +572,19 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
-    /// Read a committed regular file from the fetched remote-tracking branch
-    /// without touching the working tree. Refuses symlinks and oversized blobs.
-    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
-            return Err("no branch or remote".into());
-        };
-        let remote_ref = format!("{remote}/{branch}");
-        let ls = self.git(&["ls-tree", &remote_ref, "--", rel]);
+    /// Read a committed regular file from `rev` without touching the working
+    /// tree. Refuses symlinks and oversized blobs.
+    pub(super) fn rev_file(
+        &self,
+        rev: &str,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let ls = self.git(&["ls-tree", rev, "--", rel]);
         if !ls.ok || !(ls.out.starts_with("100644 blob ") || ls.out.starts_with("100755 blob ")) {
-            return Err(format!("Remote {rel} is missing or not a regular file"));
+            return Err(format!("{rel} at {rev} is missing or not a regular file"));
         }
-        let spec = format!("{remote_ref}:{rel}");
+        let spec = format!("{rev}:{rel}");
         let size = self.git(&["cat-file", "-s", &spec]);
         if !size.ok {
             return Err(size.error);
@@ -575,15 +593,88 @@ impl GitRepo {
             .out
             .trim()
             .parse()
-            .map_err(|_| "Invalid remote object size".to_owned())?;
+            .map_err(|_| "Invalid git object size".to_owned())?;
         if bytes_len > max_bytes {
-            return Err(format!("Remote {rel} exceeds size limit"));
+            return Err(format!("{rel} at {rev} exceeds size limit"));
         }
-        let show = self.git(&["cat-file", "blob", &spec]);
-        if !show.ok {
-            return Err(show.error);
+        run_raw(&self.dir, &["cat-file", "blob", &spec], LOCAL, &[])
+    }
+
+    /// Read a committed regular file from the fetched remote-tracking branch
+    /// without touching the working tree. Refuses symlinks and oversized blobs.
+    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        let remote_ref = format!("{remote}/{branch}");
+        self.rev_file(&remote_ref, rel, max_bytes)
+    }
+
+    /// List regular filenames directly inside `dir` on the fetched remote
+    /// tracking branch without touching the working tree.
+    pub(super) fn remote_list_dir(&self, dir: &str) -> Result<Vec<String>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        let remote_ref = format!("{remote}/{branch}");
+        let prefix = format!("{dir}/");
+        let ls = self.git(&["ls-tree", "--name-only", "-z", &remote_ref, "--", &prefix]);
+        if !ls.ok {
+            return Err(ls.error);
         }
-        Ok(show.out.into_bytes())
+        Ok(ls
+            .out
+            .split('\0')
+            .filter_map(|p| p.strip_prefix(&prefix))
+            .filter(|name| !name.is_empty() && !name.contains('/'))
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(super) fn merge_base(&self, a: &str, b: &str) -> Result<String, String> {
+        let r = self.git(&["merge-base", a, b]);
+        if r.ok && !r.out.is_empty() {
+            Ok(r.out)
+        } else {
+            Err(r.error)
+        }
+    }
+
+    pub(super) fn diff_paths(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
+        let r = self.git(&["diff", "--name-only", "-z", from, to]);
+        if !r.ok {
+            return Err(r.error);
+        }
+        Ok(r.out
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(super) fn touches_control_files(&self, from: &str, to: &str) -> Result<bool, String> {
+        let r = self.git(&[
+            "diff",
+            "--quiet",
+            from,
+            to,
+            "--",
+            super::MARKER,
+            super::AUTHORITY,
+            "recipients.txt",
+        ]);
+        if r.ok {
+            Ok(false)
+        } else {
+            // Confirm both revs are valid so we distinguish a real diff from a bad rev.
+            let check = self.git(&["rev-parse", "--verify", from]);
+            let check2 = self.git(&["rev-parse", "--verify", to]);
+            if check.ok && check2.ok {
+                Ok(true)
+            } else {
+                Err(r.error)
+            }
+        }
     }
 
     /// Unregister only the stale Git worktree entry whose `gitdir` points at
@@ -935,45 +1026,27 @@ impl GitRepo {
         Remote::fail("GIT_HISTORY_DIVERGED", r.error)
     }
 
-    /// Pushes HEAD, rebasing once onto the remote if it moved, then fetches again to check
-    /// the remote now holds this commit.
+    /// Pushes HEAD and fetches again to confirm the remote holds this commit.
+    /// Never blindly rebases onto unverified remote commits or across access changes:
+    /// a lost race reports `REMOTE_CHANGED` so the caller verifies the remote first
+    /// and regenerates local ciphertext for the current recipient set.
     pub fn push(&self) -> Remote {
         let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
             return Remote::fail("NO_REMOTE", "no git remote configured");
         };
         let refspec = format!("HEAD:{branch}");
-        let mut r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
+        let r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
         if !r.ok {
             let f = self.fetch();
             if !f.ok {
                 return Remote::fail("REMOTE_UNREACHABLE", f.error);
             }
-            let rb = self.rebase_on_remote();
-            if !rb.ok {
-                return rb;
+            if self.divergence().is_ok_and(|d| d.behind > 0) {
+                return Remote::fail(
+                    "REMOTE_CHANGED",
+                    "The remote has newer commits. Pull and verify before pushing.",
+                );
             }
-            // The rebase brought in commits nothing has verified yet. Their ciphertext is
-            // checked by the next pull before anything is applied; a Git control file changes
-            // what this checkout commits from now on, so it stops the push here.
-            match self.tracked_paths(&["."]) {
-                Ok(all) => {
-                    let control: Vec<String> =
-                        all.into_iter().filter(|f| control_file(f)).collect();
-                    if !control.is_empty() {
-                        return Remote::fail(
-                            "SIGNATURE_INVALID",
-                            format!(
-                                "The remote added Git control files that change what sync commits; remove them with git rm: {}",
-                                control.join(", ")
-                            ),
-                        );
-                    }
-                }
-                Err(e) => return Remote::fail("GIT_HISTORY_DIVERGED", e),
-            }
-            r = self.net(&["push", "--quiet", &remote, &refspec], &remote);
-        }
-        if !r.ok {
             return Remote::fail("PUSH_REJECTED", r.error);
         }
         let readback = self.net(&["fetch", "--quiet", &remote], &remote);

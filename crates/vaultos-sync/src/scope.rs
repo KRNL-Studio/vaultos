@@ -100,6 +100,10 @@ impl Scopes {
         Ok(keys.values().collect())
     }
 
+    pub(super) fn devices_for(&self, tag: &str) -> Devices {
+        self.0.get(tag).map_or(Devices::All, |s| s.devices.clone())
+    }
+
     pub(super) fn covers(&self, pinned: &Scopes) -> bool {
         pinned.0.iter().all(|(tag, old)| {
             self.0
@@ -550,7 +554,7 @@ impl Sync {
             return self.resume_migration(store, &keys);
         }
         if self.git.is_repo() && self.git.head().is_some() {
-            self.fetch()?;
+            self.fetch_and_prepare(store)?;
         }
         let version = read_json(&self.dir(MARKER), 1024)?["version"]
             .as_u64()
@@ -667,7 +671,17 @@ impl Sync {
             return Err(scope_error("This device already pinned a sync group"));
         }
         if self.git.is_repo() {
-            self.fetch()?;
+            self.fetch_refs()?;
+            if self.git.divergence().is_ok_and(|d| d.behind > 0) {
+                let remote_auth = self.read_remote_history()?;
+                let trusted = store.sync_trust()?;
+                if !matches!(remote_auth.origin(), 2 | 3) || !remote_auth.matches_legacy(&trusted) {
+                    return Err(scope_error(
+                        "Migration does not match the trusted legacy devices",
+                    ));
+                }
+                self.merge_fetched()?;
+            }
         }
         self.ensure_dirs()?;
         let auth = self.read_history()?;
@@ -1047,6 +1061,13 @@ impl Transition {
             .verify()
     }
 
+    pub(super) fn rebind_to(&mut self, stage: &Sync, machine_id: &str) -> Result<()> {
+        self.prior_history = digest_if_present(&stage.dir(AUTHORITY))?;
+        self.previous =
+            digest_if_present(&stage.dir("manifests").join(format!("{machine_id}.json")))?;
+        Ok(())
+    }
+
     pub(super) fn clear_rotation(&self, source: &Sync) {
         let staged = source.data_dir.join("sync-rotation");
         for rel in self.old.keys() {
@@ -1215,6 +1236,11 @@ impl Checked {
             .as_ref()
             .map_or(0, |p| p.counter)
             .max(self.latest.get(&keys.machine_id).copied().unwrap_or(0))
+            .max(
+                idx.seen_manifests
+                    .get(&keys.machine_id)
+                    .map_or(0, |s| s.counter),
+            )
             .checked_add(1)
             .ok_or_else(|| scope_error("Sync counter exhausted"))
     }

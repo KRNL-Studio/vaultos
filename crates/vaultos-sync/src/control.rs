@@ -72,6 +72,8 @@ pub(super) enum AccessChange {
     Scope {
         tag: String,
         devices: scope::Devices,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<scope::Devices>,
     },
 }
 
@@ -90,6 +92,7 @@ impl AccessChange {
             Change::Scope { tag, devices, .. } => Self::Scope {
                 tag: tag.clone(),
                 devices: devices.clone(),
+                previous: Some(auth.previous_scope(tag)),
             },
             Change::Start { .. } | Change::Void { .. } => {
                 return Err(scope_error("Unexpected non-access history change"))
@@ -106,22 +109,37 @@ impl AccessChange {
         }
     }
 
-    pub(super) fn undo_command(&self) -> String {
+    pub(super) fn undo_command(&self, self_id: &str) -> String {
         match self {
             Self::Trust { id, .. } => format!("vaultos sync untrust {id}"),
             Self::Role { id, role } => {
-                let opposite = match role {
-                    Role::Owner => "agent-server",
-                    Role::AgentServer => "owner",
-                };
-                format!("vaultos sync role {id} {opposite}")
+                if id == self_id && *role == Role::AgentServer {
+                    format!(
+                        "this device was demoted to agent-server; ask another owner to run: vaultos sync role {id} owner"
+                    )
+                } else {
+                    let opposite = match role {
+                        Role::Owner => "agent-server",
+                        Role::AgentServer => "owner",
+                    };
+                    format!("vaultos sync role {id} {opposite}")
+                }
             }
-            Self::Scope { tag, .. } => {
-                format!("vaultos sync scope set tag:{tag} --devices ...")
-            }
+            Self::Scope { tag, previous, .. } => match previous {
+                Some(scope::Devices::All) => {
+                    format!("vaultos sync scope set tag:{tag} --devices all")
+                }
+                Some(scope::Devices::Only(ids)) => format!(
+                    "vaultos sync scope set tag:{tag} --devices {}",
+                    ids.iter().cloned().collect::<Vec<_>>().join(",")
+                ),
+                None => format!(
+                    "vaultos sync scope show tag:{tag} and vaultos sync scope set tag:{tag} --devices <all|device-ids>"
+                ),
+            },
             Self::Remove { id } => {
                 format!(
-                    "device {id} was removed; enrol a new device with vaultos sync pair if needed"
+                    "device {id} was removed (retired ids and keys cannot be re-enrolled); initialize a new device identity and pair it with vaultos sync pair if needed"
                 )
             }
         }
@@ -144,14 +162,14 @@ pub(super) struct Discarded {
 }
 
 impl Discarded {
-    pub(super) fn summary(&self) -> Value {
+    pub(super) fn summary(&self, self_id: &str) -> Value {
         let mut v = json!(self.change);
         if self.canceling {
             v["cancelPending"] = json!(true);
         }
         if self.delivered_on_remote {
             v["deliveredOnRemote"] = json!(true);
-            v["undoCommand"] = json!(self.change.undo_command());
+            v["undoCommand"] = json!(self.change.undo_command(self_id));
         }
         v
     }
@@ -170,6 +188,8 @@ pub(super) struct VoidPlan {
     pub kind: VoidKind,
     pub target: String,
     pub replacing: Vec<Discarded>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rewind_delivered: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -210,6 +230,7 @@ pub(super) struct Delivery {
     accepted: Index,
     discarded: Index,
     dir: PathBuf,
+    rewind_delivered: bool,
 }
 
 impl std::fmt::Debug for Delivery {
@@ -235,10 +256,10 @@ fn diverged(message: impl Into<String>) -> SyncError {
     SyncError::new("GIT_HISTORY_DIVERGED", message)
 }
 
-pub(super) fn delivered_error(delivered: &[AccessChange]) -> SyncError {
+pub(super) fn delivered_error(delivered: &[AccessChange], self_id: &str) -> SyncError {
     let hint = delivered
         .first()
-        .map(AccessChange::undo_command)
+        .map(|c| c.undo_command(self_id))
         .unwrap_or_else(|| "review vaultos sync devices and scopes".into());
     SyncError::new(
         "CONTROL_DELIVERED",
@@ -248,14 +269,14 @@ pub(super) fn delivered_error(delivered: &[AccessChange]) -> SyncError {
     )
 }
 
-pub(super) fn unacknowledged_delivery_error(idx: &Index) -> SyncError {
+pub(super) fn unacknowledged_delivery_error(idx: &Index, self_id: &str) -> SyncError {
     let delivered: Vec<AccessChange> = idx
         .discarded_changes
         .iter()
         .filter(|d| d.delivered_on_remote)
         .map(|d| d.change.clone())
         .collect();
-    delivered_error(&delivered)
+    delivered_error(&delivered, self_id)
 }
 
 struct VoidStatus<'a> {
@@ -334,10 +355,16 @@ fn void_seen_on_remote_json(kind: VoidKind, target: &str, replacing: &[Discarded
     out
 }
 
-fn void_delivered_json(kind: VoidKind, target: &str, delivered: &[AccessChange]) -> Value {
+fn void_delivered_json(
+    kind: VoidKind,
+    target: &str,
+    delivered: &[AccessChange],
+    self_id: &str,
+    acknowledged: bool,
+) -> Value {
     let undo = delivered
         .first()
-        .map(AccessChange::undo_command)
+        .map(|c| c.undo_command(self_id))
         .unwrap_or_default();
     let message = format!(
         "The access change was already delivered to the remote and is pinned. Undo it with: {undo}"
@@ -346,6 +373,7 @@ fn void_delivered_json(kind: VoidKind, target: &str, delivered: &[AccessChange])
         VoidKind::Cancel => json!({
             "canceled": false,
             "cancelPending": false,
+            "acknowledged": acknowledged,
             "delivered": true,
             "deliveredOnRemote": true,
             "pinned": true,
@@ -357,6 +385,7 @@ fn void_delivered_json(kind: VoidKind, target: &str, delivered: &[AccessChange])
         VoidKind::Dismiss => json!({
             "dismissed": false,
             "dismissPending": false,
+            "acknowledged": acknowledged,
             "delivered": true,
             "deliveredOnRemote": true,
             "pinned": true,
@@ -383,9 +412,31 @@ impl Index {
 
     pub(super) fn clear_discard_removal(&mut self, id: &str, auth: &Authority) -> Result<()> {
         self.promote_superseded_discards(auth)?;
-        self.discarded_changes
-            .retain(|old| old.change.key() != ("sync_untrust", id));
+        self.discarded_changes.retain(|old| {
+            let (kind, target) = old.change.key();
+            if target != id {
+                return true;
+            }
+            if kind == "sync_untrust" {
+                return false;
+            }
+            !(old.delivered_on_remote && matches!(kind, "sync_trust" | "sync_role"))
+        });
         Ok(())
+    }
+
+    pub(super) fn clear_remote_confirmed_removal(&mut self, id: &str) {
+        self.discarded_changes.retain(|old| {
+            let (kind, target) = old.change.key();
+            if target != id {
+                return true;
+            }
+            if kind == "sync_untrust" && old.heads.is_empty() {
+                return false;
+            }
+            !(old.delivered_on_remote
+                && matches!(kind, "sync_untrust" | "sync_trust" | "sync_role"))
+        });
     }
 
     /// Record an abandoned authority head in the authenticated index, keeping
@@ -494,6 +545,9 @@ impl Index {
     pub(super) fn promote_superseded_discards(&mut self, auth: &Authority) -> Result<()> {
         let mut to_abandon = Vec::new();
         for d in &mut self.discarded_changes {
+            if d.delivered_on_remote {
+                continue;
+            }
             let mut keep = Vec::new();
             for h in std::mem::take(&mut d.heads) {
                 if !auth.contains_head(&h.head)
@@ -515,13 +569,15 @@ impl Index {
 
     /// Called only in the atomic index write of a fully verified pull that pins
     /// `auth`. Any tracked head that landed in `auth` is now permanently pinned
-    /// in `idx.authority`; stop tracking that head, record its delivery audit,
-    /// and leave a visible `delivered_on_remote` notice naming its undo command.
+    /// in `idx.authority`; retain only the matched delivered head so `cancel`
+    /// and `dismiss` can detect if a host later hides it, record its delivery
+    /// audit, and leave a visible `delivered_on_remote` notice naming its undo
+    /// command.
     pub(super) fn mark_delivered_discards(&mut self, auth: &Authority) -> Vec<AccessChange> {
         let mut delivered = Vec::new();
         for d in &mut self.discarded_changes {
-            if d.heads.iter().any(|h| auth.contains_head(&h.head)) {
-                d.heads.clear();
+            if !d.delivered_on_remote && d.heads.iter().any(|h| auth.contains_head(&h.head)) {
+                d.heads.retain(|h| auth.contains_head(&h.head));
                 d.delivered_on_remote = true;
                 self.control_audit.push(Outcome::Delivered {
                     change: d.change.clone(),
@@ -533,15 +589,17 @@ impl Index {
     }
 
     /// Read-only check used when `remember == false` (such as `commit_leftovers`).
-    pub(super) fn check_withheld_delivered(&self, auth: &Authority) -> Result<()> {
+    pub(super) fn check_withheld_delivered(&self, auth: &Authority, self_id: &str) -> Result<()> {
         let matched: Vec<AccessChange> = self
             .discarded_changes
             .iter()
-            .filter(|d| d.heads.iter().any(|h| auth.contains_head(&h.head)))
+            .filter(|d| {
+                !d.delivered_on_remote && d.heads.iter().any(|h| auth.contains_head(&h.head))
+            })
             .map(|d| d.change.clone())
             .collect();
         if !matched.is_empty() {
-            return Err(delivered_error(&matched));
+            return Err(delivered_error(&matched, self_id));
         }
         if let Some(plan) = self
             .transition
@@ -556,7 +614,7 @@ impl Index {
                 .map(|d| d.change.clone())
                 .collect();
             if !void_matched.is_empty() {
-                return Err(delivered_error(&void_matched));
+                return Err(delivered_error(&void_matched, self_id));
             }
         }
         Ok(())
@@ -565,8 +623,33 @@ impl Index {
     /// A receipt proves inclusion in Git, not that the proposed tree is
     /// still safe. Check the prospective pins against the authenticated live
     /// index, including when recovering a proposal from an older client.
-    fn check_successor(&self, keys: &Keys, auth: &Authority, next: &Index) -> Result<()> {
-        auth.verify_pin(keys, self)?;
+    fn check_successor(
+        &self,
+        keys: &Keys,
+        auth: &Authority,
+        next: &Index,
+        rewind_delivered: bool,
+    ) -> Result<()> {
+        let rewind_ok = rewind_delivered
+            && matches!(
+                auth.last_change(),
+                Change::Void { abandoned }
+                    if self.authority.as_deref() == Some(abandoned.as_str())
+                        && self
+                            .discarded_changes
+                            .iter()
+                            .filter(|d| d.delivered_on_remote)
+                            .chain(&self.acknowledged_delivered)
+                            .any(|d| {
+                                d.heads.iter().any(|h| {
+                                    h.head == *abandoned && h.previous == auth.previous_head()
+                                })
+                            })
+                        && next.abandoned_heads.iter().any(|a| a.head == *abandoned)
+            );
+        if !rewind_ok {
+            auth.verify_pin(keys, self)?;
+        }
         auth.verify_pin(keys, next)?;
         let manifests_covered = self.seen_manifests.iter().all(|(id, seen)| {
             match next.seen_manifests.get(id) {
@@ -593,7 +676,7 @@ impl Index {
         });
         if next.authority.as_deref() != Some(auth.head())
             || next.scopes != auth.scopes
-            || !next.scopes.covers(&self.scopes)
+            || (!rewind_ok && !next.scopes.covers(&self.scopes))
             || next.sync_version < self.sync_version
             || next.last_push.as_ref().map(|p| p.counter)
                 < self.last_push.as_ref().map(|p| p.counter)
@@ -629,10 +712,18 @@ impl Delivery {
     fn finish(&self, sync: &Sync, delivered: bool) -> Result<()> {
         self.check_base(sync)?;
         if delivered {
-            sync.git.fast_forward(&self.commit).map_err(diverged)?;
+            if self.rewind_delivered {
+                sync.git.reset_hard(&self.commit).map_err(diverged)?;
+            } else {
+                sync.git.fast_forward(&self.commit).map_err(diverged)?;
+            }
             write_json(&sync.index_path(), &self.accepted)?;
+            #[cfg(test)]
+            crate::crash_hook::record_and_maybe_crash("index_write", "delivery_accepted");
         } else {
             write_json(&sync.index_path(), &self.discarded)?;
+            #[cfg(test)]
+            crate::crash_hook::record_and_maybe_crash("index_write", "delivery_discarded");
         }
         sync.remove_stage(&self.dir)?;
         Ok(())
@@ -642,7 +733,14 @@ impl Delivery {
         if let Err(e) = self.check_base(sync) {
             return git::Remote::fail(e.code, e.message);
         }
-        if sync.git.head().as_ref() != Some(&self.base) {
+        let head_ok = if self.rewind_delivered {
+            sync.git
+                .head()
+                .is_some_and(|h| sync.git.contains(&h, &self.base) == Ok(true))
+        } else {
+            sync.git.head().as_ref() == Some(&self.base)
+        };
+        if !head_ok {
             return git::Remote::fail(
                 "GIT_HISTORY_DIVERGED",
                 "The local branch changed before delivery",
@@ -664,9 +762,49 @@ impl Delivery {
     }
 }
 
+struct StageGuard<'a> {
+    sync: &'a Sync,
+    dir: PathBuf,
+}
+
+impl Drop for StageGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.sync.remove_stage(&self.dir);
+    }
+}
+
+struct UnpushedBaseline {
+    merge_base: String,
+    own_manifest_seen: Option<Seen>,
+    records: BTreeMap<String, Option<String>>,
+    tombs: BTreeMap<String, Option<String>>,
+}
+
 impl Sync {
-    /// Fetch remote refs once, run local `prepare_ff`, and merge the exact
-    /// fetched tracking ref with no second network fetch in between.
+    /// Remove any leftover `sync-control-<32hex>` staging directories whose
+    /// generation is not the currently active transition. Prevents crash points
+    /// from leaking orphaned detached worktrees or directories.
+    pub(super) fn sweep_orphan_stages(&self, active_gen: Option<&str>) {
+        let Ok(entries) = std::fs::read_dir(&self.data_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(id) = name.strip_prefix("sync-control-") else {
+                continue;
+            };
+            if is_hex(id, 32) && active_gen != Some(id) {
+                let _ = self.remove_stage(&entry.path());
+            }
+        }
+    }
+
+    /// Fetch remote refs once, verify the remote commit in a temporary
+    /// detached worktree, and advance the live checkout only if verification
+    /// succeeds.
     pub(super) fn fetch_and_prepare(&self, store: &Store) -> Result<bool> {
         if !self.git.is_repo() {
             return Ok(false);
@@ -674,21 +812,18 @@ impl Sync {
         let before = self.git.head();
         self.fetch_refs()?;
         self.prepare_ff(store)?;
-        let merged = self.merge_fetched()?;
-        Ok(merged || self.git.head() != before)
+        Ok(self.git.head() != before)
     }
 
-    /// Purely local recovery after `git.fetch()`: if an earlier fast-forward
-    /// pull landed on an unverified commit that failed verification and the
+    /// Purely local recovery after `git.fetch()`: if an earlier pull recorded
+    /// `unverified_pull` and crashed before verification pinned it, and the
     /// remote later withdrew it in favor of a commit descending from the
     /// verified base, reset back to that base cleanly.
     pub(super) fn rewind_unverified_pull(&self, store: &Store) -> Result<()> {
         if !self.git.is_repo() {
             return Ok(());
         }
-        let Ok(keys) = self.keys(store) else {
-            return Ok(());
-        };
+        let keys = self.keys(store)?;
         let mut idx = self.read_index(&keys)?;
         let Some(unv) = idx.unverified_pull.clone() else {
             return Ok(());
@@ -718,46 +853,303 @@ impl Sync {
         Ok(())
     }
 
-    /// Purely local pre-fast-forward hook (call after `git.fetch()`). Rewinds
-    /// any withdrawn unverified pull, reconciles any pending control transition
-    /// against the fetched remote before moving `HEAD`, and persists the
-    /// upcoming pure fast-forward base before `git merge --ff-only` runs so
-    /// even a crash mid-pull remains recoverable.
+    /// Verify that unpushed local commits (`merge_base..HEAD`) contain ONLY
+    /// this device's own data, heartbeat, or pairing-request changes — never
+    /// control/authority/format changes and never another device's commits or
+    /// records — and recover the `merge_base` baseline so local vault edits
+    /// will be regenerated for the new recipients after advancing to `remote_head`.
+    fn inspect_own_unpushed_data(
+        &self,
+        keys: &Keys,
+        remote_head: &str,
+    ) -> Result<UnpushedBaseline> {
+        let merge_base = self.git.merge_base("HEAD", remote_head).map_err(diverged)?;
+        if self
+            .git
+            .touches_control_files(&merge_base, "HEAD")
+            .map_err(diverged)?
+        {
+            return Err(diverged(
+                "The local branch and remote diverged across an access or format change. See docs/RECOVERY.md.",
+            ));
+        }
+        let changed = self.git.diff_paths(&merge_base, "HEAD").map_err(diverged)?;
+        let my_manifest = format!("manifests/{}.json", keys.machine_id);
+        let my_heartbeat = format!("peers/{}.json", keys.machine_id);
+        let my_request = format!("machines/{}.json", keys.machine_id);
+        let mut touches_data = false;
+        for rel in &changed {
+            let is_record = rel.starts_with("records/") && sync_file(rel);
+            let is_tomb = rel.starts_with("tombstones/") && sync_file(rel);
+            if is_record || is_tomb {
+                touches_data = true;
+            } else if rel != &my_manifest && rel != &my_heartbeat && rel != &my_request {
+                return Err(diverged(format!(
+                    "Cannot drop unpushed local commits touching {rel}. See docs/RECOVERY.md."
+                )));
+            }
+        }
+        if touches_data {
+            let signed = read_json(&self.rel(&my_manifest), MAX_MANIFEST).map_err(|_| {
+                diverged("Local unpushed data commits are missing a valid own manifest")
+            })?;
+            let m = signed.get("manifest").cloned().unwrap_or(Value::Null);
+            if str_of(&m, "machineId") != keys.machine_id
+                || !verify_signed(
+                    &keys.signing_public(),
+                    manifest_context(&m),
+                    &m,
+                    str_of(&signed, "signature"),
+                )
+            {
+                return Err(diverged(
+                    "Local unpushed manifest failed signature verification",
+                ));
+            }
+            let accepted = Accepted::parse(&keys.machine_id, &m).map_err(diverged)?;
+            for rel in &changed {
+                if (rel.starts_with("records/") || rel.starts_with("tombstones/"))
+                    && self.rel(rel).exists()
+                    && !accepted
+                        .files
+                        .get(rel)
+                        .is_some_and(|e| e.by == keys.machine_id)
+                {
+                    return Err(diverged(format!(
+                        "Cannot drop unpushed commit containing another device's file {rel}"
+                    )));
+                }
+            }
+        }
+        let own_manifest_seen =
+            match self
+                .git
+                .rev_file(&merge_base, &my_manifest, MAX_MANIFEST as usize)
+            {
+                Ok(bytes) => {
+                    let signed: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| diverged("Invalid own manifest at merge base"))?;
+                    let m = signed.get("manifest").cloned().unwrap_or(Value::Null);
+                    if str_of(&m, "machineId") != keys.machine_id
+                        || !verify_signed(
+                            &keys.signing_public(),
+                            manifest_context(&m),
+                            &m,
+                            str_of(&signed, "signature"),
+                        )
+                    {
+                        return Err(diverged("Invalid own manifest signature at merge base"));
+                    }
+                    let accepted = Accepted::parse(&keys.machine_id, &m).map_err(diverged)?;
+                    Some(Seen {
+                        counter: accepted.counter,
+                        at: str_of(&m, "pushedAt").to_owned(),
+                        hash: accepted.hash,
+                    })
+                }
+                Err(_) => None,
+            };
+        let mut records = BTreeMap::new();
+        let mut tombs = BTreeMap::new();
+        for rel in &changed {
+            if let Some(name) = rel
+                .strip_prefix("records/")
+                .and_then(|s| s.strip_suffix(".age"))
+            {
+                let meta = self
+                    .git
+                    .rev_file(&merge_base, rel, MAX_SYNC_FILE as usize)
+                    .ok()
+                    .and_then(|b| Self::decrypt_base_meta(keys, rel, &b));
+                records.insert(name.to_owned(), meta);
+            } else if let Some(name) = rel
+                .strip_prefix("tombstones/")
+                .and_then(|s| s.strip_suffix(".age"))
+            {
+                let meta = self
+                    .git
+                    .rev_file(&merge_base, rel, MAX_SYNC_FILE as usize)
+                    .ok()
+                    .and_then(|b| Self::decrypt_base_meta(keys, rel, &b));
+                tombs.insert(name.to_owned(), meta);
+            }
+        }
+        Ok(UnpushedBaseline {
+            merge_base,
+            own_manifest_seen,
+            records,
+            tombs,
+        })
+    }
+
+    /// Verify the already-fetched remote commit in a temporary detached
+    /// worktree BEFORE moving the live checkout. Only if it verifies and
+    /// extends pinned history does this advance `HEAD` in one recorded step
+    /// (dropping this device's own unpushed data commits if needed so they are
+    /// regenerated for current recipients, never dropping a signed control
+    /// change or another device's record). A failed verification or locked
+    /// vault leaves `HEAD` and `sync-index.json` untouched.
     pub fn prepare_ff(&self, store: &Store) -> Result<()> {
         if !self.git.is_repo() {
             return Ok(());
         }
-        let Ok(keys) = self.keys(store) else {
-            return Ok(());
-        };
+        let keys = self.keys(store)?;
         self.rewind_unverified_pull(store)?;
         let mut idx = self.reconcile_control(&keys, Intent::Observe)?;
-        let clean = self.unsent().is_some_and(|paths| paths.is_empty());
-        let local_head = self.git.head();
-        let remote_head = self.git.remote_head();
-        if clean {
-            if let (Some(local_head), Some(remote_head)) = (local_head, remote_head) {
-                if local_head != remote_head
-                    && self
-                        .git
-                        .divergence()
-                        .is_ok_and(|d| d.ahead == 0 && d.behind > 0)
-                {
-                    let base = idx
-                        .unverified_pull
-                        .as_ref()
-                        .filter(|u| u.head == local_head)
-                        .map_or(local_head, |u| u.base.clone());
-                    let next = UnverifiedPull {
-                        base,
-                        head: remote_head,
-                    };
-                    if idx.unverified_pull.as_ref() != Some(&next) {
-                        idx.unverified_pull = Some(next);
-                        self.write_index(&keys, &mut idx)?;
+        let active_gen = idx
+            .transition
+            .as_ref()
+            .map(|t| str_of(&t.marker, "generation").to_owned());
+        self.sweep_orphan_stages(active_gen.as_deref());
+        let (Some(local_head), Some(remote_head)) = (self.git.head(), self.git.remote_head())
+        else {
+            return Ok(());
+        };
+        if local_head == remote_head {
+            return Ok(());
+        }
+        let div = self.git.divergence().map_err(diverged)?;
+        if div.behind == 0 {
+            return Ok(());
+        }
+        if !self.unsent().is_some_and(|paths| paths.is_empty()) {
+            return Err(SyncError::new(
+                "LOCAL_SYNC_REPO_DIRTY",
+                "Uncommitted changes block updating the sync checkout",
+            ));
+        }
+        let unpushed = if div.ahead > 0 {
+            Some(self.inspect_own_unpushed_data(&keys, &remote_head)?)
+        } else {
+            None
+        };
+        // Verify remote_head in a temporary detached worktree without touching
+        // the live checkout or live index.
+        let verify_dir = self
+            .data_dir
+            .join(format!("sync-control-{}", hex(&random_array::<16>())));
+        let verify_checkout = self.check_stage_dir(&verify_dir)?;
+        let _guard = StageGuard {
+            sync: self,
+            dir: verify_dir.clone(),
+        };
+        private_mkdir(&verify_dir)?;
+        self.git
+            .add_detached(&verify_checkout, &remote_head)
+            .map_err(diverged)?;
+        let stage = Sync::new(&verify_dir, &verify_checkout);
+        let mut verify_idx = idx.clone();
+        if let Some(base) = &unpushed {
+            match &base.own_manifest_seen {
+                Some(seen) => {
+                    verify_idx
+                        .seen_manifests
+                        .insert(keys.machine_id.clone(), seen.clone());
+                }
+                None => {
+                    verify_idx.seen_manifests.remove(&keys.machine_id);
+                }
+            }
+        }
+        verify_idx.format = FORMAT;
+        verify_idx.mac = None;
+        verify_idx.mac = Some(verify_idx.mac(&keys)?);
+        write_json(&stage.index_path(), &verify_idx)?;
+        let marker = read_json(&stage.dir(MARKER), 1024)?;
+        if str_of(&marker, "app") != APP {
+            return Err(SyncError::plain("Not a VaultOS sync repository"));
+        }
+        let version = marker
+            .get("version")
+            .and_then(Value::as_u64)
+            .unwrap_or_default();
+        if version == MARKER_VERSION && keys.anchor.is_some() {
+            let stage_auth = stage.authority(&keys)?;
+            if !stage_auth.devices.contains_key(&keys.machine_id)
+                && !stage_auth.retired.contains_key(&keys.machine_id)
+            {
+                let all = stage
+                    .git
+                    .tracked_paths(&["."])
+                    .map_err(|_| SyncError::plain("Cannot list the sync repository's files"))?;
+                let control: Vec<String> = all.into_iter().filter(|f| git_control(f)).collect();
+                if !control.is_empty() {
+                    return Err(SyncError::refusal(&[format!(
+                        "Git control files in the sync repository change what it commits; remove them with git rm: {}",
+                        quoted(&control)
+                    )]));
+                }
+            } else {
+                match stage.check_version(store, &keys, false, &BTreeSet::new(), version) {
+                    Ok(checked) if !checked.problems.is_empty() => {
+                        return Err(SyncError::refusal(&checked.problems));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.code == "CONTROL_DELIVERED" => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            match stage.check_version(store, &keys, false, &BTreeSet::new(), version) {
+                Ok(checked) if !checked.problems.is_empty() => {
+                    return Err(SyncError::refusal(&checked.problems));
+                }
+                Ok(_) => {}
+                Err(e) if e.code == "CONTROL_DELIVERED" => {}
+                Err(e) => return Err(e),
+            }
+        }
+        drop(_guard);
+        // Verification succeeded. Move the live checkout in one recorded step.
+        let base_commit = unpushed.as_ref().map_or_else(
+            || {
+                idx.unverified_pull
+                    .as_ref()
+                    .filter(|u| u.head == local_head)
+                    .map_or_else(|| local_head.clone(), |u| u.base.clone())
+            },
+            |u| u.merge_base.clone(),
+        );
+        idx.unverified_pull = Some(UnverifiedPull {
+            base: base_commit,
+            head: remote_head.clone(),
+        });
+        if let Some(u) = &unpushed {
+            match &u.own_manifest_seen {
+                Some(seen) => {
+                    idx.seen_manifests
+                        .insert(keys.machine_id.clone(), seen.clone());
+                }
+                None => {
+                    idx.seen_manifests.remove(&keys.machine_id);
+                }
+            }
+            for (name, val) in &u.records {
+                match val {
+                    Some(v) => {
+                        idx.records.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        idx.records.remove(name);
                     }
                 }
             }
+            for (name, val) in &u.tombs {
+                match val {
+                    Some(v) => {
+                        idx.tombstones.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        idx.tombstones.remove(name);
+                    }
+                }
+            }
+        }
+        self.write_index(&keys, &mut idx)?;
+        if unpushed.is_some() {
+            self.git.reset_hard(&remote_head).map_err(diverged)?;
+        } else {
+            self.git.fast_forward(&remote_head).map_err(diverged)?;
         }
         Ok(())
     }
@@ -792,11 +1184,12 @@ impl Sync {
     }
 
     pub fn discarded_changes(&self, store: &Store) -> Result<Vec<Value>> {
-        let idx = self.read_index(&self.keys(store)?)?;
+        let keys = self.keys(store)?;
+        let idx = self.read_index(&keys)?;
         Ok(idx
             .discarded_changes
             .iter()
-            .map(Discarded::summary)
+            .map(|d| d.summary(&keys.machine_id))
             .collect())
     }
 
@@ -920,6 +1313,20 @@ impl Sync {
         }
         if push["code"] == "REMOTE_CHANGED" {
             let idx = self.read_index(keys)?;
+            if plan.rewind_delivered {
+                return Ok(void_pending_json(
+                    VoidStatus {
+                        kind: plan.kind,
+                        target: &plan.target,
+                        replacing: &plan.replacing,
+                        remote_checked: true,
+                        push: Some(push),
+                    },
+                    false,
+                    "REMOTE_CHANGED",
+                    VOID_RETRY,
+                ));
+            }
             return match self.resolve_remote_for_void(
                 keys,
                 &idx,
@@ -984,6 +1391,272 @@ impl Sync {
             ));
         }
         None
+    }
+
+    /// Resolve one or more `delivered_on_remote` notices for `cancel` / `dismiss`.
+    /// - If the pinned change is genuinely present on `origin/<branch>` (or there
+    ///   is no Git remote), acknowledge and clear the notice cleanly (`acknowledged: true`).
+    /// - If the remote HID the pinned change back to its pre-change ancestor, NEVER
+    ///   acknowledge-and-drop it (which would let the next `push` republish the
+    ///   unwanted change); instead build and push an owner-signed `Void` rooted at
+    ///   `remote_head`, rewind `HEAD` to that `Void`, and pin the hidden head in
+    ///   `abandoned_heads`.
+    fn resolve_pinned_delivered(
+        &self,
+        store: &mut Store,
+        keys: &Keys,
+        kind: VoidKind,
+        target: &str,
+        delivered: &[Discarded],
+        superseded_stage: Option<(Transition, PathBuf)>,
+    ) -> Result<Value> {
+        let changes: Vec<AccessChange> = delivered.iter().map(|d| d.change.clone()).collect();
+        let acknowledge =
+            |idx: &mut Index, stage: Option<(Transition, PathBuf)>| -> Result<Value> {
+                let retired = stage.is_some().then(|| idx.transition.take()).flatten();
+                idx.discarded_changes.retain(|c| {
+                    !(c.delivered_on_remote
+                        && delivered
+                            .iter()
+                            .any(|d| d.change == c.change && d.heads == c.heads))
+                });
+                for d in delivered {
+                    if !d.heads.is_empty()
+                        && !idx
+                            .acknowledged_delivered
+                            .iter()
+                            .any(|old| old.change == d.change && old.heads == d.heads)
+                    {
+                        if idx.acknowledged_delivered.len() >= MAX_ABANDONED_HEADS {
+                            idx.acknowledged_delivered.remove(0);
+                        }
+                        idx.acknowledged_delivered.push(d.clone());
+                    }
+                }
+                self.write_index(keys, idx)?;
+                if let (Some(old_t), Some((_, old_dir))) = (retired, stage) {
+                    old_t.clear_rotation(self);
+                    let _ = self.remove_stage(&old_dir);
+                }
+                Ok(void_delivered_json(
+                    kind,
+                    target,
+                    &changes,
+                    &keys.machine_id,
+                    true,
+                ))
+            };
+        if !self.git.is_repo() {
+            let mut idx = self.read_index(keys)?;
+            return acknowledge(&mut idx, superseded_stage);
+        }
+        let fetched = self.git.fetch();
+        if !fetched.ok {
+            return Err(SyncError::new(
+                "REMOTE_UNREACHABLE",
+                format!(
+                    "Cannot verify the pinned access change while the remote is unreachable: {}. Reconnect and try again.",
+                    fetched.error
+                ),
+            ));
+        }
+        self.rewind_unverified_pull(store)?;
+        let remote_auth = self.read_remote_history()?;
+        let hidden = delivered
+            .iter()
+            .flat_map(|d| d.heads.iter())
+            .find(|h| !remote_auth.contains_head(&h.head))
+            .cloned();
+        let Some(hidden) = hidden else {
+            let mut idx = self.read_index(keys)?;
+            return acknowledge(&mut idx, superseded_stage);
+        };
+        // The remote hid a pinned unwanted access change. Refuse to acknowledge
+        // (which would unblock `push` and republish it). If the remote is cleanly
+        // at the pre-change ancestor (`hidden.previous`), publish a signed `Void`
+        // rooted at `remote_head` and rewind `HEAD` onto it.
+        if !self.unsent().is_some_and(|paths| paths.is_empty()) {
+            return Err(SyncError::new(
+                "LOCAL_SYNC_REPO_DIRTY",
+                "Commit or clean local sync changes before abandoning a hidden access change",
+            ));
+        }
+        let (Some(_local_head), Some(remote_head)) = (self.git.head(), self.git.remote_head())
+        else {
+            return Err(diverged("Missing local or remote sync commit"));
+        };
+        let local_auth = self.read_history()?;
+        let pre_change_clean = self
+            .git
+            .divergence()
+            .is_ok_and(|d| d.ahead > 0 && d.behind == 0)
+            && keys.group.as_deref() == Some(remote_auth.root())
+            && remote_auth.head() == hidden.previous
+            && local_auth.head() == hidden.head
+            && remote_auth.require_owner(&keys.machine_id).is_ok();
+        if !pre_change_clean {
+            return Err(diverged(
+                "The remote no longer contains the pinned access change and has diverged; cannot safely abandon it automatically. See docs/RECOVERY.md.",
+            ));
+        }
+        let my_manifest = format!("manifests/{}.json", keys.machine_id);
+        let my_heartbeat = format!("peers/{}.json", keys.machine_id);
+        let my_request = format!("machines/{}.json", keys.machine_id);
+        let diff = self
+            .git
+            .diff_paths(&remote_head, "HEAD")
+            .map_err(diverged)?;
+        let peer_touched = diff.iter().any(|rel| {
+            (rel.starts_with("manifests/") && rel != &my_manifest)
+                || (rel.starts_with("peers/") && rel != &my_heartbeat)
+                || (rel.starts_with("machines/") && rel != &my_request)
+        });
+        if peer_touched {
+            return Err(diverged(
+                "Another device's commits sit on top of the hidden access change; cannot rewind automatically. See docs/RECOVERY.md.",
+            ));
+        }
+        self.start_and_deliver_rewind_void(
+            store,
+            keys,
+            &remote_head,
+            VoidPlan {
+                kind,
+                target: target.to_owned(),
+                replacing: delivered.to_vec(),
+                rewind_delivered: true,
+            },
+            hidden.head,
+            superseded_stage
+                .as_ref()
+                .map(|(old_t, old_dir)| (old_t, old_dir.as_path())),
+        )
+    }
+
+    fn inspect_rewind_baseline(&self, keys: &Keys, base: &str) -> Result<UnpushedBaseline> {
+        let my_manifest = format!("manifests/{}.json", keys.machine_id);
+        let own_manifest_seen = match self.git.rev_file(base, &my_manifest, MAX_MANIFEST as usize) {
+            Ok(bytes) => {
+                let signed: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| diverged("Invalid own manifest at remote base"))?;
+                let m = signed.get("manifest").cloned().unwrap_or(Value::Null);
+                if str_of(&m, "machineId") != keys.machine_id
+                    || !verify_signed(
+                        &keys.signing_public(),
+                        manifest_context(&m),
+                        &m,
+                        str_of(&signed, "signature"),
+                    )
+                {
+                    return Err(diverged("Invalid own manifest signature at remote base"));
+                }
+                let accepted = Accepted::parse(&keys.machine_id, &m).map_err(diverged)?;
+                Some(Seen {
+                    counter: accepted.counter,
+                    at: str_of(&m, "pushedAt").to_owned(),
+                    hash: accepted.hash,
+                })
+            }
+            Err(_) => None,
+        };
+        let changed = self.git.diff_paths(base, "HEAD").map_err(diverged)?;
+        let mut records = BTreeMap::new();
+        let mut tombs = BTreeMap::new();
+        for rel in &changed {
+            if let Some(name) = rel
+                .strip_prefix("records/")
+                .and_then(|s| s.strip_suffix(".age"))
+            {
+                let meta = self
+                    .git
+                    .rev_file(base, rel, MAX_SYNC_FILE as usize)
+                    .ok()
+                    .and_then(|b| Self::decrypt_base_meta(keys, rel, &b));
+                records.insert(name.to_owned(), meta);
+            } else if let Some(name) = rel
+                .strip_prefix("tombstones/")
+                .and_then(|s| s.strip_suffix(".age"))
+            {
+                let meta = self
+                    .git
+                    .rev_file(base, rel, MAX_SYNC_FILE as usize)
+                    .ok()
+                    .and_then(|b| Self::decrypt_base_meta(keys, rel, &b));
+                tombs.insert(name.to_owned(), meta);
+            }
+        }
+        Ok(UnpushedBaseline {
+            merge_base: base.to_owned(),
+            own_manifest_seen,
+            records,
+            tombs,
+        })
+    }
+
+    fn start_and_deliver_rewind_void(
+        &self,
+        store: &mut Store,
+        keys: &Keys,
+        remote_head: &str,
+        plan: VoidPlan,
+        hidden_head: String,
+        old_stage: Option<(&Transition, &Path)>,
+    ) -> Result<Value> {
+        let verify_dir = self
+            .data_dir
+            .join(format!("sync-control-{}", hex(&random_array::<16>())));
+        let verify_checkout = self.check_stage_dir(&verify_dir)?;
+        let _guard = StageGuard {
+            sync: self,
+            dir: verify_dir.clone(),
+        };
+        private_mkdir(&verify_dir)?;
+        self.git
+            .add_detached(&verify_checkout, remote_head)
+            .map_err(diverged)?;
+        let stage = Sync::new(&verify_dir, &verify_checkout);
+        let base_auth = stage.read_history()?;
+        let base = self.inspect_rewind_baseline(keys, remote_head)?;
+        let mut stage_idx = self.read_index(keys)?;
+        stage_idx.authority = Some(base_auth.head().to_owned());
+        stage_idx.scopes = base_auth.scopes.clone();
+        stage_idx.transition = None;
+        stage_idx.discarded_changes.clear();
+        match &base.own_manifest_seen {
+            Some(seen) => {
+                stage_idx
+                    .seen_manifests
+                    .insert(keys.machine_id.clone(), seen.clone());
+            }
+            None => {
+                stage_idx.seen_manifests.remove(&keys.machine_id);
+            }
+        }
+        stage_idx.format = FORMAT;
+        stage_idx.mac = None;
+        stage_idx.mac = Some(stage_idx.mac(keys)?);
+        write_json(&stage.index_path(), &stage_idx)?;
+        let mut checked = stage
+            .check(store, false, &BTreeSet::new())?
+            .require_clean()?;
+        drop(_guard);
+        let auth = checked
+            .authority
+            .as_mut()
+            .ok_or_else(authority::owner_required)?;
+        auth.require_owner(&keys.machine_id)?;
+        auth.append(
+            keys,
+            Change::Void {
+                abandoned: hidden_head,
+            },
+        )?;
+        self.stage_control_with_void(keys, &checked, BTreeMap::new(), Some(plan.clone()), None)?;
+        if let Some((old_t, old_dir)) = old_stage {
+            old_t.clear_rotation(self);
+            let _ = self.remove_stage(old_dir);
+        }
+        self.deliver_pending_void(store, keys, &plan, true)
     }
 
     fn start_and_deliver_void(
@@ -1093,28 +1766,20 @@ impl Sync {
             }
             _ => None,
         };
-        let pinned_delivered: Vec<AccessChange> = matching
+        let pinned_delivered: Vec<Discarded> = matching
             .iter()
             .filter(|d| d.delivered_on_remote)
-            .map(|d| d.change.clone())
+            .cloned()
             .collect();
         if !pinned_delivered.is_empty() {
-            let retired = superseded_stage
-                .is_some()
-                .then(|| idx.transition.take())
-                .flatten();
-            idx.discarded_changes
-                .retain(|c| !(c.change.key().1 == target && c.delivered_on_remote));
-            self.write_index(&keys, &mut idx)?;
-            if let (Some(old_t), Some((_, old_dir))) = (retired, superseded_stage) {
-                old_t.clear_rotation(self);
-                let _ = self.remove_stage(&old_dir);
-            }
-            return Ok(void_delivered_json(
+            return self.resolve_pinned_delivered(
+                store,
+                &keys,
                 VoidKind::Dismiss,
                 target,
                 &pinned_delivered,
-            ));
+                superseded_stage,
+            );
         }
         let has_heads = matching.iter().any(|d| !d.heads.is_empty());
         if !self.git.is_repo() || !has_heads {
@@ -1163,6 +1828,7 @@ impl Sync {
                     kind: VoidKind::Dismiss,
                     target: target.to_owned(),
                     replacing: matching,
+                    rewind_delivered: false,
                 },
                 live_head,
                 None,
@@ -1190,23 +1856,71 @@ impl Sync {
                 .cloned()
                 .collect();
             if canceling.is_empty() {
-                return Err(scope_error("No pending access change to cancel"));
+                let delivered: Vec<Discarded> = idx
+                    .discarded_changes
+                    .iter()
+                    .filter(|d| d.delivered_on_remote)
+                    .cloned()
+                    .collect();
+                if delivered.is_empty() {
+                    if self.git.is_repo() && !idx.acknowledged_delivered.is_empty() {
+                        let fetched = self.git.fetch();
+                        if fetched.ok {
+                            if let (Ok(local_auth), Ok(remote_auth)) =
+                                (self.read_history(), self.read_remote_history())
+                            {
+                                let hidden_ack: Vec<Discarded> = idx
+                                    .acknowledged_delivered
+                                    .iter()
+                                    .filter(|d| {
+                                        d.heads.iter().any(|h| {
+                                            local_auth.contains_head(&h.head)
+                                                && !remote_auth.contains_head(&h.head)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if !hidden_ack.is_empty() {
+                                    let target = hidden_ack[0].change.key().1.to_owned();
+                                    return self.resolve_pinned_delivered(
+                                        store,
+                                        &keys,
+                                        VoidKind::Cancel,
+                                        &target,
+                                        &hidden_ack,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    return Err(scope_error("No pending access change to cancel"));
+                }
+                let target = delivered[0].change.key().1.to_owned();
+                return self.resolve_pinned_delivered(
+                    store,
+                    &keys,
+                    VoidKind::Cancel,
+                    &target,
+                    &delivered,
+                    None,
+                );
             }
             let target = canceling[0].change.key().1.to_owned();
-            let pinned_delivered: Vec<AccessChange> = canceling
+            let pinned_delivered: Vec<Discarded> = canceling
                 .iter()
                 .filter(|d| d.delivered_on_remote)
-                .map(|d| d.change.clone())
+                .cloned()
                 .collect();
             if !pinned_delivered.is_empty() {
-                idx.discarded_changes
-                    .retain(|d| !(d.canceling && d.delivered_on_remote));
-                self.write_index(&keys, &mut idx)?;
-                return Ok(void_delivered_json(
+                return self.resolve_pinned_delivered(
+                    store,
+                    &keys,
                     VoidKind::Cancel,
                     &target,
                     &pinned_delivered,
-                ));
+                    None,
+                );
             }
             let has_heads = canceling.iter().any(|d| !d.heads.is_empty());
             if !self.git.is_repo() || !has_heads {
@@ -1250,6 +1964,7 @@ impl Sync {
                         kind: VoidKind::Cancel,
                         target,
                         replacing: canceling,
+                        rewind_delivered: false,
                     },
                     live_head,
                     None,
@@ -1338,16 +2053,15 @@ impl Sync {
                 }));
             };
             if entry.delivered_on_remote {
-                let old_t = idx.transition.take().expect("pending control");
-                idx.discarded_changes.retain(|d| d != &entry);
-                self.write_index(&keys, &mut idx)?;
-                old_t.clear_rotation(self);
-                self.remove_stage(&dir)?;
-                return Ok(void_delivered_json(
+                let old_t = idx.transition.clone().expect("pending control");
+                return self.resolve_pinned_delivered(
+                    store,
+                    &keys,
                     VoidKind::Cancel,
                     &target,
-                    std::slice::from_ref(&entry.change),
-                ));
+                    std::slice::from_ref(&entry),
+                    Some((old_t, dir)),
+                );
             }
             if !self.git.is_repo() || entry.heads.is_empty() {
                 let old_t = idx.transition.take().expect("pending control");
@@ -1422,6 +2136,7 @@ impl Sync {
                             kind: VoidKind::Cancel,
                             target,
                             replacing,
+                            rewind_delivered: false,
                         },
                         live_head,
                         Some((change, heads)),
@@ -1477,6 +2192,8 @@ impl Sync {
                 VoidKind::Cancel,
                 change.key().1,
                 std::slice::from_ref(&change),
+                &keys.machine_id,
+                false,
             ));
         }
 
@@ -1533,6 +2250,7 @@ impl Sync {
                         kind: VoidKind::Cancel,
                         target,
                         replacing,
+                        rewind_delivered: false,
                     },
                     live_head,
                     Some((change, vec![head])),
@@ -1561,15 +2279,37 @@ impl Sync {
         if !self.git.is_repo() {
             return Ok(None);
         }
+        let branch = self
+            .git
+            .branch()
+            .ok_or_else(|| diverged("No sync branch"))?;
+        if void.as_ref().is_some_and(|p| p.rewind_delivered) {
+            let Some(remote_base) = self.git.remote_head() else {
+                return Err(diverged("No remote sync commit to rewind to"));
+            };
+            if !self
+                .git
+                .divergence()
+                .is_ok_and(|d| d.ahead > 0 && d.behind == 0)
+                || !self.unsent().is_some_and(|paths| paths.is_empty())
+            {
+                return Err(diverged(
+                    "Local checkout or remote changed before abandoning the hidden access change",
+                ));
+            }
+            return Ok(Some(Pending {
+                base: remote_base,
+                branch,
+                prepared: None,
+                superseded: false,
+                void,
+            }));
+        }
         let Some(base) = self.git.head() else {
             return Err(scope_error(
                 "Push the initial sync setup before changing access",
             ));
         };
-        let branch = self
-            .git
-            .branch()
-            .ok_or_else(|| diverged("No sync branch"))?;
         if self.git.remote_head().as_ref() != Some(&base)
             || !self.unsent().is_some_and(|paths| paths.is_empty())
         {
@@ -1709,11 +2449,14 @@ impl Sync {
             return Err(scope_error("Changed pending sync index"));
         }
         let auth = stage.read_history()?;
-        idx.check_successor(keys, &auth, &accepted)?;
+        let rewind_delivered = pending.void.as_ref().is_some_and(|p| p.rewind_delivered);
         // Dismissals and audit writes may postdate the detached checkout.
         accepted
             .discarded_changes
             .clone_from(&idx.discarded_changes);
+        accepted
+            .acknowledged_delivered
+            .clone_from(&idx.acknowledged_delivered);
         accepted.control_audit.clone_from(&idx.control_audit);
         accepted.unverified_pull = idx
             .unverified_pull
@@ -1733,10 +2476,16 @@ impl Sync {
                         accepted.record_abandoned_head(h.clone(), Some(&auth))?;
                     }
                     accepted.discarded_changes.retain(|old| {
-                        !(!old.delivered_on_remote
+                        !((!old.delivered_on_remote || plan.rewind_delivered)
                             && old.change == replaced.change
                             && old.heads.iter().all(|h| replaced.heads.contains(h)))
                     });
+                    if plan.rewind_delivered {
+                        accepted.acknowledged_delivered.retain(|old| {
+                            !(old.change == replaced.change
+                                && old.heads.iter().all(|h| replaced.heads.contains(h)))
+                        });
+                    }
                 }
                 accepted.promote_superseded_discards(&auth)?;
                 match plan.kind {
@@ -1753,13 +2502,15 @@ impl Sync {
                         });
                     }
                 }
-                for replaced in &plan.replacing {
-                    idx.record_discard(
-                        replaced.change.clone(),
-                        replaced.heads.clone(),
-                        replaced.canceling,
-                        false,
-                    )?;
+                if !plan.rewind_delivered {
+                    for replaced in &plan.replacing {
+                        idx.record_discard(
+                            replaced.change.clone(),
+                            replaced.heads.clone(),
+                            replaced.canceling,
+                            false,
+                        )?;
+                    }
                 }
             }
             None => {
@@ -1779,6 +2530,7 @@ impl Sync {
                 idx.record_discard(change, vec![head], false, true)?;
             }
         }
+        idx.check_successor(keys, &auth, &accepted, rewind_delivered)?;
         accepted.mac = Some(accepted.mac(keys)?);
         idx.mac = Some(idx.mac(keys)?);
         Ok(Delivery {
@@ -1789,6 +2541,7 @@ impl Sync {
             accepted,
             discarded: idx,
             dir,
+            rewind_delivered,
         })
     }
 
@@ -1797,6 +2550,7 @@ impl Sync {
     pub(super) fn reconcile_control(&self, keys: &Keys, intent: Intent) -> Result<Index> {
         let mut idx = self.read_index(keys)?;
         let Some(t) = idx.transition.as_ref() else {
+            self.sweep_orphan_stages(None);
             return Ok(idx);
         };
         let Some(pending) = &t.control else {
@@ -1829,7 +2583,15 @@ impl Sync {
                 Ok(delivery.accepted)
             }
             git::ControlState::Pending => {
-                if self.git.head().as_ref() != Some(&pending.base) {
+                let rewind_delivered = pending.void.as_ref().is_some_and(|p| p.rewind_delivered);
+                let head_ok = if rewind_delivered {
+                    self.git
+                        .head()
+                        .is_some_and(|h| self.git.contains(&h, &pending.base) == Ok(true))
+                } else {
+                    self.git.head().as_ref() == Some(&pending.base)
+                };
+                if !head_ok {
                     return Err(diverged(
                         "The local branch changed during a pending control update",
                     ));
@@ -1844,7 +2606,7 @@ impl Sync {
                 self.check_stage_dir(&dir)?;
                 let t = idx.transition.take().expect("pending void");
                 let plan = t.control.as_ref().and_then(|p| p.void.clone());
-                if let Some(plan) = plan {
+                if let Some(plan) = plan.filter(|p| !p.rewind_delivered) {
                     for replaced in plan.replacing {
                         idx.record_discard(
                             replaced.change,
@@ -1943,6 +2705,51 @@ impl Sync {
             .add_detached(stage.repo(), &pending.base)
             .map_err(SyncError::plain)?;
         let written = t.old.len();
+        if let Some(plan) = pending.void.as_ref().filter(|p| p.rewind_delivered) {
+            let base_auth = stage.read_history()?;
+            let base = self.inspect_rewind_baseline(keys, &pending.base)?;
+            if let Some(tr) = next.transition.as_mut() {
+                tr.rebind_to(stage, &keys.machine_id)?;
+            }
+            next.authority = Some(base_auth.head().to_owned());
+            next.scopes = base_auth.scopes;
+            next.discarded_changes.retain(|old| {
+                !(old.delivered_on_remote
+                    && plan
+                        .replacing
+                        .iter()
+                        .any(|r| r.change == old.change && r.heads == old.heads))
+            });
+            match &base.own_manifest_seen {
+                Some(seen) => {
+                    next.seen_manifests
+                        .insert(keys.machine_id.clone(), seen.clone());
+                }
+                None => {
+                    next.seen_manifests.remove(&keys.machine_id);
+                }
+            }
+            for (name, val) in &base.records {
+                match val {
+                    Some(v) => {
+                        next.records.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        next.records.remove(name);
+                    }
+                }
+            }
+            for (name, val) in &base.tombs {
+                match val {
+                    Some(v) => {
+                        next.tombstones.insert(name.clone(), v.clone());
+                    }
+                    None => {
+                        next.tombstones.remove(name);
+                    }
+                }
+            }
+        }
         stage.write_index(keys, &mut next)?;
         stage.apply_transition(keys, self)?;
         let checked = stage

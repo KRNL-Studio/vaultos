@@ -185,6 +185,25 @@ impl Authority {
             .change
     }
 
+    /// Return the scope policy for `tag` immediately before the final entry in
+    /// this verified history, defaulting to `Devices::All` when unrestricted.
+    pub fn previous_scope(&self, tag: &str) -> scope::Devices {
+        let len = self.history.0.len();
+        if len <= 1 {
+            return scope::Devices::All;
+        }
+        for signed in self.history.0[..len - 1].iter().rev() {
+            match &signed.record.change {
+                Change::Scope {
+                    tag: t, devices, ..
+                } if t == tag => return devices.clone(),
+                Change::Start { scopes, .. } => return scopes.devices_for(tag),
+                _ => {}
+            }
+        }
+        scope::Devices::All
+    }
+
     pub fn starter(&self) -> &str {
         &self.history.0[0].record.by
     }

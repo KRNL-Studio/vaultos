@@ -6,6 +6,94 @@
 
 mod authority;
 mod control;
+#[cfg(test)]
+pub(crate) mod crash_hook {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CrashPoint {
+        pub kind: &'static str,
+        pub detail: String,
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct CrashInjected;
+
+    #[derive(Default)]
+    struct State {
+        armed: bool,
+        fire_after: Option<usize>,
+        seen: Vec<CrashPoint>,
+        fired: bool,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|s| *s.borrow_mut() = State::default());
+        }
+    }
+
+    pub(crate) fn arm_record() -> Guard {
+        STATE.with(|s| {
+            *s.borrow_mut() = State {
+                armed: true,
+                fire_after: None,
+                seen: Vec::new(),
+                fired: false,
+            };
+        });
+        Guard
+    }
+
+    pub(crate) fn arm_fire(index: usize) -> Guard {
+        STATE.with(|s| {
+            *s.borrow_mut() = State {
+                armed: true,
+                fire_after: Some(index),
+                seen: Vec::new(),
+                fired: false,
+            };
+        });
+        Guard
+    }
+
+    pub(crate) fn recorded() -> Vec<CrashPoint> {
+        STATE.with(|s| s.borrow().seen.clone())
+    }
+
+    pub(crate) fn record_and_maybe_crash(kind: &'static str, detail: impl Into<String>) {
+        if std::thread::panicking() {
+            return;
+        }
+        let fire = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if !st.armed || st.fired {
+                return false;
+            }
+            let idx = st.seen.len();
+            let point = CrashPoint {
+                kind,
+                detail: detail.into(),
+            };
+            st.seen.push(point);
+            if st.fire_after == Some(idx) {
+                st.fired = true;
+                true
+            } else {
+                false
+            }
+        });
+        if fire {
+            std::panic::panic_any(CrashInjected);
+        }
+    }
+}
 mod git;
 pub mod nudge;
 mod pairing;
@@ -678,6 +766,8 @@ struct Index {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     discarded_changes: Vec<control::Discarded>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    acknowledged_delivered: Vec<control::Discarded>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     control_audit: Vec<control::Outcome>,
     format: u64,
     records: BTreeMap<String, String>,
@@ -992,7 +1082,10 @@ impl Sync {
         idx.format = FORMAT;
         idx.mac = None;
         idx.mac = Some(idx.mac(keys)?);
-        write_json(&self.index_path(), idx)
+        write_json(&self.index_path(), idx)?;
+        #[cfg(test)]
+        crash_hook::record_and_maybe_crash("index_write", "write_index");
+        Ok(())
     }
 
     /// Creates the repository layout in a new, empty checkout, or checks an existing one.
@@ -1150,7 +1243,10 @@ impl Sync {
                 names: names.clone(),
                 mac: Self::journal_mac(keys, names),
             },
-        )
+        )?;
+        #[cfg(test)]
+        crash_hook::record_and_maybe_crash("journal_write", "write_journal");
+        Ok(())
     }
 
     fn clear_journal(&self) {
@@ -1211,6 +1307,28 @@ impl Sync {
             return Err(SyncError::plain("Encrypted sync file too large"));
         }
         Ok(out)
+    }
+
+    /// Decrypt a committed `.age` blob at `merge_base` to restore merge-base
+    /// record/tombstone index entries when dropping unpushed local data commits.
+    pub(crate) fn decrypt_base_meta(keys: &Keys, rel: &str, bytes: &[u8]) -> Option<String> {
+        let plain = Zeroizing::new(age::decrypt(&keys.age, bytes).ok()?);
+        let mut value: Value = serde_json::from_slice(&plain).ok()?;
+        let out = if rel.starts_with("records/") {
+            value
+                .get("hash")
+                .and_then(Value::as_str)
+                .map(|h| keys.keyed(h))
+        } else if rel.starts_with("tombstones/") {
+            value
+                .get("deletedAt")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        vaultos_core::secret::scrub_json(&mut value);
+        out
     }
 
     fn decrypt(&self, keys: &Keys, rel: &str, entry: &Entry) -> Result<Option<OpenedFile>> {
@@ -1622,11 +1740,11 @@ impl Sync {
                 self.cleanup_transition(&old_t);
             }
             if !newly_delivered.is_empty() {
-                return Err(control::delivered_error(&newly_delivered));
+                return Err(control::delivered_error(&newly_delivered, &keys.machine_id));
             }
         } else if problems.is_empty() {
             if let Some(auth) = &authority {
-                idx.check_withheld_delivered(auth)?;
+                idx.check_withheld_delivered(auth, &keys.machine_id)?;
             }
         }
         // A change to another device's counter alone must not provoke an
@@ -1962,7 +2080,40 @@ impl Sync {
         let keys = self.keys(store)?;
         let idx = self.read_index(&keys)?;
         if idx.has_unacknowledged_delivery() {
-            return Err(control::unacknowledged_delivery_error(&idx));
+            return Err(control::unacknowledged_delivery_error(
+                &idx,
+                &keys.machine_id,
+            ));
+        }
+        if self.git.is_repo()
+            && (!idx.acknowledged_delivered.is_empty()
+                || !idx.discarded_changes.is_empty()
+                || !idx.abandoned_heads.is_empty())
+        {
+            if let Some(remote_head) = self.git.remote_head() {
+                if self.git.head().as_deref() != Some(remote_head.as_str()) {
+                    if let (Ok(local_auth), Ok(remote_auth)) =
+                        (self.read_history(), self.read_remote_history())
+                    {
+                        let hidden_unwanted = idx
+                            .acknowledged_delivered
+                            .iter()
+                            .chain(&idx.discarded_changes)
+                            .flat_map(|d| d.heads.iter())
+                            .chain(&idx.abandoned_heads)
+                            .any(|h| {
+                                local_auth.contains_head(&h.head)
+                                    && !remote_auth.contains_head(&h.head)
+                            });
+                        if hidden_unwanted {
+                            return Err(SyncError::new(
+                                "CONTROL_DELIVERED",
+                                "Local checkout contains an unwanted access change that the remote hid; refusing to republish it. Run vaultos sync cancel to abandon it.",
+                            ));
+                        }
+                    }
+                }
+            }
         }
         let wrote = self.push_local(store)?;
         self.commit_push(store, message, wrote)
@@ -2302,9 +2453,12 @@ impl Sync {
         Ok(r.changed)
     }
 
-    /// Brings the checkout up to the remote. Network only; returns whether anything arrived.
+    /// Fetches remote tracking refs without moving `HEAD` or touching the
+    /// working tree. Network only; returns whether the remote tip changed.
     pub fn fetch(&self) -> Result<bool> {
-        Self::remote_result(self.git.pull_ff())
+        let before = self.git.remote_head();
+        self.fetch_refs()?;
+        Ok(self.git.remote_head() != before)
     }
 
     /// Fetches remote tracking refs without changing `HEAD` or the working tree.
@@ -2810,7 +2964,8 @@ impl Sync {
             "fingerprint": store.content_fingerprint()?,
             "lastPush": idx.last_push,
             "controlPending": idx.control_pending(),
-            "discardedChanges": idx.discarded_changes.iter().map(control::Discarded::summary).collect::<Vec<_>>(),
+            "unverifiedPull": idx.unverified_pull.is_some(),
+            "discardedChanges": idx.discarded_changes.iter().map(|d| d.summary(&keys.machine_id)).collect::<Vec<_>>(),
             "incoming": plan.as_ref().map(|p| json!({
                 "added": p.added.len(),
                 "updated": p.updated.len(),
@@ -2829,6 +2984,14 @@ impl Sync {
     /// The local view plus the remote's: fetches, then names one state for the whole.
     pub fn status_remote(&self, store: &mut Store) -> Result<Value> {
         let _held = self.try_hold()?;
+        let active_gen = self
+            .keys(store)
+            .ok()
+            .and_then(|k| self.read_index(&k).ok())
+            .and_then(|i| i.transition)
+            .filter(|t| t.control.is_some())
+            .and_then(|t| t.marker["generation"].as_str().map(str::to_owned));
+        self.sweep_orphan_stages(active_gen.as_deref());
         let mut out = self.status(store)?;
         let set = |out: &mut Value, k: &str, v: Value| out[k] = v;
         if !self.git.is_repo() {
@@ -2894,6 +3057,29 @@ impl Sync {
                 return Ok(out);
             }
             Some(d) if d.behind > 0 => {
+                if let Ok(keys) = self.keys(store) {
+                    if let Ok(idx) = self.read_index(&keys) {
+                        let check_remote = idx.authority.is_some()
+                            || self
+                                .git
+                                .remote_file(AUTHORITY, MAX_SYNC_FILE as usize)
+                                .is_ok();
+                        if check_remote {
+                            let remote_check = self
+                                .read_remote_history()
+                                .and_then(|auth| auth.verify_pin(&keys, &idx).map(|_| auth));
+                            if let Err(e) = remote_check {
+                                let code = match e.code {
+                                    "PAIRING_REQUIRED" => "PAIRING_REQUIRED",
+                                    "UNSUPPORTED_REPOSITORY" => "UNSUPPORTED_REPOSITORY",
+                                    _ => "SIGNATURE_INVALID",
+                                };
+                                state(&mut out, code, Some(e.message));
+                                return Ok(out);
+                            }
+                        }
+                    }
+                }
                 state(&mut out, "BEHIND_REMOTE", None);
                 return Ok(out);
             }
