@@ -36,6 +36,7 @@ mod browser;
 mod items;
 mod leak;
 mod passkeys;
+mod reviews;
 mod run;
 mod ssh;
 mod sync;
@@ -46,9 +47,10 @@ pub use items::{
 };
 pub use leak::Named;
 pub use passkeys::{Created, NewPasskeyRequest, PasskeyMatch, PasskeyUse, Used};
+pub use reviews::{PendingDecision, PendingReview};
 pub use run::EnvValues;
 pub use ssh::SshIdentity;
-pub use sync::{check_record, SyncChanges, SyncRecord};
+pub use sync::{check_record, SyncChanges, SyncRecord, SyncRecovery};
 
 pub const VAULT_FILE: &str = "vault.enc";
 
@@ -273,6 +275,42 @@ impl Keys {
             &item.meta,
             &self.open_secret(p, item)?,
         ))
+    }
+
+    fn edit_meta(
+        &self,
+        st: &mut State,
+        (pi, ii): (usize, usize),
+        actor: &str,
+        action: &str,
+        change: impl FnOnce(&mut ItemMeta),
+    ) -> Result<ItemMeta> {
+        let p = &mut st.projects[pi];
+        let pname = p.meta.name.clone();
+        let item = &mut p.items[ii];
+        let before = json!({"rev": item.rev, "meta": to_value(&item.meta)});
+        change(&mut item.meta);
+        item.meta.updated_at = now_iso();
+        item.rev = item
+            .rev
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid("Invalid revision"))?;
+        item.sealed_meta = None;
+        let after = json!({"rev": item.rev, "meta": to_value(&item.meta)});
+        let meta = item.meta.clone();
+        self.history_entry(
+            st,
+            actor,
+            action,
+            Some(&pname),
+            Some(&meta.key),
+            Payload {
+                before: Some(before),
+                after: Some(after),
+            },
+            None,
+        )?;
+        Ok(meta)
     }
 
     fn new_project_key(&self, project_id: &str) -> (Key32, Sealed) {
@@ -1509,7 +1547,13 @@ impl Store {
                 }
                 after.modified_by = actor.to_owned();
                 after.updated_at.clone_from(&now);
-                after.rev += 1;
+                after.rev = after.rev.checked_add(1).ok_or_else(|| Error::invalid("Invalid revision"))?;
+                if is_agent(actor) {
+                    let replaces = !before.value.is_empty()
+                        || !before.password.is_empty()
+                        || before.fields.iter().any(|f| f.is_secret() && !f.value.is_empty());
+                    reviews::record_change(st, &mut after, replaces);
+                }
                 let item = k.item_from_record(p, &after)?;
                 let saved = Saved {
                     id: after.id.clone(),
@@ -1575,6 +1619,9 @@ impl Store {
             r.created_at.clone_from(&now);
             r.updated_at.clone_from(&now);
             r.rev = 1;
+            if is_agent(actor) {
+                reviews::record_change(st, &mut r, false);
+            }
             apply_typed(&mut r, &Record::default(), fields)?;
             if secret_changed(&Record::default(), &r) {
                 r.secret_changed_at.clone_from(&now);
@@ -1652,29 +1699,7 @@ impl Store {
         self.mutate(|k, st| {
             let pi = st.project(project)?;
             let ii = st.item(pi, key)?;
-            let p = &mut st.projects[pi];
-            let pname = p.meta.name.clone();
-            let item = &mut p.items[ii];
-            let before = json!({"rev": item.rev, "meta": to_value(&item.meta)});
-            change(&mut item.meta);
-            item.meta.updated_at = now_iso();
-            item.rev += 1;
-            item.sealed_meta = None;
-            let after = json!({"rev": item.rev, "meta": to_value(&item.meta)});
-            let meta = item.meta.clone();
-            k.history_entry(
-                st,
-                actor,
-                action,
-                Some(&pname),
-                Some(&meta.key),
-                Payload {
-                    before: Some(before),
-                    after: Some(after),
-                },
-                None,
-            )?;
-            Ok(meta)
+            k.edit_meta(st, (pi, ii), actor, action, change)
         })
     }
 
@@ -1703,9 +1728,9 @@ impl Store {
 
     pub fn adopt(&mut self, project: &str, key: &str) -> Result<()> {
         self.change_meta(project, key, |r| {
+            // Taking ownership must not approve an unseen replacement.
             r.owner = HUMAN.to_owned();
             r.editable_by.clear();
-            r.inject_approved = true;
         })
         .map(|_| ())
     }
@@ -1803,17 +1828,7 @@ impl Store {
     /// Keys awaiting approval among the items `actor` sees.
     pub fn pending_approvals_as(&self, actor: &str) -> Result<Vec<Pending>> {
         let st = self.state()?;
-        let names: std::collections::HashMap<String, String> = st
-            .meta
-            .agents
-            .iter()
-            .filter_map(|a| {
-                Some((
-                    agent_ref(a.get("id")?.as_str()?),
-                    a.get("name")?.as_str()?.to_owned(),
-                ))
-            })
-            .collect();
+        let names = reviews::agent_names(st);
         let mut out = Vec::new();
         for p in &st.projects {
             for i in p

@@ -25,6 +25,15 @@ pub struct SyncChanges {
     pub delete_projects: Vec<String>,
 }
 
+/// Additional operations for an explicitly confirmed merge. The displaced
+/// versions belong to the original item, never to a new copy. Permanent
+/// deletions still remove history and use the existing tombstone format.
+#[derive(Debug, Default)]
+pub struct SyncRecovery {
+    pub versions: Vec<SyncRecord>,
+    pub deleted_at: std::collections::BTreeMap<String, String>,
+}
+
 /// The rules a record from a peer must meet, as for one typed here.
 pub fn check_record(r: &Record) -> Result<()> {
     check_id(&r.id)?;
@@ -168,7 +177,22 @@ impl Store {
     /// different project or record is refused, and then nothing changes. Returns the projects
     /// removed, as (id, name).
     pub fn apply_sync(&mut self, changes: &SyncChanges) -> Result<Vec<(String, String)>> {
-        for r in &changes.upsert {
+        self.apply_reviewed_sync(changes, &SyncRecovery::default())
+    }
+
+    /// The encrypted file we actually opened, including non-record changes.
+    /// Used only inside a keyed review digest.
+    pub fn sync_snapshot(&self) -> Result<&str> {
+        self.open()?;
+        self.disk_hash.as_deref().ok_or(Error::Stale)
+    }
+
+    pub fn apply_reviewed_sync(
+        &mut self,
+        changes: &SyncChanges,
+        recovery: &SyncRecovery,
+    ) -> Result<Vec<(String, String)>> {
+        for r in changes.upsert.iter().chain(&recovery.versions) {
             check_record(&r.record)?;
             check_id(&r.project_id)?;
             validate::text(&r.project_name, "project name", 256, false)?;
@@ -234,15 +258,11 @@ impl Store {
                 let p = &mut st.projects[pi];
                 match p.items.iter().position(|i| i.id == inc.record.id) {
                     Some(ii) => p.items[ii] = item,
-                    None if p.items.iter().any(|i| i.meta.key == inc.record.key) => {
-                        return Err(Error::Conflict(
-                            "Secret name collision; resolve it before merging".into(),
-                        ));
-                    }
                     None => p.items.push(item),
                 }
                 p.meta.updated_at = now.clone();
                 p.sealed_meta = None;
+                st.untombstone(&format!("{}:{}", inc.project_id, inc.record.id));
             }
             let mut deleted = Vec::new();
             for (reference, by) in &changes.delete {
@@ -258,6 +278,49 @@ impl Store {
                     deleted.push(rid.to_owned());
                 }
                 st.tombstone(reference.clone(), by, label(&[("via", "pull")]));
+                if let Some(at) = recovery.deleted_at.get(reference) {
+                    if crate::model::parse_iso(at).is_none() {
+                        return Err(Error::invalid("Invalid deletion time"));
+                    }
+                    if let Some(tomb) = st.meta.tombstones.last_mut() {
+                        tomb.deleted_at.clone_from(at);
+                    }
+                }
+            }
+            // Check final names, including renames of existing IDs, after all
+            // moves. This also permits two items to exchange names in one save.
+            for p in &st.projects {
+                let mut names = std::collections::HashSet::new();
+                if p.items.iter().any(|i| !names.insert(&i.meta.key)) {
+                    return Err(Error::Conflict(
+                        "Secret name collision; resolve it before merging".into(),
+                    ));
+                }
+            }
+            for previous in &recovery.versions {
+                let p = st
+                    .projects
+                    .iter()
+                    .find(|p| p.id == previous.project_id)
+                    .ok_or(Error::Stale)?;
+                let item = p
+                    .items
+                    .iter()
+                    .find(|i| i.id == previous.record.id)
+                    .ok_or(Error::Stale)?;
+                let (project, key) = (p.meta.name.clone(), item.meta.key.clone());
+                k.history_entry(
+                    st,
+                    HUMAN,
+                    "conflict_version",
+                    Some(&project),
+                    Some(&key),
+                    Payload {
+                        before: None,
+                        after: Some(to_value(&previous.record)),
+                    },
+                    None,
+                )?;
             }
             // An item deleted elsewhere and held by no project now was purged (a move leaves
             // a tombstone too, but its item lives on): its earlier versions here go as well,

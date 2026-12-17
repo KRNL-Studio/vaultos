@@ -170,16 +170,10 @@ pub enum Admin {
         name: String,
     },
     Pending,
-    Approve {
-        project: String,
-        key: String,
-    },
-    ApproveAll {
-        project: Option<String>,
-    },
-    Deny {
-        project: String,
-        key: String,
+    Reviews,
+    DecidePending {
+        ids: Vec<String>,
+        approve: bool,
     },
 }
 
@@ -196,6 +190,7 @@ impl Admin {
                 | Self::Connect { dry_run: true, .. }
                 | Self::AccessRequests
                 | Self::Job(_)
+                | Self::Reviews
                 | Self::Pending
         )
     }
@@ -311,7 +306,7 @@ impl Admin {
             Self::DecideAccess { reviews, approve } => {
                 if desktop && approve && reviews.iter().any(|r| r.enrollment) {
                     return Err(Error::forbidden(
-                        "Review new enrollments in the VaultOS desktop Projects screen.",
+                        "Review new enrollments in the VaultOS desktop app under Projects → Needs your review.",
                     ));
                 }
                 store.decide_access(&reviews, approve, VIA)?;
@@ -377,12 +372,14 @@ impl Admin {
                 store.audit("revoke_agent", &format!("{} via {VIA}", a.name), HUMAN)?;
                 json!(summary(store, &a.id)?)
             }
-            Self::Pending => json!(store.pending_approvals()?),
-            Self::Approve { project, key } => json!(store.approve_pending(&project, &key, VIA)?),
-            Self::ApproveAll { project } => {
-                json!(store.approve_all_pending(VIA, project.as_deref())?)
+            Self::Pending => json!(store.pending_reviews()?),
+            Self::Reviews => json!({
+                "keys": store.pending_reviews()?,
+                "accessRequests": store.access_requests()?,
+            }),
+            Self::DecidePending { ids, approve } => {
+                json!(store.decide_pending(&ids, approve, VIA)?)
             }
-            Self::Deny { project, key } => json!(store.deny_pending(&project, &key, VIA)?),
         })
     }
 }
