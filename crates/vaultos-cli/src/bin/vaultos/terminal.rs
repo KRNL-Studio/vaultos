@@ -1,5 +1,9 @@
 //! A small history-free editor on the controlling terminal. Input never
 //! blocks past an idle deadline, even during a paste or confirmation.
+#[path = "restore.rs"]
+mod restore;
+pub(super) use restore::command;
+
 use super::{visible, Authorized, Duration, Fail, Result, SecretString, Zeroizing, MAX_VALUE};
 use nix::sys::select::{select, FdSet, FD_SETSIZE};
 use nix::sys::termios::{self, InputFlags, LocalFlags, SetArg, SpecialCharacterIndices, Termios};
@@ -11,7 +15,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
 const PROBE: Duration = Duration::from_millis(750);
-const QUIET: Duration = Duration::from_millis(100);
+const QUIET: Duration = Duration::from_millis(300);
 const PASTE_BEGIN: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
@@ -35,6 +39,7 @@ pub(super) struct Tty {
     file: File,
     saved: Termios,
     editing: bool,
+    _restore: restore::Guard,
 }
 
 impl Tty {
@@ -47,6 +52,7 @@ impl Tty {
             .open("/dev/tty")
             .map_err(failed)?;
         let saved = termios::tcgetattr(&file).map_err(failed)?;
+        let restore = restore::Guard::install(&saved)?;
         let mut mode = saved.clone();
         mode.input_flags
             .remove(InputFlags::IXON | InputFlags::ICRNL | InputFlags::INLCR | InputFlags::IGNCR);
@@ -59,18 +65,38 @@ impl Tty {
         );
         mode.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
         mode.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
-        // Flush all typeahead before displaying a fresh challenge or prompt.
-        termios::tcsetattr(&file, SetArg::TCSAFLUSH, &mode).map_err(failed)?;
+        termios::tcsetattr(&file, SetArg::TCSANOW, &mode).map_err(failed)?;
         Ok(Self {
             file,
             saved,
             editing: false,
+            _restore: restore,
         })
     }
 
-    fn prompt(label: &str) -> Result<Self> {
+    pub(super) fn enable_interrupts(&self) -> Result<()> {
+        // Between prompts the terminal driver can deliver Ctrl-C while the
+        // CLI waits for an owner. Editing still handles it as a literal byte.
+        let mut mode = termios::tcgetattr(&self.file).map_err(failed)?;
+        mode.local_flags.insert(LocalFlags::ISIG);
+        mode.control_chars[SpecialCharacterIndices::VINTR as usize] = 3;
+        mode.control_chars[SpecialCharacterIndices::VQUIT as usize] = nix::libc::_POSIX_VDISABLE;
+        mode.control_chars[SpecialCharacterIndices::VSUSP as usize] = nix::libc::_POSIX_VDISABLE;
+        #[cfg(target_os = "macos")]
+        {
+            mode.control_chars[SpecialCharacterIndices::VDSUSP as usize] =
+                nix::libc::_POSIX_VDISABLE;
+        }
+        termios::tcsetattr(&self.file, SetArg::TCSANOW, &mode).map_err(failed)
+    }
+
+    fn prompt(label: &str, flush: bool) -> Result<Self> {
         let mut tty = Self::hold()?;
+        if flush {
+            termios::tcflush(&tty.file, termios::FlushArg::TCIFLUSH).map_err(failed)?;
+        }
         tty.editing = true;
+        restore::editing(true);
         write!(tty.file, "\x1b[?2004h{label}").map_err(failed)?;
         Ok(tty)
     }
@@ -80,8 +106,9 @@ impl Drop for Tty {
     fn drop(&mut self) {
         if self.editing {
             let _ = writeln!(self.file, "\x1b[?2004l");
+            restore::editing(false);
         }
-        let _ = termios::tcsetattr(&self.file, SetArg::TCSAFLUSH, &self.saved);
+        let _ = termios::tcsetattr(&self.file, SetArg::TCSANOW, &self.saved);
     }
 }
 
@@ -178,33 +205,74 @@ impl<'a> Input<'a> {
         }
     }
 
-    // Older terminals do not mark a paste. Reject a burst that continues
-    // past Enter, discarding it with echo still off. Do not commit line one.
-    fn reject_typeahead(&mut self) -> Result<()> {
-        let mut extra = false;
-        let deadline = now()? + Duration::from_secs(3);
-        while self.ready(QUIET)? {
-            extra = true;
-            termios::tcflush(&self.file, termios::FlushArg::TCIFLUSH).map_err(failed)?;
-            self.check()?;
-            if now()? >= deadline {
+    // Without bracketed paste a line ending looks exactly like Enter.
+    // Drain trailing input with echo off until it settles. A stray key after
+    // Enter is harmless. Another line is evidence of a multiline paste.
+    fn settle(&mut self, enter: u8) -> Result<()> {
+        let deadline = now()? + Duration::from_secs(15);
+        let mut quiet_until = now()? + QUIET;
+        let mut another_line = false;
+        let mut extra_characters = 0;
+        let mut after_cr = enter == b'\r';
+        let mut bytes = Zeroizing::new([0u8; 4096]);
+        loop {
+            let wait = self.check()?;
+            let t = now()?;
+            if t >= deadline {
                 return Err(Fail {
                     code: 130,
                     message: "Continuous terminal input. Paste discarded, ending session.".into(),
                 });
             }
+            // A lock probe may have taken longer than the quiet interval.
+            // Always check for queued fragments before returning to echoing.
+            if !self.ready(wait.min(quiet_until.saturating_sub(t)))? {
+                if now()? < quiet_until {
+                    continue;
+                }
+                return if another_line {
+                    Err(multiline_error())
+                } else {
+                    Ok(())
+                };
+            }
+            match self.file.read(&mut *bytes) {
+                Ok(0) => return Err(failed("terminal closed")),
+                Ok(n) => {
+                    for &b in &bytes[..n] {
+                        if b == 3 {
+                            return Err(Fail::quiet(130));
+                        }
+                        if b == b'\r' || (b == b'\n' && !after_cr) {
+                            another_line = true;
+                        } else if !b.is_ascii_control() && b & 0xc0 != 0x80 {
+                            // A pasted second line need not end in Enter.
+                            // Count UTF-8 lead bytes so one key stays harmless.
+                            extra_characters += 1;
+                            another_line |= extra_characters > 1;
+                        }
+                        after_cr = b == b'\r';
+                    }
+                    self.last_input = now()?;
+                    quiet_until = self.last_input + QUIET;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue
+                }
+                Err(_) => return Err(failed("terminal closed")),
+            }
         }
-        self.check()?;
-        if extra {
-            return Err(multiline_error());
-        }
-        Ok(())
     }
 
     // Consume through the end marker even on malformed/overlong input.
     // A pasted newline is data, never a synthetic Enter or another command.
-    fn paste(&mut self, multiline: bool) -> Result<Zeroizing<Vec<u8>>> {
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_VALUE));
+    fn paste(&mut self, hidden: bool, multiline: bool) -> Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_VALUE + 1));
         let mut marker = 0;
         let mut invalid = false;
         let mut cr = false;
@@ -228,13 +296,18 @@ impl<'a> Input<'a> {
             }
             cr = b == b'\r';
             let b = if cr { b'\n' } else { b };
-            if (b.is_ascii_control() && !matches!(b, b'\n' | b'\t')) || bytes.len() >= MAX_VALUE {
+            if (b.is_ascii_control() && !matches!(b, b'\n' | b'\t')) || bytes.len() > MAX_VALUE {
                 invalid = true;
             } else {
                 bytes.push(b);
             }
         }
-        if invalid {
+        // Match add_input: strip exactly one trailing line ending. CRLF
+        // and bare CR have already been normalized to a single LF.
+        if hidden && bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        if invalid || bytes.len() > MAX_VALUE {
             return Err(Fail::usage(
                 "Paste discarded. Invalid control or input over 65536 bytes.",
             ));
@@ -285,9 +358,22 @@ pub(crate) fn value(session: Session<'_>) -> Result<SecretString> {
     edit(session, "Value: ", true, true)
 }
 
+pub(super) fn batch_value(line: usize, project: &str, key: &str) -> Result<SecretString> {
+    let target = serde_json::json!({"project": project, "key": key});
+    let label = format!(
+        "Line {line} {}\nValue: ",
+        visible::json(&target.to_string())
+    );
+    edit(None, &label, true, true)
+}
+
+pub(super) fn command_line(auth: &Authorized, idle: Duration) -> Result<SecretString> {
+    edit(Some((auth, idle)), "vaultos> ", false, false)
+}
+
 fn edit(session: Session<'_>, label: &str, hidden: bool, multiline: bool) -> Result<SecretString> {
     let mut input = Input::open(session)?;
-    let mut tty = Tty::prompt(label)?;
+    let mut tty = Tty::prompt(label, hidden)?;
     let file = &mut tty.file;
     let mut line = Zeroizing::new(String::with_capacity(MAX_VALUE));
     let mut cursor = 0;
@@ -303,7 +389,7 @@ fn edit(session: Session<'_>, label: &str, hidden: bool, multiline: bool) -> Res
         }
         if b == b'\r' || b == b'\n' {
             if hidden {
-                input.reject_typeahead()?;
+                input.settle(b)?;
             }
             if !utf8.is_empty() || !escape.is_empty() {
                 return Err(Fail::usage("Incomplete terminal input"));
@@ -315,7 +401,7 @@ fn edit(session: Session<'_>, label: &str, hidden: bool, multiline: bool) -> Res
             match escape.as_slice() {
                 PASTE_BEGIN => {
                     escape.clear();
-                    let bytes = input.paste(multiline)?;
+                    let bytes = input.paste(hidden, multiline)?;
                     if line.len() + bytes.len() > MAX_VALUE {
                         return Err(Fail::usage("Input too long"));
                     }

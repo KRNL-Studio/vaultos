@@ -37,11 +37,14 @@ pub struct Request {
     /// stop if this owner locked (even if it was immediately unlocked again).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_unlocked: Option<String>,
+    /// Optimistic concurrency check for a plan reviewed under this owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_revision: Option<u64>,
     pub command: Admin,
 }
 
 /// Only an authenticated human can see or revoke live render authorizations.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WatchQuery {
     List,
@@ -50,7 +53,7 @@ pub enum WatchQuery {
 
 /// Job controls are also available to the initiating agent. Only the live owner
 /// can answer them, and only human administration may cross agent boundaries.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobQuery {
     List,
@@ -112,7 +115,31 @@ impl ProjectChange {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Only display metadata goes back to the caller. The action is private
+/// input to the owner's in-memory projection (connect can carry a token).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewStep {
+    pub line: usize,
+    pub display: Value,
+    pub action: ReviewAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum ReviewAction {
+    Command(Admin),
+    // The separate import preview binds file bytes and key versions with a
+    // vault-keyed digest. Only the target and names are needed to project it.
+    Import {
+        project: String,
+        environment: Option<String>,
+        keys: Vec<String>,
+    },
+    NoChange,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",
@@ -120,6 +147,13 @@ impl ProjectChange {
 )]
 pub enum Admin {
     ProjectValues(ProjectValues),
+    ReviewStart,
+    ReviewPlan {
+        steps: Vec<ReviewStep>,
+    },
+    ApproverStatus,
+    SetApprover,
+    ClearApprover,
     Projects,
     Project {
         project: String,
@@ -326,7 +360,10 @@ impl Admin {
     pub fn changes_store(&self) -> bool {
         !matches!(
             self,
-            Self::Projects
+            Self::ReviewStart
+                | Self::ReviewPlan { .. }
+                | Self::ApproverStatus
+                | Self::Projects
                 | Self::ProjectValues(
                     ProjectValues::List { .. }
                         | ProjectValues::Diff { .. }
@@ -361,6 +398,16 @@ impl Admin {
         let project_result = |(id, name): (String, String)| json!({ "id": id, "name": name });
         Ok(match self {
             Self::ProjectValues(op) => op.execute(store)?,
+            Self::ReviewStart => {
+                json!({"revision": store.change_count()})
+            }
+            Self::ReviewPlan { steps } => store.review_admin(steps, desktop)?,
+            Self::ApproverStatus => json!({"approverConfigured": store.approver_configured()?}),
+            Self::ClearApprover => json!({"approverConfigured": store.set_approver_hash(None)?}),
+            Self::SetApprover => {
+                let token = store.issue_approver_token()?;
+                json!({"approverConfigured": true, "token": token.expose()})
+            }
             Self::Projects => json!(store.list_projects()?),
             Self::Project { project } => {
                 let (id, _) = store

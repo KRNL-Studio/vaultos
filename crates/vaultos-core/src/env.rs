@@ -187,6 +187,23 @@ impl EnvImport {
         project: &str,
         environment: Option<&str>,
     ) -> Result<ImportPreview> {
+        for field in &self.0 {
+            if environment.is_some() && field.value.as_ref().is_none_or(SecretString::is_empty) {
+                return Err(Error::invalid(format!(
+                    "Empty override for {}. Remove an override explicitly.",
+                    field.key
+                )));
+            }
+        }
+        Self::preview_keys(store, project, self.keys(), environment)
+    }
+
+    pub(crate) fn preview_keys<'a>(
+        store: &Store,
+        project: &str,
+        keys: impl IntoIterator<Item = &'a str>,
+        environment: Option<&str>,
+    ) -> Result<ImportPreview> {
         crate::validate::text(project, "project name", 256, false)?;
         let found = store.find_project(project.trim())?;
         let mut preview = ImportPreview {
@@ -204,41 +221,35 @@ impl EnvImport {
             overwritten_keys: Vec::new(),
             versions: Vec::new(),
         };
-        for field in &self.0 {
-            if environment.is_some() && field.value.as_ref().is_none_or(SecretString::is_empty) {
-                return Err(Error::invalid(format!(
-                    "Empty override for {}. Remove an override explicitly.",
-                    field.key
-                )));
-            }
-            preview.keys.push(field.key.clone());
+        for key in keys {
+            preview.keys.push(key.to_owned());
             if let Some(id) = &preview.project_id {
                 let lookup = environment
                     .map(crate::environments::Lookup::named)
                     .unwrap_or_default();
-                if let Some(existing) = store.find_item_in(id, &field.key, &lookup)? {
+                if let Some(existing) = store.find_item_in(id, key, &lookup)? {
                     if existing.linked {
                         return Err(Error::invalid(format!(
                             "{} is linked. Edit its source instead.",
-                            field.key
+                            key
                         )));
                     }
                     // set_item also accepts ids. Never silently overwrite a different key.
-                    if existing.key != field.key {
+                    if existing.key != key {
                         return Err(Error::invalid("An env key conflicts with an item id"));
                     }
                     preview.versions.push((existing.id, existing.rev));
                     if environment.is_some()
                         && existing.source != Some(crate::environments::Source::Override)
                     {
-                        preview.new_keys.push(field.key.clone());
+                        preview.new_keys.push(key.to_owned());
                     } else {
-                        preview.overwritten_keys.push(field.key.clone());
+                        preview.overwritten_keys.push(key.to_owned());
                     }
                     continue;
                 }
             }
-            preview.new_keys.push(field.key.clone());
+            preview.new_keys.push(key.to_owned());
         }
         Ok(preview)
     }

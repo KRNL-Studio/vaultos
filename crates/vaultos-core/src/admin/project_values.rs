@@ -3,7 +3,7 @@
 use super::*;
 use crate::environments::{Lookup, NORMAL};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(
     rename_all = "camelCase",
     rename_all_fields = "camelCase",

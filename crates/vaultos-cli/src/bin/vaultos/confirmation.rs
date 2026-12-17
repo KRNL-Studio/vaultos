@@ -5,11 +5,26 @@ use super::{
 };
 use vaultos_core::crypto;
 
+#[path = "multiplexer.rs"]
+mod multiplexer;
+
 pub(super) fn multiplexed() -> bool {
-    std::env::var_os("TMUX").is_some()
-        || std::env::var_os("STY").is_some()
-        || std::env::var("TERM")
-            .is_ok_and(|term| term.starts_with("screen") || term.starts_with("tmux"))
+    multiplexer::detected()
+}
+
+// Draw a new challenge even in the event of a random collision with the
+// immediately preceding one. Only the public code is retained, in process.
+fn fresh_code() -> String {
+    use std::cell::Cell;
+    thread_local! {
+        static LAST: Cell<Option<[u8; 3]>> = const { Cell::new(None) };
+    }
+    loop {
+        let code = crypto::random_array::<3>();
+        if LAST.replace(Some(code)) != Some(code) {
+            return crypto::hex(&code);
+        }
+    }
 }
 
 pub(super) enum Confirm<'a> {
@@ -40,7 +55,7 @@ impl Confirm<'_> {
                 }
             }
         } else {
-            let code = crypto::hex(&crypto::random_array::<3>());
+            let code = fresh_code();
             let answer = ask(&format!("Type {code} to confirm: "))?;
             code.eq_ignore_ascii_case(answer.expose().trim())
         };

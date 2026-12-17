@@ -3,6 +3,7 @@
 //! and owner state so a later operation cannot silently change their meaning.
 use super::*;
 use authorization::{Authorized, Owner};
+use vaultos_core::admin::{ReviewAction, ReviewStep};
 use vaultos_core::agents::{validate_grant_options, AccessReview, Enrollment};
 use vaultos_core::validate;
 
@@ -93,6 +94,9 @@ impl Mode {
         details: &impl serde::Serialize,
         question: &str,
     ) -> Result<()> {
+        if matches!(self, Self::Batch) {
+            return Ok(()); // The whole resolved plan is reviewed once.
+        }
         if let Self::Prompt(timeout) = self {
             let text = serde_json::to_string_pretty(details)
                 .map_err(|_| Fail::new("Cannot encode the review"))?;
@@ -120,7 +124,6 @@ pub(super) enum Plan {
         environment: Option<String>,
         project: String,
         contents: SecretString,
-        keys: std::collections::BTreeSet<String>,
         dry_run: bool,
         overwrite: Vec<String>,
         expect: Option<String>,
@@ -136,6 +139,8 @@ pub(super) enum Task {
     Send(Admin),
     Keys(pending::Review),
     Enroll(Enrollment, PathBuf),
+    Approver(PathBuf),
+    Import(Admin, Value),
     Connect(Box<connect::Plan>),
     Report(Value),
 }
@@ -164,6 +169,18 @@ impl Plan {
     ) -> Result<Self> {
         let batch = matches!(mode, Mode::Batch);
         let command = match command {
+            Command::Approver(ApproverCommand::Set { token_file }) => {
+                if !token_file.is_absolute() || token_file.file_name().is_none() {
+                    return Err(Fail::usage(
+                        "--token-file must be an absolute path to a file",
+                    ));
+                }
+                fs_safe::regular_file(&token_file, true, u64::MAX)
+                    .map_err(|_| Fail::new("The token file must be a regular, unlinked file"))?;
+                return Ok(Self::Ready(Task::Approver(token_file)));
+            }
+            Command::Approver(ApproverCommand::Status) => Admin::ApproverStatus,
+            Command::Approver(ApproverCommand::Clear) => Admin::ClearApprover,
             Command::Projects => Admin::Projects,
             Command::Project(command) => match command {
                 ProjectCommand::Show { project } => Admin::Project { project },
@@ -195,8 +212,8 @@ impl Plan {
                 environment: lookup.environment.clone(),
                 confirmed: yes,
             },
-            Command::Add(item) => return Self::set(item, false, mode, lookup),
-            Command::Edit(item) => return Self::set(item, true, mode, lookup),
+            Command::Add(item) => return Self::set(item, false, mode, lookup, ctx.password_stdin),
+            Command::Edit(item) => return Self::set(item, true, mode, lookup, ctx.password_stdin),
             Command::Import {
                 project,
                 file,
@@ -204,27 +221,26 @@ impl Plan {
                 overwrite,
                 expect,
             } => {
-                if batch && !dry_run && overwrite.is_empty() && expect.is_none() {
+                if batch
+                    && (ctx.password_stdin || !std::io::stdin().is_terminal())
+                    && !dry_run
+                    && overwrite.is_empty()
+                    && expect.is_none()
+                {
                     return Err(Fail::usage(IMPORT_REVIEW));
                 }
                 if !file.is_absolute() {
                     return Err(Fail::usage("Specify an absolute file path"));
                 }
                 let contents = vaultos_core::env::read_import(&file)?;
-                let keys = if batch {
+                if batch {
                     validate::text(&project, "project name", 256, false)?;
-                    vaultos_core::env::EnvImport::parse(&contents)?
-                        .keys()
-                        .map(str::to_owned)
-                        .collect()
-                } else {
-                    Default::default()
-                };
+                    vaultos_core::env::EnvImport::parse(&contents)?;
+                }
                 return Ok(Self::Import {
                     environment: lookup.environment.clone(),
                     project,
                     contents,
-                    keys,
                     dry_run,
                     overwrite,
                     expect,
@@ -321,14 +337,22 @@ impl Plan {
         Ok(Self::Ready(Task::Send(command)))
     }
 
-    fn set(item: SetItem, edit: bool, mode: Mode, lookup: &Lookup) -> Result<Self> {
+    fn set(
+        item: SetItem,
+        edit: bool,
+        mode: Mode,
+        lookup: &Lookup,
+        password_stdin: bool,
+    ) -> Result<Self> {
         if !item.extra.is_empty() {
             return Err(Fail::usage(
                 "The value is read from stdin or a hidden prompt; never pass it as an argument",
             ));
         }
         match mode {
-            Mode::Batch if !item.value_stdin => {
+            Mode::Batch
+                if (password_stdin || !std::io::stdin().is_terminal()) && !item.value_stdin =>
+            {
                 return Err(Fail::usage(
                     "Batch add and edit require --value-stdin. Supply one further line per value after the password.",
                 ));
@@ -470,7 +494,7 @@ impl Plan {
                     emit(&preview)?;
                     return Err(Fail::usage(IMPORT_REVIEW));
                 }
-                let review: Review = serde_json::from_value(preview)
+                let review: Review = serde_json::from_value(preview.clone())
                     .map_err(|_| Fail::new("Invalid import review from the owner"))?;
                 if expect.is_some_and(|digest| digest != review.digest) {
                     return Err(Fail::new(
@@ -488,12 +512,15 @@ impl Plan {
                     }
                 }
                 mode.confirm(ctx, auth, &review, "Import these keys?")?;
-                Admin::ImportEnv {
-                    environment,
-                    project,
-                    contents,
-                    expect: Some(review.digest),
-                }
+                return Ok(Task::Import(
+                    Admin::ImportEnv {
+                        environment,
+                        project,
+                        contents,
+                        expect: Some(review.digest),
+                    },
+                    preview,
+                ));
             }
         };
         Ok(Task::Send(command))
@@ -505,6 +532,10 @@ impl Task {
         match self {
             Self::Send(command @ Admin::Grant { .. }) => Some(json!(command)),
             Self::Keys(review) => review.change(),
+            Self::Approver(file) => Some(json!({
+                "issueApproverToken": "This token can approve pending keys for injection and replaces any existing relay token.",
+                "tokenFile": file,
+            })),
             Self::Send(Admin::DecideAccess {
                 reviews,
                 approve: true,
@@ -521,16 +552,133 @@ impl Task {
         }
     }
 
-    pub(super) fn confirm(&self, auth: &Authorized, idle: Option<Duration>) -> Result<()> {
-        if let Some(change) = self.access_change() {
-            confirmation::Confirm::Admin(auth, idle).change(&change)?;
+    /// Give the owner a separate private action and a printable description.
+    /// Values supplied on stdin never enter the plan or its digest.
+    pub(super) fn review_step(&self, line: usize, mut display: Value) -> Result<ReviewStep> {
+        let action = match self {
+            Self::Send(Admin::Set {
+                project,
+                environment,
+                key,
+                note,
+                provider,
+                edit,
+                ..
+            }) => ReviewAction::Command(Admin::Set {
+                project: project.clone(),
+                environment: environment.clone(),
+                key: key.clone(),
+                note: note.clone(),
+                provider: provider.clone(),
+                edit: *edit,
+                value: SecretString::new("preview"),
+            }),
+            Self::Keys(review) if review.rows.is_empty() => ReviewAction::NoChange,
+            Self::Keys(review) => ReviewAction::Command(Admin::DecidePending {
+                ids: review.rows.iter().map(|r| r.id.clone()).collect(),
+                approve: review.approve,
+            }),
+            Self::Send(command) => ReviewAction::Command(command.clone()),
+            Self::Enroll(request, _) => ReviewAction::Command(Admin::Enroll(request.clone())),
+            Self::Approver(_) => ReviewAction::Command(Admin::SetApprover),
+            Self::Connect(plan) => ReviewAction::Command(plan.request().clone()),
+            Self::Import(command, preview) => {
+                let Admin::ImportEnv {
+                    project,
+                    environment,
+                    ..
+                } = command
+                else {
+                    return Err(Fail::new("Invalid import review"));
+                };
+                display["import"] = preview.clone();
+                ReviewAction::Import {
+                    environment: environment.clone(),
+                    project: project.trim().to_owned(),
+                    keys: serde_json::from_value(preview["keys"].clone())
+                        .map_err(|_| Fail::new("Missing import keys"))?,
+                }
+            }
+            Self::Report(result) => {
+                display["preview"] = result.clone();
+                ReviewAction::NoChange
+            }
+        };
+        Ok(ReviewStep {
+            line,
+            display,
+            action,
+        })
+    }
+
+    pub(super) fn confirm(&self, auth: &mut Authorized, idle: Option<Duration>) -> Result<()> {
+        let Some(mut change) = self.access_change() else {
+            return Ok(());
+        };
+        if matches!(self, Self::Send(Admin::Grant { .. }))
+            || (matches!(self, Self::Enroll(..)) && auth.desktop().is_none())
+        {
+            let step = self.review_step(1, json!({"accessChange": change}))?;
+            let mut review = auth.preview(Admin::ReviewPlan { steps: vec![step] })?;
+            if let Some(error) = review["error"].as_str() {
+                return Err(Fail::new(error));
+            }
+            auth.pin_review(&review)?;
+            change = review["plan"][0].take();
+            if change["widensAccess"] == false {
+                return Ok(());
+            }
         }
-        Ok(())
+        confirmation::Confirm::Admin(auth, idle).change(&change)
+    }
+
+    /// A prior grant can replace a pending request's opaque ID. Match every
+    /// other field against what the owner projected, under the pinned revision.
+    pub(super) fn run_reviewed(
+        self,
+        ctx: &Ctx,
+        auth: &mut Authorized,
+        entry: &Value,
+    ) -> Result<Value> {
+        let Self::Send(Admin::DecideAccess { approve, .. }) = self else {
+            return self.run(ctx, auth);
+        };
+        let mut projected: Vec<AccessReview> =
+            serde_json::from_value(entry["effectiveRequests"].clone())
+                .map_err(|_| Fail::new("Missing projected access decisions"))?;
+        if projected.is_empty() {
+            return Ok(json!({"approved": approve, "requests": [], "alreadyGranted": true}));
+        }
+        let actual: Vec<AccessReview> =
+            serde_json::from_value(auth.preview(Admin::AccessRequests)?)
+                .map_err(|_| Fail::new("Invalid access request list from the owner"))?;
+        for expected in &mut projected {
+            let stale = || Fail::new("Access requests changed. Review them again.");
+            let current = actual
+                .iter()
+                .find(|r| r.agent_id == expected.agent_id)
+                .ok_or_else(stale)?;
+            expected.id.clone_from(&current.id);
+            if expected != current {
+                return Err(stale());
+            }
+        }
+        auth.send(Admin::DecideAccess {
+            reviews: projected,
+            approve,
+        })
     }
 
     pub(super) fn run(self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
         match self {
-            Self::Send(command) => auth.send(command),
+            Self::Send(command) | Self::Import(command, _) => auth.send(command),
+            Self::Approver(file) => {
+                prepare_private_file(&file, "--token-file")?;
+                let (token, mut out) = Client::take_enrollment(auth.send(Admin::SetApprover)?)?;
+                write_token(&file, &token).map_err(unsaved_token)?;
+                out["tokenFile"] = json!(file);
+                Ok(out)
+            }
             Self::Keys(review) => review.run(auth),
             Self::Report(value) => Ok(value),
             Self::Connect(plan) => plan.run(ctx, auth),
@@ -724,10 +872,27 @@ pub(super) fn once(ctx: &Ctx, command: Command) -> Result<()> {
     if matches!(plan, Plan::Ready(Task::Send(Admin::Job(_)))) && matches!(owner, Owner::Direct(_)) {
         return Err(Fail::new("Jobs require a running VaultOS owner"));
     }
+    // For a one-shot grant the owner can review the requested edit before
+    // unlocking. Their one password entry is the confirmation, even in tmux.
+    let confirm_at_unlock = !ctx.password_stdin
+        && matches!(
+            &plan,
+            Plan::Ready(Task::Send(Admin::Grant { .. }) | Task::Approver(_))
+        );
+    let password = if confirm_at_unlock {
+        let review = serde_json::to_string_pretty(&plan.access_change())
+            .map_err(|_| Fail::new("Cannot encode the access review"))?;
+        Some(session::secret(&format!(
+            "Review this access change\n{}\nMaster password: ",
+            visible::json(&review)
+        ))?)
+    } else {
+        password
+    };
     let mut auth = ctx.authorize(owner, password)?;
     let task = plan.review(ctx, &mut auth, Mode::Once, value)?;
-    if !ctx.password_stdin {
-        task.confirm(&auth, None)?;
+    if !ctx.password_stdin && !confirm_at_unlock {
+        task.confirm(&mut auth, None)?;
     }
     let result = task.run(ctx, &mut auth)?;
     emit(&result)?;

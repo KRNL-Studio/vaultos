@@ -974,6 +974,26 @@ fn human_admin(
                 }
                 return Err(Reply::from_error(&e));
             }
+            // Check and execute in the same owner lock. A reviewed sequence
+            // must not silently retarget even between two commands.
+            if request
+                .if_revision
+                .is_some_and(|revision| revision != store.change_count())
+            {
+                return Err(Reply::error(
+                    409,
+                    "The vault changed. Review the plan again.",
+                ));
+            }
+            let reply = |result, revision| {
+                if request.if_revision.is_some() {
+                    let mut envelope = serde_json::json!({"revision": revision});
+                    envelope["result"] = result;
+                    Reply::ok(envelope)
+                } else {
+                    Reply::ok(result)
+                }
+            };
             let command = request.command;
             if command.decides_review() {
                 shared.autosync.sync(store).require_review_owner(store)?;
@@ -1015,7 +1035,7 @@ fn human_admin(
                     .jobs
                     .query(store, &shared.access, Viewer::Human, query)?;
                 shared.touch();
-                return Ok(Reply::ok(result));
+                return Ok(reply(result, store.change_count()));
             }
             let changes = command.changes_store();
             let revocations = access::Revocations::for_command(&command, store)?;
@@ -1032,7 +1052,7 @@ fn human_admin(
             if changes {
                 shared.autosync.poke();
             }
-            Ok(Reply::ok(result))
+            Ok(reply(result, store.change_count()))
         })
         .unwrap_or_else(|reply| reply)
 }

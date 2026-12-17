@@ -132,6 +132,10 @@ fn plan(ctx: &Ctx, connect: Connect) -> Result<Plan> {
 }
 
 impl Plan {
+    pub(super) fn request(&self) -> &Admin {
+        &self.request
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn for_server(ctx: &Ctx, tool: Tool) -> Result<Self> {
         plan(
@@ -174,10 +178,6 @@ impl Plan {
 
     fn take_request(&mut self) -> Admin {
         std::mem::replace(&mut self.request, Admin::Projects)
-    }
-
-    pub(super) fn request(&self) -> &Admin {
-        &self.request
     }
 
     pub(super) fn finish(self, ctx: &Ctx, live: bool, reply: Value) -> Result<Value> {

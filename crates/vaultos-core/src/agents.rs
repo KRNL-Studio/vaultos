@@ -147,7 +147,7 @@ pub struct Wildcards {
 }
 
 /// A requested enrollment. On reissue an omitted field preserves the existing grant.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Enrollment {
     pub name: String,

@@ -24,8 +24,15 @@ fn batch(env: &Env, plan: &str, input: &str) -> (Out, Value) {
     let mut cmd = command(env);
     cmd.args(["admin", "--batch", &file, "--json", "--password-stdin"]);
     let dry = piped(
-        command(env).args(["admin", "--batch", &file, "--dry-run", "--json"]),
-        "",
+        command(env).args([
+            "admin",
+            "--batch",
+            &file,
+            "--dry-run",
+            "--password-stdin",
+            "--json",
+        ]),
+        PW,
     );
     let review: Value = serde_json::from_str(&dry.stdout).unwrap();
     if review["ok"] == true && review["requiresExpectPlan"] == true {
@@ -263,17 +270,22 @@ fn batch_checks_every_line_and_input_before_changes_and_never_echoes_bad_argumen
 #[test]
 fn batch_has_a_value_free_plan_and_reports_first_failure_and_completed_changes() {
     let env = Env::with_vault();
-    let plan = "# One line per command\nproject create 'New App'\nadd 'New App' A --value-stdin\nedit 'New App' A --value-stdin\nproject create 'New App'\nproject create Skipped";
-    let (out, report) = batch(&env, plan, &format!("{PW}\n{VALUE}\n{NEW}\n"));
-    assert_ne!(out.code, 0);
-    let shown: Value = serde_json::from_str(&out.stderr).unwrap();
-    assert_eq!(shown["plan"], report["plan"]);
-    assert_eq!(report["plan"].as_array().unwrap().len(), 5);
-    assert_eq!(report["results"].as_array().unwrap().len(), 4);
-    assert_eq!(report["results"][2]["ok"], true);
-    assert_eq!(report["results"][3]["ok"], false);
-    assert_eq!(report["phase"], "execution");
-    assert_eq!(report["line"], 5);
+    // Project conflicts are caught in preflight. A job can disappear after
+    // review, so this exercises an actual execution-time failure.
+    let plan = "# One line per command\nproject create 'New App'\nadd 'New App' A --value-stdin\nedit 'New App' A --value-stdin\njob status missing\nproject create Skipped";
+    with_owner(&env, |_| {
+        env.admin(&["unlock"]).json();
+        let (out, report) = batch(&env, plan, &format!("{PW}\n{VALUE}\n{NEW}\n"));
+        assert_ne!(out.code, 0);
+        let shown: Value = serde_json::from_str(&out.stderr).unwrap();
+        assert_eq!(shown["plan"], report["plan"]);
+        assert_eq!(report["plan"].as_array().unwrap().len(), 5);
+        assert_eq!(report["results"].as_array().unwrap().len(), 4);
+        assert_eq!(report["results"][2]["ok"], true);
+        assert_eq!(report["results"][3]["ok"], false);
+        assert_eq!(report["phase"], "execution");
+        assert_eq!(report["line"], 5);
+    });
     let mut store = Store::new(&env.data).unwrap();
     store.unlock(&SecretString::new(PW), None).unwrap();
     assert!(store.find_project("Skipped").unwrap().is_none());
@@ -352,6 +364,8 @@ fn batch_dry_run_checks_review_rules_without_password_or_vault_side_effects() {
     assert_eq!(verified["ok"], true);
     assert_eq!(verified["plan"].as_array().unwrap().len(), 3);
     assert_eq!(verified["results"], json!([]));
+    assert_eq!(verified["resolved"], false);
+    assert!(verified["planDigest"].is_null());
     assert!(!env.data.exists());
 }
 
@@ -491,6 +505,7 @@ fn multiplexers_require_a_hidden_password_for_access_changes_only() {
     }
     let env = Env::with_vault();
     check(&env, "TMUX", "test", "one");
+    check(&env, "ZELLIJ", "0", "zellij-example");
     check(&env, "TERM", "screen-256color", "two");
     with_owner(&env, |_| {
         env.admin(&["unlock"]).json();
@@ -511,6 +526,11 @@ fn multiline_paste_is_never_echoed_or_committed_as_a_first_line() {
     tty.send(&block);
     tty.until("Multiple input lines discarded");
     tty.until(PROMPT);
+    tty.line("add Paste PARTIAL");
+    tty.until("Value: ");
+    tty.send(&format!("{NEW}\n{VALUE}"));
+    tty.until("Multiple input lines discarded");
+    tty.until(PROMPT);
     tty.line("add Paste WHOLE");
     tty.until("Value: ");
     tty.send("\x1b[200~");
@@ -524,14 +544,16 @@ fn multiline_paste_is_never_echoed_or_committed_as_a_first_line() {
     assert!(!text.contains("synthetic-private-line") && !text.contains(PW));
     let mut store = Store::new(&env.data).unwrap();
     store.unlock(&SecretString::new(PW), None).unwrap();
+    assert!(!text.contains(NEW) && !text.contains(VALUE));
     assert!(store.find_item("Paste", "RAW").unwrap().is_none());
+    assert!(store.find_item("Paste", "PARTIAL").unwrap().is_none());
     assert!(
         store
             .reveal("Paste", "WHOLE", "human")
             .unwrap()
             .value
             .expose()
-            == block
+            == block.strip_suffix('\n').unwrap()
     );
 }
 
@@ -583,8 +605,26 @@ fn displayed_plans_and_results_escape_terminal_and_direction_controls_losslessly
 }
 
 #[test]
-fn access_batches_require_the_reviewed_digest_and_check_it_before_input_or_mutation() {
-    let env = Env::with_vault();
+fn access_batches_require_the_reviewed_digest_and_check_it_after_unlock_before_mutation() {
+    let env = fixture();
+    let request = super::onboarding::connect(&env, &["codex", "--project", "Example App"]).json();
+    let approve = format!("approve {}", request["requestId"].as_str().unwrap());
+    let mut store = Store::new(&env.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    let actor = store.find_agent("codex").unwrap().unwrap().reference();
+    store
+        .set_item(
+            "Example App",
+            &vaultos_core::Fields {
+                key: "PENDING".into(),
+                value: Some(SecretString::new(NEW)),
+                ..Default::default()
+            },
+            &actor,
+        )
+        .unwrap();
+    let pending_id = store.pending_reviews().unwrap().remove(0).id;
+    store.lock();
     let file = env.path("work/reviewed");
     let run = |options: &[&str], input: &str| {
         let out = piped(
@@ -599,19 +639,19 @@ fn access_batches_require_the_reviewed_digest_and_check_it_before_input_or_mutat
     };
     for command in [
         "agents enroll helper",
-        "agents grant helper --all-projects",
-        &format!("pending approve {}", add_pending(&env)),
-        "approve abc",
+        "agents grant codex --all-projects",
+        &format!("pending approve {pending_id}"),
+        &approve,
     ] {
         fs::write(&file, format!("project create First\n{command}\n")).unwrap();
-        let report = run(&["--password-stdin"], "");
+        let report = run(&["--password-stdin"], PW);
         assert_eq!(report["requiresExpectPlan"], true);
         assert_eq!(report["phase"], "validation");
         assert!(report["error"].as_str().unwrap().contains("--expect-plan"));
     }
     let original = "project create First\nagents enroll helper\n";
     fs::write(&file, original).unwrap();
-    let reviewed = run(&["--dry-run"], "");
+    let reviewed = run(&["--dry-run", "--password-stdin"], PW);
     let digest = reviewed["planDigest"].as_str().unwrap();
     assert_eq!(digest.len(), 64);
     let apply = ["--password-stdin", "--expect-plan", digest];
@@ -699,7 +739,7 @@ fn connect_plan_binds_the_actual_config_edits_without_printing_credentials() {
         assert_eq!(result["requiresExpectPlan"], true);
         (out, result)
     };
-    let (_, reviewed) = run(&["--dry-run"], "");
+    let (_, reviewed) = run(&["--dry-run", "--password-stdin"], PW);
     let digest = reviewed["planDigest"].as_str().unwrap();
     let config = env.root.join(".codex/config.toml");
     fs::create_dir(config.parent().unwrap()).unwrap();
@@ -709,13 +749,13 @@ fn connect_plan_binds_the_actual_config_edits_without_printing_credentials() {
     assert_eq!(mismatch["phase"], "validation");
     assert_eq!(mismatch["results"], json!([]));
     assert!(!token.exists());
-    let (_, fresh) = run(&["--dry-run"], "");
+    let (_, fresh) = run(&["--dry-run", "--password-stdin"], PW);
     let changed = fresh["planDigest"].as_str().unwrap();
     assert_ne!(digest, changed);
     let (_, applied) = run(&["--password-stdin", "--expect-plan", changed], PW);
     assert_eq!(applied["ok"], true);
     let token = fs::read_to_string(token).unwrap();
-    let (preview, _) = run(&["--dry-run"], "");
+    let (preview, _) = run(&["--dry-run", "--password-stdin"], PW);
     assert!(!preview.stdout.contains(token.trim()) && !preview.stderr.contains(token.trim()));
 }
 
@@ -745,4 +785,220 @@ fn a_keyed_multiplexer_checks_the_password_without_asking_for_the_key_again() {
     assert!(env.data.join("agents/helper.token").is_file());
     assert_eq!(text.matches("Secret Key: ").count(), 1);
     assert!(!text.contains(PW) && !text.contains(key.display().expose()));
+}
+
+#[test]
+fn paste_strips_one_final_line_ending_from_password_and_value_only() {
+    let env = Env::with_vault();
+    for ending in ["\n", "\r\n", "\r"] {
+        let mut cmd = command(&env);
+        cmd.arg("admin");
+        let mut tty = Pty::start(cmd);
+        tty.until("Master password: ");
+        tty.line(&format!("\x1b[200~{PW}{ending}\x1b[201~"));
+        tty.until(PROMPT);
+        for (key, value) in [
+            ("TOKEN", NEW.to_string()),
+            ("PEM", format!("{NEW}{ending}{VALUE}{ending}")),
+        ] {
+            tty.line(&format!("add Paste {key}"));
+            tty.until("Value: ");
+            tty.line(&format!("\x1b[200~{value}{ending}\x1b[201~"));
+            tty.until("\"stored\"");
+            tty.until(PROMPT);
+        }
+        tty.line("exit");
+        let text = tty.finish(0);
+        assert!(!text.contains(NEW) && !text.contains(VALUE) && !text.contains(PW));
+        let mut store = Store::new(&env.data).unwrap();
+        store.unlock(&SecretString::new(PW), None).unwrap();
+        assert!(
+            store
+                .reveal("Paste", "TOKEN", "human")
+                .unwrap()
+                .value
+                .expose()
+                == NEW
+        );
+        assert!(
+            store
+                .reveal("Paste", "PEM", "human")
+                .unwrap()
+                .value
+                .expose()
+                == format!("{NEW}\n{VALUE}\n")
+        );
+    }
+}
+
+#[test]
+fn ordinary_typeahead_is_retained_and_a_stray_key_cannot_replace_a_hidden_value() {
+    let env = Env::with_vault();
+    let mut tty = session(&env, &[]);
+    tty.until(PROMPT);
+    tty.send("projects\nkeys 'Example App'\n");
+    tty.until("\"Example App\"");
+    tty.until("\"HUMAN_KEY\"");
+    tty.until(PROMPT);
+    tty.line("add Paste TOKEN");
+    tty.until("Value: ");
+    tty.line(NEW);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    tty.send("~");
+    tty.until("\"stored\"");
+    tty.until(PROMPT);
+    tty.line("exit");
+    let text = tty.finish(0);
+    assert!(!text.contains(NEW) && !text.contains('~'));
+    let mut store = Store::new(&env.data).unwrap();
+    store.unlock(&SecretString::new(PW), None).unwrap();
+    assert!(
+        store
+            .reveal("Paste", "TOKEN", "human")
+            .unwrap()
+            .value
+            .expose()
+            == NEW
+    );
+}
+
+#[test]
+fn delayed_unmarked_paste_is_drained_without_echo_or_a_partial_commit() {
+    let env = Env::with_vault();
+    let mut tty = session(&env, &[]);
+    tty.until(PROMPT);
+    tty.line("add Paste SECRET");
+    tty.until("Value: ");
+    for i in 0..25 {
+        tty.line(&format!("{NEW}-{i}"));
+        std::thread::sleep(std::time::Duration::from_millis(160));
+    }
+    tty.until("Multiple input lines discarded");
+    tty.until(PROMPT);
+    tty.line("exit");
+    assert!(!tty.finish(0).contains(NEW));
+    assert_ne!(env.admin(&["project", "show", "Paste"]).code, 0);
+}
+
+#[test]
+fn terminal_is_restored_on_termination_signals_and_a_closed_stderr_reader() {
+    use nix::sys::signal::Signal;
+    use nix::sys::termios::LocalFlags;
+    let env = Env::with_vault();
+    for signal in [Signal::SIGHUP, Signal::SIGTERM, Signal::SIGINT] {
+        let mut tty = session(&env, &[]);
+        tty.until(PROMPT);
+        assert!(!tty
+            .termios()
+            .local_flags
+            .intersects(LocalFlags::ECHO | LocalFlags::ISIG));
+        tty.signal(signal);
+        tty.assert_restored(128 + signal as i32);
+    }
+    let mut cmd = command(&env);
+    cmd.arg("admin");
+    let mut tty = Pty::closed_stderr(cmd);
+    tty.until("Master password: ");
+    tty.line(PW);
+    tty.until(PROMPT);
+    tty.line("not-a-command");
+    tty.until(PROMPT);
+    tty.line("exit");
+    tty.assert_restored(0);
+}
+
+#[test]
+fn ctrl_c_interrupts_a_stalled_owner_without_claiming_the_operation_was_canceled() {
+    use std::time::Duration;
+    let env = Env::with_vault();
+    with_owner(&env, |handle| {
+        env.admin(&["unlock"]).json();
+        let mut tty = session(&env, &[]);
+        tty.until(PROMPT);
+        handle.with_store(|_| {
+            tty.line("project create Interrupted");
+            tty.until("Interrupted");
+            std::thread::sleep(Duration::from_millis(200));
+            tty.send("\x03");
+            tty.until_within("may still complete", Duration::from_secs(2));
+            tty.until_within(PROMPT, Duration::from_secs(2));
+        });
+        tty.line("projects");
+        tty.until("\"Example App\"");
+        tty.until(PROMPT);
+        tty.line("exit");
+        assert!(!tty.finish(0).contains(PW));
+    });
+}
+
+#[test]
+fn local_multiplexer_ancestors_are_recognized_even_without_environment_markers() {
+    let env = Env::with_vault();
+    for name in ["tmux", "screen", "zellij"] {
+        let shell = env.work.join(name);
+        // Close the writer in a separate process so a concurrent test fork
+        // cannot transiently hold it open across this exec.
+        assert_eq!(
+            piped(
+                std::process::Command::new("cp").arg("/bin/sh").arg(&shell),
+                ""
+            )
+            .code,
+            0
+        );
+        let mut cmd = command_for(&env, shell.to_str().unwrap());
+        cmd.env("TERM", "dumb").args([
+            "-c",
+            "\"$@\"; exit $?",
+            name,
+            env!("CARGO_BIN_EXE_vaultos"),
+            "admin",
+        ]);
+        let mut tty = Pty::start(cmd);
+        tty.until("Master password: ");
+        tty.line(PW);
+        tty.until(PROMPT);
+        tty.line("agents enroll helper");
+        tty.until("Re-enter the master password to confirm: ");
+        tty.line("declined");
+        tty.until(PROMPT);
+        tty.line("exit");
+        let text = tty.finish(0);
+        assert!(!text.contains(PW) && !text.contains("declined"));
+        assert!(!env.data.join("agents/helper.token").exists());
+    }
+}
+
+#[test]
+fn an_incorrect_code_and_a_previous_challenge_cannot_confirm_a_new_grant() {
+    let env = Env::with_vault();
+    env.admin(&["agents", "enroll", "helper"]).json();
+    let mut tty = session(&env, &[]);
+    tty.until(PROMPT);
+    let grant = "agents grant helper --all-projects";
+    tty.line(grant);
+    tty.until(" to confirm: ");
+    let previous = super::terminal::confirmation_code(tty.output()).to_owned();
+    // A well-formed but deliberately different six-digit answer.
+    let guess = if previous == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    tty.line(guess);
+    tty.until("Confirmation did not match");
+    tty.until(PROMPT);
+    tty.line(grant);
+    tty.until(" to confirm: ");
+    let current = super::terminal::confirmation_code(tty.output());
+    assert_ne!(current, previous);
+    tty.line(&previous);
+    tty.until("Confirmation did not match");
+    tty.until(PROMPT);
+    tty.line("exit");
+    tty.finish(0);
+    assert_eq!(
+        env.admin(&["agents", "list"]).json()[0]["allProjects"],
+        false
+    );
 }

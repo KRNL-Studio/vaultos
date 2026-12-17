@@ -48,12 +48,16 @@ fn is_hash(s: &str) -> bool {
 }
 
 impl Store {
-    pub fn approver_configured(&self) -> Result<bool> {
+    pub(crate) fn approver_hash(&self) -> Result<Option<&str>> {
         Ok(self
             .settings()?
             .get(APPROVER_SETTING)
             .and_then(Value::as_str)
-            .is_some_and(is_hash))
+            .filter(|hash| is_hash(hash)))
+    }
+
+    pub fn approver_configured(&self) -> Result<bool> {
+        Ok(self.approver_hash()?.is_some())
     }
 
     /// Sets (`Some`) or clears (`None`) the approval relay's token hash.
@@ -87,14 +91,12 @@ impl Store {
     }
 
     pub fn verify_approver(&self, presented: &str) -> Result<bool> {
-        if !self.approver_configured()? || presented.is_empty() || presented.len() > 512 {
+        let Some(stored) = self.approver_hash()? else {
+            return Ok(false);
+        };
+        if presented.is_empty() || presented.len() > 512 {
             return Ok(false);
         }
-        let stored = self
-            .settings()?
-            .get(APPROVER_SETTING)
-            .and_then(Value::as_str)
-            .unwrap_or("");
         Ok(ct_eq(token_hash(presented).as_bytes(), stored.as_bytes()))
     }
 

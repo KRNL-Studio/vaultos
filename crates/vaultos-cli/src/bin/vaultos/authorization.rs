@@ -16,6 +16,7 @@ pub(super) struct Live {
     client: Client,
     session: Session,
     generation: Option<String>,
+    revision: Option<u64>,
     secret_key: bool,
     desktop_enrollment: bool,
 }
@@ -91,6 +92,7 @@ impl Live {
         Ok(Self {
             client,
             session,
+            revision: None,
             generation: info["unlockGeneration"].as_str().map(str::to_owned),
             secret_key: info["secretKeyRequired"] == true,
             desktop_enrollment: info["desktopEnrollment"] == true,
@@ -142,6 +144,36 @@ impl Authorized {
             }
         }
         self.preview(Admin::Projects)
+    }
+
+    pub(super) fn begin_review(&mut self) -> Result<()> {
+        if matches!(self, Self::Running { live, .. } if live.generation.is_none()) {
+            return Err(Fail::new(
+                "Update the running VaultOS owner before reviewing a plan",
+            ));
+        }
+        let state = self.preview(Admin::ReviewStart)?;
+        self.pin_review(&state)
+    }
+
+    pub(super) fn pin_review(&mut self, review: &Value) -> Result<()> {
+        // Don't run incidental trash cleanup between review and execution.
+        if let Self::Direct { first, .. } = self {
+            *first = false;
+        }
+        if let Self::Running { live, .. } = self {
+            let revision = review["revision"]
+                .as_u64()
+                .ok_or_else(|| Fail::new("The owner did not return a review revision"))?;
+            live.revision = Some(revision);
+        }
+        Ok(())
+    }
+
+    pub(super) fn end_review(&mut self) {
+        if let Self::Running { live, .. } = self {
+            live.revision = None;
+        }
     }
 
     /// This GET neither submits credentials nor resets the owner's idle lock.
@@ -201,6 +233,7 @@ impl Authorized {
                     password: SecretString::new(opened["password"].as_str().unwrap_or_default()),
                     secret_key: SecretString::new(opened["secretKey"].as_str().unwrap_or_default()),
                     if_unlocked: live.generation.clone(),
+                    if_revision: live.revision,
                     command,
                 };
                 let mut body = json!(request);
@@ -212,7 +245,17 @@ impl Authorized {
                     Duration::from_secs(130),
                 );
                 vaultos_core::secret::scrub_json(&mut body);
-                Ok(reply?)
+                let mut reply = reply?;
+                if live.revision.is_some() {
+                    live.revision = Some(
+                        reply["revision"]
+                            .as_u64()
+                            .ok_or_else(|| Fail::new("Missing owner revision"))?,
+                    );
+                    Ok(reply["result"].take())
+                } else {
+                    Ok(reply)
+                }
             }
         }
     }

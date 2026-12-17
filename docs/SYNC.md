@@ -75,7 +75,7 @@ existing group.
    A failed step stops pairing. Restrictions already delivered stay in effect.
    If the list changes, review it again. When the CLI asks you to confirm
    adding a device, promoting it to owner or changing project sharing,
-   check the target and type the fresh local code. In tmux or screen it asks for your master
+   check the target and type the fresh local code. In tmux, screen or Zellij it asks for your master
    password again. Always compare the two devices' pairing codes separately.
 5. **Finish.** Check the owner's result for `delivered: true`, then run
    `vaultos sync pull` on the new device. Use `vaultos sync devices` and

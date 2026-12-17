@@ -61,7 +61,7 @@ recognize finished steps.
    the address. Use an SSH key or Git credential helper. An empty remote is
    refused. Choose `--no-sync` for a local vault or to leave sync unchanged.
    Review the proposed access changes and type the new confirmation code
-   shown locally. In tmux or screen, enter the master password again. The
+   shown locally. In tmux, screen or Zellij, enter the master password again. The
    local confirmation is separate from comparing device codes.
 3. On the owner run `vaultos sync pair`. Compare the displayed server code
    directly with this terminal, choose **agent server**, and restrict private

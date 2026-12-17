@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 mod activity;
+mod admin_review;
 mod browser;
 mod items;
 mod leak;
@@ -690,6 +691,9 @@ pub struct Store {
     disk_hash: Option<String>,
     disk_id: Option<FileId>,
     batching: bool,
+    /// Private, disposable review copy. Its mutations only update pending
+    /// state and must never append audit entries or reach the filesystem.
+    reviewing: bool,
     pending: Option<State>,
     /// How many times the vault was locked, so approvals given while it was open end with it.
     locks: u64,
@@ -723,6 +727,7 @@ impl Store {
             disk_hash: None,
             disk_id: None,
             batching: false,
+            reviewing: false,
             pending: None,
             locks: 0,
             changes: 0,
@@ -939,6 +944,9 @@ impl Store {
     }
 
     fn commit(&mut self, mut next: State) -> Result<()> {
+        if self.reviewing {
+            return Err(Error::invalid("Cannot persist an admin preview"));
+        }
         // A save records the audit head; one must never record "no head" over a log that
         // failed verification, or the next unlock would accept a cut-short log.
         self.reset_audit_if_needed()?;
@@ -1009,7 +1017,7 @@ impl Store {
     /// Reloads the vault if another process saved it. Refuses while a batch holds unsaved
     /// changes. A file now under a different password or Secret Key needs a new unlock.
     pub fn reload_if_changed(&mut self) -> Result<bool> {
-        if self.open.is_none() || self.disk_unchanged()? {
+        if self.reviewing || self.open.is_none() || self.disk_unchanged()? {
             return Ok(false);
         }
         if self.batching {
@@ -1169,6 +1177,9 @@ impl Store {
 
     /// Appends to the audit chain. The vault records the new head at its next save.
     pub fn audit(&mut self, action: &str, detail: &str, actor: &str) -> Result<()> {
+        if self.reviewing {
+            return Ok(());
+        }
         self.reset_audit_if_needed()?;
         let open = self.open.as_mut().ok_or(Error::Locked)?;
         open.audit_head = Some(audit::append(

@@ -17,7 +17,7 @@ Admin commands (use help COMMAND for options):
   projects, project show|create|rename|delete, keys, show
   add, edit, remove, import
   agents list|enroll|grant|revoke, connect, requests, approve, deny
-  pending [list|approve|decline], job list|status|logs|stop
+  pending [list|approve|decline], approver set|clear|status, job list|status|logs|stop
 Quote names with spaces. Enter values only at the hidden Value prompt.
 No command history is saved. Type exit or press Ctrl-D to finish.";
 
@@ -27,18 +27,20 @@ pub(super) struct Options {
     #[arg(long, alias = "idle-timeout-seconds", value_name = "SECONDS", default_value_t = 600,
         value_parser = clap::value_parser!(u64).range(1..=86400), conflicts_with = "batch")]
     idle_timeout: u64,
-    /// Run a file of admin commands with --password-stdin. One command per line.
-    /// Quote names with spaces. For add/edit specify --value-stdin and pipe one
+    /// Review and run a file of admin commands. One command per line.
+    /// Quote names with spaces. Enter values at hidden prompts. With
+    /// --password-stdin, specify --value-stdin for add/edit and pipe one
     /// further line per value after the password. Results are JSON.
     #[arg(long, value_name = "PATH")]
     batch: Option<PathBuf>,
     /// Print the plan as JSON on stderr too
     #[arg(long, requires = "batch")]
     json: bool,
-    /// Check batch syntax, inputs and review options without opening the vault
+    /// Unlock to review the plan and compute its digest. Omit value lines.
+    /// Without a terminal or --password-stdin, check syntax only.
     #[arg(long, requires = "batch")]
     dry_run: bool,
-    /// Require the plan digest from --dry-run. Mandatory for batches that change access
+    /// Require the reviewed digest. Mandatory with --password-stdin for wider access.
     #[arg(long, requires = "batch", value_name = "DIGEST")]
     expect_plan: Option<String>,
 }
@@ -57,19 +59,30 @@ pub(super) fn run(ctx: &Ctx, options: Options) -> Result<()> {
             "Use --password-stdin only with admin --batch PATH",
         ));
     }
-    let _tty = terminal::Tty::hold()?;
+    let tty = terminal::Tty::hold()?;
+    tty.enable_interrupts()?;
     let mut auth = ctx.authorize(ctx.admin_owner()?, None)?;
     auth.begin_session()?;
     let timeout = Duration::from_secs(options.idle_timeout);
-    eprintln!("VaultOS admin. Type help for commands or exit to finish. No history.");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "VaultOS admin. Type help for commands or exit to finish. No history."
+    );
     loop {
-        let line = input(&auth, timeout, "vaultos> ", false)?;
-        let result = interactive(ctx, &mut auth, line.expose(), timeout);
+        let line = terminal::command_line(&auth, timeout)?;
+        let result = terminal::command(|| interactive(ctx, &mut auth, line.expose(), timeout));
+        auth.end_review();
         match result {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(e) if !matches!(e.code, 1 | 2) => return Err(e),
-            Err(e) => eprintln!("vaultos: {}", visible::text(&e.message)),
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "vaultos: {}",
+                    visible::text(&e.message)
+                );
+            }
         }
     }
 }
