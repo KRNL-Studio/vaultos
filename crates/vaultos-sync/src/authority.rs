@@ -87,6 +87,11 @@ pub(super) enum Change {
         devices: scope::Devices,
         rotation: scope::Rotation,
     },
+    /// Owner-signed no-op entry that occupies the position of a prepared,
+    /// abandoned access change so no peer can accept the withheld entry later.
+    Void {
+        abandoned: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,6 +155,20 @@ impl History {
 impl Authority {
     pub fn head(&self) -> &str {
         &self.head
+    }
+
+    pub fn previous_head(&self) -> &str {
+        &self
+            .history
+            .0
+            .last()
+            .expect("verified history")
+            .record
+            .previous
+    }
+
+    pub fn contains_head(&self, head: &str) -> bool {
+        self.positions.contains_key(head)
     }
 
     pub fn root(&self) -> &str {
@@ -230,6 +249,16 @@ impl Authority {
             return Err(SyncError::new(
                 "SIGNATURE_INVALID",
                 "ROLLBACK or fork of the signed device history",
+            ));
+        }
+        if idx
+            .abandoned_heads
+            .iter()
+            .any(|a| self.positions.contains_key(&a.head))
+        {
+            return Err(SyncError::new(
+                "SIGNATURE_INVALID",
+                "ROLLBACK or replay of an abandoned access change",
             ));
         }
         if let Some(d) = self.devices.get(&keys.machine_id) {
@@ -381,6 +410,11 @@ impl Authority {
                 self.scopes.validate_devices(&self.devices)?;
                 self.rotations.insert(tag.clone(), rotation.clone());
             }
+            Change::Void { abandoned } => {
+                if !is_hex(abandoned, 64) || self.positions.contains_key(abandoned) {
+                    return Err(invalid());
+                }
+            }
         }
         if !self.devices.values().any(|d| d.role == Role::Owner) {
             return Err(SyncError::plain(
@@ -486,6 +520,19 @@ impl Sync {
         let raw = read_json(&self.dir(AUTHORITY), MAX_MANIFEST)?;
         let history: History = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
         // Reject extra fields and alternate interpretations before verifying.
+        if raw != json!(history) {
+            return Err(invalid());
+        }
+        history.verify()
+    }
+
+    pub(super) fn read_remote_history(&self) -> Result<Authority> {
+        let bytes = self
+            .git
+            .remote_file(AUTHORITY, MAX_MANIFEST as usize)
+            .map_err(|_| invalid())?;
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let history: History = serde_json::from_value(raw.clone()).map_err(|_| invalid())?;
         if raw != json!(history) {
             return Err(invalid());
         }

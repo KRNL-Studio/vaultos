@@ -376,10 +376,18 @@ impl Sync {
                         device: Device::new(&identity, role)?,
                     },
                 )?;
+            if !self.git.is_repo() {
+                let change = control::AccessChange::Trust {
+                    id: id.to_owned(),
+                    role,
+                };
+                store.audit(change.key().0, &json!(change).to_string(), "human")?;
+            }
             self.save_membership(&keys, &checked)?;
         }
+        let pending = joining || self.read_index(&keys)?.control_pending();
         Ok(json!({ "id": id, "fingerprint": fp, "joining": joining,
-            "pending": true, "delivered": false,
+            "pending": pending, "delivered": !pending,
             "role": if joining { Role::Owner } else { role } }))
     }
 
@@ -549,7 +557,7 @@ impl Sync {
             let mut idx = self.read_index(&keys)?;
             idx.confirmed.insert(id.to_owned());
             idx.seen_manifests.remove(id);
-            idx.clear_discard_removal(id);
+            idx.clear_discard_removal(id, &auth)?;
             idx.authority = Some(auth.head().to_owned());
             self.write_index(&keys, &mut idx)?;
             store.audit("sync_confirm_removal", id, "human")?;
@@ -590,10 +598,14 @@ impl Sync {
         checked.retired.insert(id.to_owned(), last);
         checked.frozen.remove(id);
         checked.authority = Some(auth);
+        if !self.git.is_repo() {
+            let change = control::AccessChange::Remove { id: id.to_owned() };
+            store.audit(change.key().0, &json!(change).to_string(), "human")?;
+        }
         self.save_membership(&keys, &checked)?;
         let pending = self.read_index(&keys)?.control_pending();
         Ok(
-            json!({"id":id, "label":label, "removed":!pending, "pending":pending, "delivered":false, "confirmedRemovalFrom":null}),
+            json!({"id":id, "label":label, "removed":!pending, "pending":pending, "delivered":!pending, "discarded":false, "confirmedRemovalFrom":null}),
         )
     }
 
@@ -610,12 +622,14 @@ impl Sync {
             let staged = self.stage_push(store, Some("vault sync: removed device"))?;
             out["push"] = self.deliver(&staged);
             self.flush_control_audit(store)?;
-            let delivered = out["push"]["delivered"] == true;
-            let discarded = out["push"]["discarded"] == true;
-            out["removed"] = json!(delivered);
-            out["delivered"] = json!(delivered);
-            out["pending"] = json!(!delivered && !discarded);
-            out["discarded"] = json!(discarded);
+            if self.git.is_repo() {
+                let delivered = out["push"]["delivered"] == true;
+                let discarded = out["push"]["discarded"] == true;
+                out["removed"] = json!(delivered);
+                out["delivered"] = json!(delivered);
+                out["pending"] = json!(!delivered && !discarded);
+                out["discarded"] = json!(discarded);
+            }
         }
         if let Some(e) = fetch_error {
             out["fetchError"] = json!(e);
