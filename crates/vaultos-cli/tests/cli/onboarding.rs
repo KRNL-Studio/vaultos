@@ -153,8 +153,14 @@ fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)
     let details = until(&mut tty, "[y/N] ");
     review(&details);
     writeln!(tty, "{answer}").unwrap();
+    // macOS blocks the session leader's exit until its terminal output is read.
+    let drain = std::thread::spawn(move || {
+        let mut buf = [0; 1024];
+        while matches!(tty.read(&mut buf), Ok(n) if n > 0) {}
+    });
     let out = child.wait_with_output().unwrap();
     drop(terminal);
+    drain.join().unwrap();
     Out {
         code: out.status.code().unwrap_or(-1),
         stdout: String::from_utf8(out.stdout).unwrap(),
