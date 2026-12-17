@@ -31,6 +31,7 @@ impl Sync {
         keys: &Keys,
         auth: &Authority,
         archive: &Archive,
+        heartbeat_changed: bool,
     ) -> Result<(SignedHead, Vec<Edit>)> {
         auth.require_member(keys)?;
         let device = &auth.devices[&keys.machine_id];
@@ -79,6 +80,27 @@ impl Sync {
         }
         let mut edits = Vec::new();
         if sharing && h.through != current {
+            let batches = store.activity_batches(&h.group, &h.device, &h.through, PER_ROUND)?;
+            // Access decisions are logged just *after* Git confirms delivery.
+            // Don't turn a push immediately following that receipt into a
+            // second commit. The next heartbeat or other event carries it.
+            if let Some(previous) = &old {
+                if !heartbeat_changed
+                    && h.sharing == sharing
+                    && batches.iter().flat_map(|b| &b.batch.events).all(|e| {
+                        matches!(
+                            e.action.as_str(),
+                            "sync_trust"
+                                | "sync_role"
+                                | "sync_scope"
+                                | "sync_untrust"
+                                | "sync_discard"
+                        )
+                    })
+                {
+                    return Ok((previous.clone(), Vec::new()));
+                }
+            }
             // Never use recipients.txt or the project audience for activity.
             let owners: Vec<_> = auth
                 .devices
@@ -91,7 +113,7 @@ impl Sync {
                 })
                 .collect::<Result<_>>()?;
             let recipients: Vec<_> = owners.iter().collect();
-            for signed in store.activity_batches(&h.group, &h.device, &h.through, PER_ROUND)? {
+            for signed in batches {
                 // No adaptive compression of private names mixed with
                 // agent-controlled text. Amortize signatures, then bucket
                 // plaintext sizes before age encryption.
@@ -166,12 +188,14 @@ impl Sync {
         store: &Store,
         keys: &Keys,
         beat: Option<(&str, &str)>,
+        heartbeat_changed: bool,
     ) -> Result<Option<git::Commit>> {
         let auth = self.authority(keys)?;
         // A detached control checkout must still honor the live device's
         // published pin. Its provisional head isn't accepted until delivery.
         let mut archive = Archive::load(store.data_dir(), keys)?;
-        let (signed, edits) = self.prepare_activity(store, keys, &auth, &archive)?;
+        let (signed, edits) =
+            self.prepare_activity(store, keys, &auth, &archive, heartbeat_changed)?;
         let mut commit = None;
         if !edits.is_empty() {
             let mut paths = Vec::new();
@@ -208,13 +232,14 @@ impl Sync {
         &self,
         store: &Store,
         keys: &Keys,
-        flush: bool,
+        refreshed: bool,
+        manual: bool,
         wrote: &mut Wrote,
     ) -> git::Commit {
         let path = format!("peers/{}.json", keys.machine_id);
         let message = format!("heartbeat: {}", keys.machine_id);
-        if flush {
-            match self.share_activity(store, keys, Some((&path, &message))) {
+        if refreshed || manual {
+            match self.share_activity(store, keys, Some((&path, &message)), refreshed) {
                 Ok(Some(c)) => return c,
                 Ok(None) => {}
                 Err(_) => wrote.activity_warning = Some(unavailable().message),
@@ -224,7 +249,7 @@ impl Sync {
     }
 
     pub(crate) fn local_activity(&self, store: &Store, keys: &Keys, wrote: &mut Wrote) {
-        if self.share_activity(store, keys, None).is_err() {
+        if self.share_activity(store, keys, None, true).is_err() {
             wrote.activity_warning = Some(unavailable().message);
         }
     }

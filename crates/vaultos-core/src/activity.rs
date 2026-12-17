@@ -155,7 +155,7 @@ impl Fields {
         }
         f.outcome = match e.action.as_str() {
             "deny_inject" | "deny_access" => Denied,
-            "sync_halted" | "audit_log_reset" => Failed,
+            "sync_halted" | "sync_discard" | "audit_log_reset" => Failed,
             "request_access" => Pending,
             "job-exit" => match d.split_once(": ").map(|(_, state)| state) {
                 Some("exit 0") => Success,
@@ -179,6 +179,11 @@ impl Fields {
             | "revoke_agent"
             | "approve_inject"
             | "sync_trust"
+            | "sync_verify_owner"
+            | "sync_confirm_removal"
+            | "sync_scope"
+            | "sync_dismiss"
+            | "sync_cancel"
             | "sync_role"
             | "sync_untrust" => Success,
             _ => Recorded,
@@ -321,6 +326,11 @@ impl Event {
             "sync_halted" => "stopped automatic sync".into(),
             "audit_log_reset" => "started a new audit log after a verification problem".into(),
             "sync_trust" => "verified a sync device".into(),
+            "sync_verify_owner" => "verified an owner device".into(),
+            "sync_confirm_removal" => "confirmed a device removal".into(),
+            "sync_discard" => "could not deliver an access change".into(),
+            "sync_dismiss" => "dismissed an access change notice".into(),
+            "sync_cancel" => "cancelled a pending access change".into(),
             "sync_role" => "changed a device role".into(),
             "sync_untrust" => "removed a sync device".into(),
             "sync_scope" => "changed which devices receive a project".into(),

@@ -2039,7 +2039,8 @@ impl Sync {
         let beat = self.activity_heartbeat(
             store,
             &keys,
-            commit.ok && (refreshed || manual),
+            commit.ok && refreshed,
+            commit.ok && manual,
             &mut staged.wrote,
         );
         // The next round commits whatever a failed commit left (commit_leftovers), so a

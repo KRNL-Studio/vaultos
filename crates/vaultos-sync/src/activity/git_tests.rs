@@ -313,6 +313,36 @@ fn activity_failure_cannot_prevent_real_secret_delivery_in_either_direction() {
 }
 
 #[test]
+fn delivered_access_receipts_wait_for_the_next_heartbeat() {
+    let root = tempfile::tempdir().expect("home");
+    let (mut owner, _) = pair(root.path());
+    let receipt = owner
+        .page(&Query {
+            action: Some("sync_trust".into()),
+            device: Some(owner.id.clone()),
+            ..Query::default()
+        })
+        .entries[0]
+        .seq;
+    let before = owner.audit_head(&owner);
+    assert!(before["head"]["through"]["seq"].as_u64().expect("sequence") < receipt);
+    assert_eq!(owner.push()["committed"], false);
+    assert_eq!(owner.audit_head(&owner), before);
+    owner.change_heartbeat("at", json!("2000-01-01T00:00:00.000Z"));
+    assert_eq!(owner.poll()["committed"], true);
+    let cipher = fs::read(owner.newest(&owner)).expect("new segment");
+    let bytes = age::decrypt(&owner.age(), &cipher).expect("owner");
+    let signed: SignedBatch = serde_json::from_slice(&bytes).expect("batch");
+    assert!(signed.verify(owner.store.activity_key().expect("audit key")));
+    assert!(signed
+        .batch
+        .events
+        .iter()
+        .any(|e| e.seq == receipt && e.action == "sync_trust"));
+    assert_eq!(owner.poll()["committed"], false);
+}
+
+#[test]
 fn activity_polls_batch_with_heartbeats_and_paused_entries_stay_private() {
     let root = tempfile::tempdir().expect("home");
     let (mut owner, mut server) = pair(root.path());
