@@ -695,7 +695,7 @@ impl Store {
 
     /// Bind CLI confirmation to the exact input and target, without retaining
     /// plaintext between requests or giving out a hash for offline value guesses.
-    pub(crate) fn env_import_digest(
+    pub fn env_import_digest(
         &self,
         preview: &env::ImportPreview,
         contents: &SecretString,
@@ -1292,6 +1292,31 @@ impl Store {
     }
 
     // ── Items ───────────────────────────────────────────────────────────────────────────
+
+    /// Bind an approval to the selected records, including the Trash and
+    /// the sealed secret bytes. No item needs to be opened for this check.
+    /// None selects the entire project (including changes to its membership).
+    pub fn approval_targets(
+        &self,
+        project: &str,
+        keys: Option<&[String]>,
+    ) -> Result<(Vec<String>, String)> {
+        let st = self.state()?;
+        let p = &st.projects[st.project(project)?];
+        let mut names = Vec::new();
+        let mut targets = Vec::new();
+        for i in &p.items {
+            if keys.is_none_or(|ks| ks.contains(&i.meta.key) || ks.contains(&i.id)) {
+                names.push(i.meta.key.clone());
+                targets.push((&i.id, i.rev, &i.meta, &i.secret));
+            }
+        }
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(&(&p.id, &p.meta.name, targets))
+                .map_err(|_| Error::invalid("Cannot bind the approval targets"))?,
+        );
+        Ok((names, sha256_hex(&bytes)))
+    }
 
     /// A project's items, without those in the Trash.
     pub fn list_items(&self, project: &str) -> Result<Vec<ItemSummary>> {

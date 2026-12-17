@@ -12,7 +12,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 mod connection;
+mod remote;
 pub use connection::{AccessReview, Connection};
+pub use remote::{DurationGrant, ProjectAccess};
 
 pub const ALL_SCOPES: [&str; 8] = [
     "read",
@@ -59,6 +61,10 @@ pub struct Agent {
     /// Local, encrypted requests. These are deliberately separate from projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_access: Option<connection::PendingAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limited: Option<remote::Limited>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    project_grants: Vec<remote::ProjectGrant>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -110,6 +116,12 @@ pub struct Summary {
     pub run_commands: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_enrollment: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub project_access: Vec<ProjectAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_use: bool,
 }
 
 /// A new or reissued token. It is shown once, to be written to a private file.
@@ -137,7 +149,7 @@ pub struct Enrollment {
     pub roots: Option<Selection>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Selection {
     All,
@@ -193,7 +205,7 @@ fn check_scopes(scopes: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
-fn check_commands(commands: &[String]) -> Result<Vec<String>> {
+pub(crate) fn check_commands(commands: &[String]) -> Result<Vec<String>> {
     if commands.len() > MAX_RUN_COMMANDS {
         return Err(Error::invalid(format!(
             "At most {MAX_RUN_COMMANDS} commands"
@@ -245,7 +257,10 @@ impl Store {
             .map(|a| Summary {
                 reference: a.reference(),
                 awaiting_enrollment: a.awaiting_enrollment(),
-                revoked: a.revoked_at.is_some(),
+                revoked: a.revoked_at.is_some() || (a.limited() && a.credential_hash().is_none()),
+                project_access: a.project_access(self),
+                credential_expires_at: a.credential_expiry(),
+                one_use: a.one_use(),
                 id: a.id,
                 name: a.name,
                 scopes: a.scopes,
@@ -273,7 +288,7 @@ impl Store {
     }
 
     /// Resolve project names and IDs before applying a grant or comparing two edits.
-    pub(crate) fn grant_project_ids(&self, projects: &[String]) -> Result<Vec<String>> {
+    pub fn grant_project_ids(&self, projects: &[String]) -> Result<Vec<String>> {
         if projects.len() > 1000 {
             return Err(Error::invalid("Invalid agent access"));
         }
@@ -477,6 +492,8 @@ impl Store {
             revoked_at: None,
             run_commands: Vec::new(),
             pending_access: None,
+            limited: None,
+            project_grants: Vec::new(),
             extra: Map::new(),
         };
         let issued = Issued {
@@ -524,7 +541,12 @@ impl Store {
 
     pub fn set_agent_scopes(&mut self, id: &str, scopes: &[String]) -> Result<()> {
         let scopes = check_scopes(scopes)?;
-        self.change_agent(id, |a| a.scopes = scopes)
+        self.change_agent(id, |a| {
+            a.scopes = scopes;
+            // An explicit replacement must also remove project-specific
+            // rights which are absent from the new base scope list.
+            a.project_grants.clear();
+        })
     }
 
     /// The commands an agent with the run scope may run with secrets.
@@ -539,6 +561,8 @@ impl Store {
         let hash = token_hash(token.expose());
         self.change_agent(id, |a| {
             a.pending_access = None;
+            a.limited = None;
+            a.project_grants.clear();
             a.token_hash = hash;
             a.revoked_at = None;
             Issued {
@@ -563,6 +587,8 @@ impl Store {
         self.change_agent(id, |a| {
             a.pending_access = None;
             a.revoked_at = Some(now_iso());
+            a.limited = None;
+            a.project_grants.clear();
         })
     }
 
@@ -572,11 +598,10 @@ impl Store {
             return Ok(None);
         }
         let h = token_hash(token);
-        Ok(self
-            .agent_records()?
-            .into_iter()
-            .find(|a| ct_eq(a.token_hash.as_bytes(), h.as_bytes()))
-            .filter(|a| a.revoked_at.is_none() && !a.awaiting_enrollment()))
+        Ok(self.agent_records()?.into_iter().find(|a| {
+            a.credential_hash()
+                .is_some_and(|hash| ct_eq(hash.as_bytes(), h.as_bytes()))
+        }))
     }
 }
 

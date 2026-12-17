@@ -52,7 +52,7 @@ pub enum JobQuery {
 
 /// Preserve the existing "all" and {"only": [...]} wire forms. An incremental
 /// edit is a single request, applied to the current IDs under the owner's lock.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ProjectChange {
     Replace(Selection),
@@ -153,6 +153,11 @@ pub enum Admin {
         dry_run: bool,
     },
     AccessRequests,
+    RemoteApprovals,
+    DecideRemote {
+        id: String,
+        choice: String,
+    },
     DecideAccess {
         reviews: Vec<AccessReview>,
         approve: bool,
@@ -184,6 +189,43 @@ pub enum Admin {
 }
 
 impl Admin {
+    /// Resolve exactly the same project edits and folder paths a grant
+    /// would save. The owner rechecks these while applying a remote decision.
+    pub fn grant_plan(&self, store: &Store) -> Result<crate::agents::EnrollmentPlan> {
+        let Self::Grant {
+            name,
+            scopes,
+            projects,
+            roots,
+            commands,
+        } = self
+        else {
+            return Err(Error::invalid("Expected a grant"));
+        };
+        let agent = store.find_agent(name)?.ok_or_else(agent_missing)?;
+        let projects = match projects.clone() {
+            Some(change) => {
+                let (ids, all) = change.apply(store, agent.projects, agent.all_projects)?;
+                Some(if all {
+                    Selection::All
+                } else {
+                    Selection::Only(ids)
+                })
+            }
+            None => None,
+        };
+        let mut plan = store.prepare_enrollment(&Enrollment {
+            name: agent.name,
+            projects,
+            scopes: scopes.clone(),
+            roots: roots.clone(),
+        })?;
+        if let Some(commands) = commands {
+            plan.run_commands = crate::agents::check_commands(commands)?;
+        }
+        Ok(plan)
+    }
+
     pub fn changes_store(&self) -> bool {
         !matches!(
             self,
@@ -194,6 +236,8 @@ impl Admin {
                 | Self::ImportEnv { expect: None, .. }
                 | Self::Agents
                 | Self::Connect { dry_run: true, .. }
+                | Self::RemoteApprovals
+                | Self::DecideRemote { .. }
                 | Self::AccessRequests
                 | Self::Job(_)
                 | Self::Pending
@@ -308,6 +352,11 @@ impl Admin {
                 out
             }
             Self::AccessRequests => json!(store.access_requests()?),
+            Self::RemoteApprovals | Self::DecideRemote { .. } => {
+                return Err(Error::invalid(
+                    "Remote approval needs a running owner device",
+                ));
+            }
             Self::DecideAccess { reviews, approve } => {
                 if desktop && approve && reviews.iter().any(|r| r.enrollment) {
                     return Err(Error::forbidden(
@@ -339,8 +388,20 @@ impl Admin {
                 commands,
             } => {
                 let a = store.find_agent(&name)?.ok_or_else(agent_missing)?;
+                let scoped = a.scoped(None, None);
                 store.batch(|s| {
                     if projects.is_some() || roots.is_some() {
+                        if scoped {
+                            match &projects {
+                                Some(ProjectChange::Edit { remove, .. }) => {
+                                    for id in s.grant_project_ids(remove)? {
+                                        s.revoke_scoped(&a.id, Some(&id))?;
+                                    }
+                                }
+                                Some(ProjectChange::Replace(_)) => s.revoke_scoped(&a.id, None)?,
+                                None => {}
+                            }
+                        }
                         let (projects, all_projects) = match projects {
                             Some(change) => change.apply(s, a.projects, a.all_projects)?,
                             None => (a.projects, a.all_projects),
