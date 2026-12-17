@@ -8,6 +8,7 @@ mod authority;
 mod conflicts;
 mod control;
 mod git;
+mod journal;
 pub mod nudge;
 mod pairing;
 mod scope;
@@ -63,8 +64,7 @@ const HEARTBEAT_REFRESH_MS: i128 = 15 * 60 * 1000;
 const REVOCATION_CONTEXT: &[u8] = b"vaultos/v4/sync-revocation\0";
 /// The local sync index, in the data folder.
 pub const INDEX_FILE: &str = "sync-index.json";
-/// The names a push is writing, in the data folder, so a push that stopped half way can be
-/// told from a tampered repository and finished.
+/// Authenticated paths and intended counter of an unfinished data push.
 const JOURNAL_FILE: &str = "sync-push.journal";
 
 // A pull that changes the vault first copies vault.enc to backups/<ms>-<id>.enc. The newest
@@ -582,6 +582,8 @@ struct Checked {
     frozen: BTreeMap<String, String>,
     /// Verified entry for each actual file, including files we cannot open.
     files: BTreeMap<String, Entry>,
+    /// Signed candidates for journaled paths. Never used as merge input.
+    originals: BTreeMap<String, Vec<Entry>>,
     /// Our verified manifest already witnesses these exact files and policy.
     current_snapshot: Option<u64>,
     /// Retiring one of these writers here would discard the only verifiable
@@ -645,14 +647,6 @@ struct Revocation {
     by: String,
     by_label: String,
     last_counter: u64,
-}
-
-/// The names an unfinished push was writing or removing.
-#[derive(Serialize, Deserialize)]
-struct Journal {
-    format: u64,
-    names: BTreeSet<String>,
-    mac: String,
 }
 
 /// What this device last knew the repository held: per record file, the keyed hash of the
@@ -1167,56 +1161,6 @@ impl Sync {
         out
     }
 
-    // ── The push journal ────────────────────────────────────────────────────────────────
-
-    fn journal_path(&self) -> PathBuf {
-        self.data_dir.join(JOURNAL_FILE)
-    }
-
-    fn journal_mac(keys: &Keys, names: &BTreeSet<String>) -> String {
-        b64(&hmac_sha256(
-            &keys.index_key("journal"),
-            canonical_json(&json!({ "format": FORMAT, "names": names })).as_bytes(),
-        ))
-    }
-
-    /// The files an unfinished push was writing. A journal that is missing, unreadable or
-    /// not this device's names none, and then nothing unsigned is excused.
-    fn read_journal(&self, keys: &Keys) -> BTreeSet<String> {
-        let path = self.journal_path();
-        let Ok(bytes) = read_regular(&path, MAX_MANIFEST) else {
-            return BTreeSet::new();
-        };
-        let Ok(j) = serde_json::from_slice::<Journal>(&bytes) else {
-            return BTreeSet::new();
-        };
-        let sound = j.format == FORMAT
-            && j.mac == Self::journal_mac(keys, &j.names)
-            && j.names.iter().all(|n| {
-                (n.starts_with("records/") || n.starts_with("tombstones/")) && sync_file(n)
-            });
-        if sound {
-            j.names
-        } else {
-            BTreeSet::new()
-        }
-    }
-
-    fn write_journal(&self, keys: &Keys, names: &BTreeSet<String>) -> Result<()> {
-        write_json(
-            &self.journal_path(),
-            &Journal {
-                format: FORMAT,
-                names: names.clone(),
-                mac: Self::journal_mac(keys, names),
-            },
-        )
-    }
-
-    fn clear_journal(&self) {
-        let _ = std::fs::remove_file(self.journal_path());
-    }
-
     /// Match the public list to the private trust pins before selecting project recipients.
     fn recipients(&self, keys: &Keys, trusted: &Map<String, Value>) -> Result<scope::Recipients> {
         let path = self.dir("recipients.txt");
@@ -1309,8 +1253,8 @@ impl Sync {
         Ok(self.check(store, remember, &BTreeSet::new())?.problems)
     }
 
-    /// `excused` names the files an unfinished push of this device left: the push that
-    /// finishes it rewrites or removes each, so they are neither checked nor read.
+    /// Only journal recovery may exclude files. A partial result is never
+    /// used for a merge. Recheck all restored files before comparing records.
     fn check(&self, store: &Store, remember: bool, excused: &BTreeSet<String>) -> Result<Checked> {
         self.check_version(store, &self.keys(store)?, remember, excused, MARKER_VERSION)
     }
@@ -1676,7 +1620,12 @@ impl Sync {
                     && a.files == files
             })
             .map(|a| a.counter);
+        let originals = excused
+            .iter()
+            .filter_map(|path| valid.remove_entry(path))
+            .collect();
         Ok(Checked {
+            originals,
             authority,
             current_snapshot,
             problems,
@@ -1709,24 +1658,40 @@ impl Sync {
             ));
         }
         self.ensure_dirs()?;
-        // What a push that stopped half way was writing: this device's own output, never
-        // signed. This push writes each of those again, or removes it.
-        let leftover = self.read_journal(&keys);
-        let checked = self.check(store, true, &leftover)?;
+        self.recover_push(store)?;
+        // Fetching a review or refusing a pull can leave Git up to date while
+        // the vault still has a different edit. Compare the complete signed
+        // snapshot before writing even a recipient refresh.
+        let checked = self.check(store, true, &BTreeSet::new())?;
         if !checked.problems.is_empty() {
             return Err(SyncError::new(
                 "SIGNATURE_INVALID",
                 checked.problems.join("; "),
             ));
         }
-        // Fetching a review or refusing a pull can leave Git up to date while
-        // the vault still has a different edit. Check the signed files against
-        // the last shared versions before writing even a recipient refresh.
+        #[cfg(test)]
+        journal::fault::after("preflight index")?;
         let merge = self.compare(store, checked)?;
         merge.require_resolved()?;
-        let Merge {
-            mut checked, local, ..
-        } = merge;
+        self.write_push(
+            store,
+            merge.keys,
+            merge.checked,
+            merge.local,
+            &BTreeSet::new(),
+        )
+    }
+
+    /// A normal push, or just the unsigned files left by an old, non-Git
+    /// checkout which predated saved copies of the previous ciphertext.
+    fn write_push(
+        &self,
+        store: &Store,
+        keys: Keys,
+        mut checked: Checked,
+        local: BTreeMap<String, SyncRecord>,
+        leftover: &BTreeSet<String>,
+    ) -> Result<Wrote> {
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let previous = self.read_index(&keys)?.recipients_hash;
         let changed = previous.is_some() && previous != recipients_hash;
@@ -1736,7 +1701,7 @@ impl Sync {
             0
         };
         if rotated > 0 {
-            checked = self.check(store, true, &leftover)?.require_clean()?;
+            checked = self.check(store, true, &BTreeSet::new())?.require_clean()?;
         }
         let mut idx = self.read_index(&keys)?;
         // A counter never goes back, even when the index was restored from an older backup
@@ -1837,7 +1802,9 @@ impl Sync {
                 }
             }
         }
-        pending.retain(|rel| !opaque_files.contains(rel));
+        pending.retain(|rel| {
+            !opaque_files.contains(rel) && (leftover.is_empty() || leftover.contains(rel))
+        });
         if self.git.is_repo() && pending.is_empty() && leftover.is_empty() {
             if let Some(current) = checked.current_snapshot.filter(|&current| {
                 idx.last_push
@@ -1855,8 +1822,10 @@ impl Sync {
                 return Ok(wrote);
             }
         }
-        if !pending.is_empty() {
-            self.write_journal(&keys, &pending)?;
+        if !pending.is_empty() && leftover.is_empty() {
+            self.begin_push(&keys, &checked, &pending, counter)?;
+            #[cfg(test)]
+            journal::fault::after("journal")?;
         }
         for r in &local {
             let reference = format!("{}:{}", r.project_id, r.record.id);
@@ -1885,19 +1854,25 @@ impl Sync {
             )?;
             fresh.insert(format!("records/{name}.age"), tag);
             idx.records.insert(name, keyed);
+            #[cfg(test)]
+            journal::fault::after("record")?;
             wrote.written += 1;
         }
         for name in gone {
             if !pending.contains(&record_rel(&name)) {
                 continue;
             }
-            let _ = std::fs::remove_file(self.dir("records").join(format!("{name}.age")));
+            self.remove_ciphertext(&record_rel(&name))?;
             idx.records.remove(&name);
+            #[cfg(test)]
+            journal::fault::after("remove")?;
             wrote.removed += 1;
         }
         for name in gone_tombs {
-            let _ = std::fs::remove_file(self.dir("tombstones").join(format!("{name}.age")));
+            self.remove_ciphertext(&tomb_rel(&name))?;
             idx.tombstones.remove(&name);
+            #[cfg(test)]
+            journal::fault::after("remove tombstone")?;
         }
         for t in tombstones {
             let name = opaque(&t.reference);
@@ -1914,6 +1889,8 @@ impl Sync {
             )?;
             fresh.insert(format!("tombstones/{name}.age"), tag);
             idx.tombstones.insert(name, t.deleted_at.clone());
+            #[cfg(test)]
+            journal::fault::after("tombstone")?;
         }
         // Each file names the push that wrote it: this one, or the earlier push whose
         // ciphertext it still is.
@@ -1954,6 +1931,8 @@ impl Sync {
                 .join(format!("{}.json", keys.machine_id)),
             &signed,
         )?;
+        #[cfg(test)]
+        journal::fault::after("manifest")?;
         idx.seen_manifests.insert(
             keys.machine_id.clone(),
             Seen {
@@ -1968,7 +1947,11 @@ impl Sync {
         });
         idx.recipients_hash = recipients_hash;
         self.write_index(&keys, &mut idx)?;
-        self.clear_journal();
+        #[cfg(test)]
+        journal::fault::after("index")?;
+        self.clear_journal()?;
+        #[cfg(test)]
+        journal::fault::after("clear")?;
         wrote.counter = counter;
         Ok(wrote)
     }
@@ -2076,12 +2059,18 @@ impl Sync {
             .filter(|f| *f != heartbeat)
             .collect();
         let commit = self.git.commit_paths(&own, &msg, &untrack);
+        #[cfg(test)]
+        journal::fault::after("commit")?;
         self.publish_heartbeat(store)?;
+        #[cfg(test)]
+        journal::fault::after("heartbeat")?;
         let beat = self.git.commit_paths(
             &[format!("peers/{}.json", keys.machine_id)],
             &format!("heartbeat: {}", keys.machine_id),
             &[],
         );
+        #[cfg(test)]
+        journal::fault::after("heartbeat commit")?;
         // The next round commits whatever a failed commit left (commit_leftovers), so a
         // failed commit is worth retrying rather than a reason to stop.
         staged.failed = if !commit.ok {
@@ -2263,16 +2252,7 @@ impl Sync {
         if regular_file(&self.index_path(), true, MAX_VAULT_BYTES)?.is_some() {
             self.finish_transition(&self.keys(store)?)?;
         }
-        // A push that stopped between its first file and its manifest left files no manifest
-        // signs. Finishing it here, before anything verifies the repository, keeps a crash
-        // from reading as tampering.
-        if self.journal_path().exists()
-            && self
-                .keys(store)
-                .is_ok_and(|keys| !self.read_journal(&keys).is_empty())
-        {
-            self.push_local(store)?;
-        }
+        self.recover_push(store)?;
         if !self.git.is_repo() {
             return Ok(());
         }
@@ -2396,6 +2376,7 @@ impl Sync {
     /// accept-conflicts command and guided review.
     fn prepare_merge(&self, store: &mut Store) -> Result<Merge> {
         self.ensure_dirs()?;
+        self.recover_push(store)?;
         let checked = self.check(store, true, &BTreeSet::new());
         self.flush_control_audit(store)?;
         self.compare(store, checked?)
@@ -3237,7 +3218,7 @@ mod tests {
         assert_eq!(changed.len(), 2);
         std::fs::write(&manifest, &before_manifest).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(sa.index_path(), &before_index).unwrap_or_else(|e| panic!("{e}"));
-        sa.write_journal(&keys, &changed)
+        sa.write_journal(&keys, &changed, None)
             .unwrap_or_else(|e| panic!("{e}"));
 
         // Nothing but the push that finishes it accepts the unsigned files.
@@ -3278,16 +3259,16 @@ mod tests {
         std::fs::write(sa.dir("records").join(&kept), b"tampered")
             .unwrap_or_else(|e| panic!("{e}"));
         let other: BTreeSet<String> = [format!("records/{}.age", "0".repeat(64))].into();
-        sa.write_journal(&keys, &other)
+        sa.write_journal(&keys, &other, None)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(sa.push_local(&a).is_err());
-        sa.write_journal(&keys, &named)
+        sa.write_journal(&keys, &named, None)
             .unwrap_or_else(|e| panic!("{e}"));
         let forged = std::fs::read_to_string(sa.journal_path())
             .unwrap_or_default()
             .replace(&kept, &"1".repeat(64));
         std::fs::write(sa.journal_path(), forged).unwrap_or_else(|e| panic!("{e}"));
-        assert!(sa.read_journal(&keys).is_empty());
+        assert!(sa.read_journal(&keys).is_none());
         assert!(sa.push_local(&a).is_err());
     }
 

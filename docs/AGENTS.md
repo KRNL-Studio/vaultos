@@ -334,6 +334,9 @@ by default. Idle devices refresh their signed heartbeat every 15 minutes.
 A pull prompted by a hint cannot clear an undelivered push warning.
 If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
+After an [interrupted push](SYNC.md#an-interrupted-push), keep the private
+sync files and checkout together. The human can reopen conflict review
+to resume recovery and decide any concurrent edits.
 An agent token cannot initiate a round or change sync settings.
 
 ### Review agent changes

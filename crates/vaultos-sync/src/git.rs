@@ -179,6 +179,16 @@ fn check_staging_checkout(path: &Path) -> Result<(), String> {
 /// file or folder name, never a pattern: without `--literal-pathspecs` a stray file named
 /// `records/*` would match every record.
 fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) -> Out {
+    run_capture(repo, args, timeout, env, None)
+}
+
+fn run_capture(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(String, String)],
+    binary: Option<&mut Vec<u8>>,
+) -> Out {
     let mut cmd = Command::new("git");
     cmd.args([
         "--literal-pathspecs",
@@ -254,7 +264,14 @@ fn run(repo: &Path, args: &[&str], timeout: Duration, env: &[(String, String)]) 
             Err(_) => break,
         }
     }
-    let stdout = String::from_utf8_lossy(&stdout).trim_end().to_owned();
+    // Encrypted blobs are binary. Never trim them, convert them to UTF-8
+    // or include their contents in diagnostic messages.
+    let stdout = if let Some(bytes) = binary {
+        *bytes = stdout;
+        String::new()
+    } else {
+        String::from_utf8_lossy(&stdout).trim_end().to_owned()
+    };
     let stderr = String::from_utf8_lossy(&stderr).into_owned();
     match status {
         Some(s) if s.success() => Out {
@@ -561,13 +578,27 @@ impl GitRepo {
         let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
             return Err("no branch or remote".into());
         };
-        let remote_ref = format!("{remote}/{branch}");
-        let ls = self.git(&["ls-tree", &remote_ref, "--", rel]);
+        self.committed_file(&format!("{remote}/{branch}"), rel, max_bytes)
+    }
+
+    pub(super) fn committed_file(
+        &self,
+        at: &str,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let ls = self.git(&["ls-tree", at, "--", rel]);
         if !ls.ok || !(ls.out.starts_with("100644 blob ") || ls.out.starts_with("100755 blob ")) {
-            return Err(format!("Remote {rel} is missing or not a regular file"));
+            return Err(format!("Committed {rel} is missing or not a regular file"));
         }
-        let spec = format!("{remote_ref}:{rel}");
-        let size = self.git(&["cat-file", "-s", &spec]);
+        // Read the same object we checked even if the branch moves.
+        let object = ls
+            .out
+            .split_ascii_whitespace()
+            .nth(2)
+            .filter(|id| matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "Invalid Git object name".to_owned())?;
+        let size = self.git(&["cat-file", "-s", object]);
         if !size.ok {
             return Err(size.error);
         }
@@ -575,15 +606,25 @@ impl GitRepo {
             .out
             .trim()
             .parse()
-            .map_err(|_| "Invalid remote object size".to_owned())?;
+            .map_err(|_| "Invalid Git object size".to_owned())?;
         if bytes_len > max_bytes {
-            return Err(format!("Remote {rel} exceeds size limit"));
+            return Err(format!("Committed {rel} exceeds size limit"));
         }
-        let show = self.git(&["cat-file", "blob", &spec]);
+        let mut bytes = Vec::new();
+        let show = run_capture(
+            &self.dir,
+            &["cat-file", "blob", object],
+            LOCAL,
+            &[],
+            Some(&mut bytes),
+        );
         if !show.ok {
             return Err(show.error);
         }
-        Ok(show.out.into_bytes())
+        if bytes.len() != bytes_len {
+            return Err("Incomplete Git object".into());
+        }
+        Ok(bytes)
     }
 
     /// Unregister only the stale Git worktree entry whose `gitdir` points at

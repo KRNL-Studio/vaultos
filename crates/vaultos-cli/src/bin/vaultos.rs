@@ -12,6 +12,9 @@ mod connect;
 mod health;
 #[path = "vaultos/pair.rs"]
 mod pair;
+#[cfg(unix)]
+#[path = "vaultos/password.rs"]
+mod password;
 #[path = "vaultos/pending.rs"]
 mod pending;
 #[cfg(target_os = "linux")]
@@ -554,6 +557,9 @@ impl Drop for Open {
 }
 
 fn prompt(label: &str) -> Result<SecretString> {
+    #[cfg(unix)]
+    let _tty = password::hide_input()
+        .map_err(|_| Fail::new("cannot read the password from the terminal"))?;
     rpassword::prompt_password(label)
         .map(SecretString::new)
         .map_err(|_| Fail::new("cannot read the password from the terminal"))

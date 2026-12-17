@@ -2,6 +2,8 @@
 use super::*;
 use vaultos_core::model::HUMAN;
 
+mod interrupted;
+
 impl Peer {
     fn review(&mut self) -> ConflictReview {
         self.sync

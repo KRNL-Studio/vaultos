@@ -455,12 +455,28 @@ Investigate integrity failures or restore trusted copies.
 
 ## An interrupted push
 
-A normal push journals the names it is changing in `sync-push.journal`.
-The next push, pull or automatic round finishes these writes before trusting
-any of them. A bad journal MAC excuses nothing. For rotations, VaultOS stages
-encrypted bytes under `sync-rotation/` in the private data directory. An
-authenticated transition binds the old digests, replacement manifest, history
-and marker.
+Keep the vault, its private data directory and the checkout together. If a
+write failed because the disk filled up, free space first. Retry the command
+or open **Review conflicts**. Leave `sync-push.journal`, `sync-push/` and
+`sync-index.json` in place. Recovery can resume even if it stops again.
+
+Before changing files, a push records their names and the next signed
+counter in an authenticated journal. If the push stopped before signing,
+VaultOS restores the previous signed files from the current Git commit.
+For a folder without Git or changes awaiting a commit, it saves the
+previous encrypted files privately under `sync-push/`. It removes unfinished
+new files that had no signed predecessor. If the new signature is already
+in place, VaultOS keeps it and finishes updating the local index.
+
+Recovery leaves vault edits intact and checks the complete signed snapshot
+before comparing versions. If two devices edited the same item, [review
+the conflicts](#review-conflicts) before pushing. An invalid journal gives
+no permission to repair files. If verification fails, preserve the files
+and investigate the integrity error.
+
+For rotations, VaultOS stages encrypted bytes under `sync-rotation/` in
+the private data directory. An authenticated transition binds the old
+digests, replacement manifest, history and marker.
 
 VaultOS prepares device and project access changes in a private detached Git
 checkout under `sync-control-*/`, refusing symlinks or paths outside its own

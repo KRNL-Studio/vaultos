@@ -1,5 +1,6 @@
 //! The real CLI reads /dev/tty even when all three streams are redirected.
 //! Drain the master during exit too. A macOS session leader can block without it.
+use nix::sys::termios::{tcgetattr, LocalFlags};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -8,6 +9,21 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Terminal(File);
+
+fn echo_enabled(terminal: &File) -> bool {
+    tcgetattr(terminal)
+        .expect("read terminal settings")
+        .local_flags
+        .contains(LocalFlags::ECHO)
+}
+
+fn drain_pipe(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).expect("read CLI output");
+        bytes
+    })
+}
 
 impl Terminal {
     pub fn until(&mut self, prompt: &str) -> String {
@@ -74,7 +90,10 @@ pub fn interact(
             Ok(())
         });
     }
+    let original_echo = echo_enabled(&terminal);
     let mut child = command.spawn().expect("start CLI");
+    let stdout = drain_pipe(child.stdout.take().expect("stdout"));
+    let stderr = drain_pipe(child.stderr.take().expect("stderr"));
     child
         .stdin
         .take()
@@ -82,6 +101,11 @@ pub fn interact(
         .write_all(b"y\n")
         .expect("send unrelated input");
     tty.until("Master password: ");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while echo_enabled(&terminal) {
+        assert!(Instant::now() < deadline, "terminal echo stayed enabled");
+        std::thread::yield_now();
+    }
     tty.reply(password);
     review(&mut tty);
     let drain = std::thread::spawn(move || {
@@ -97,7 +121,21 @@ pub fn interact(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(
+        echo_enabled(&terminal),
+        original_echo,
+        "restore terminal echo"
+    );
     drop(terminal);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !drain.is_finished() || !stdout.is_finished() || !stderr.is_finished() {
+        assert!(Instant::now() < deadline, "CLI output stayed open");
+        std::thread::yield_now();
+    }
     drain.join().expect("drain terminal");
-    child.wait_with_output().expect("collect CLI output")
+    Output {
+        status: child.wait().expect("CLI status"),
+        stdout: stdout.join().expect("collect stdout"),
+        stderr: stderr.join().expect("collect stderr"),
+    }
 }
