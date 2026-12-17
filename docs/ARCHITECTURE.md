@@ -83,6 +83,24 @@ the old review.
 
 `service.rs` is `VaultOS --service`: the same program without Tauri, for the LaunchAgent or systemd unit. It waits while another process holds `owner.lock` or the `locked` block exists, reads the remembered password in a blocking task, runs the embedded server and unlocks it, and returns to waiting when the window asks it to stop (standing back 10 seconds so the window can claim the vault) or when the vault locks underneath it. Conditions a restart cannot fix exit 0.
 
+## Activity
+
+The unlocked main window's `renderer/activity.js` and the human
+`vaultos audit` command use the same paged reader in
+[`vaultos-sync/src/activity`](../crates/vaultos-sync/src/activity.rs).
+The CLI can use a running owner after password and Secret Key verification.
+The agent API and Quick Access have no activity command. Reading does not
+write the log, change sync state or contact the network.
+
+[`vaultos-core/src/activity.rs`](../crates/vaultos-core/src/activity.rs)
+defines the only event shape used for display and publication. For new actions
+use `Store::audit_event(action, actor, &Fields { … })` with a stable action
+code and metadata names only. Add a plain-language description there. Existing
+v4 readers still see a signed entry with a string detail. Unrecognized legacy
+details are omitted. The local chain stays complete. Publication and receipt
+are separate from record delivery and have their own [signed checkpoints and
+encrypted archive](audit/CRYPTO.md#owner-activity-receipts).
+
 ## Browser extension
 
 `extension/` is a Manifest V3 extension with no build step. `background.js`, the service worker, is the only part that talks to VaultOS: through `chrome.runtime.sendNativeMessage` (or a port while a pairing waits for the human) to `vaultos-browser`, which the browser starts with the extension's origin. It keeps the pairing key in the extension's IndexedDB, takes each page's address from the message sender, and accepts the popup's operations only from the popup and page operations only from content scripts. `content.js` runs in every frame of HTTPS and localhost pages: it shows the fill button and menu in a closed shadow root, types the chosen login with input events, and reports submitted logins for the save offer, which the worker keeps in session storage. `shared.js` holds its DOM-free helpers. The extension's ID is fixed by the public key in `manifest.json`, which the helper's manifest names as its only allowed origin. `safari/` holds the Safari app extension: `SafariWebExtensionHandler.swift` receives the extension's native messages and runs the bundled `vaultos-browser` with Safari's fixed origin, under the sandbox in `extension.entitlements`; `scripts/package-mac.mjs` builds it with `swiftc` into `Contents/PlugIns/VaultOS Safari.appex`, with the extension and a Safari manifest in its resources. In Safari `content.js` shows no in-page controls, since it cannot check they are uncovered. For passkeys, `passkeys.js` runs in the page's own world at document start, in top frames, and replaces `navigator.credentials.create` and `get` with calls that `content.js` relays to the service worker. The worker opens `passkey.html`, the extension's window, and after the human's choice asks the owner, whose `/browser/passkey*` routes ask for Touch ID when the site wants the human verified and call `vaultos-core`'s `webauthn` module (ES256 keys, "none" attestation, client data from the page's origin) and `store/passkeys.rs` (passkeys as fields of login items). `scripts/package-mac.mjs` leaves the passkey files out of Safari's copy.

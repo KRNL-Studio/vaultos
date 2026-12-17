@@ -219,6 +219,30 @@ desktop actions such as enrolling an agent, re-issuing a token or approving keys
 for Touch ID or the master password; only the human can answer. Touch ID guards the
 window, not agent tokens or the API.
 
+## Read activity as the human
+
+The human opens **Projects → Activity** or runs `vaultos audit`. This needs
+the master password and any Secret Key, even with a running owner. The agent
+CLI, Quick Access and MCP cannot read the log. Never request a raw log,
+password or Secret Key in chat. Earlier logs can include commands or errors.
+
+```sh
+vaultos audit --device Laptop --agent codex --project "Example App"
+vaultos audit --key STRIPE_KEY --action reveal --outcome success --json
+vaultos audit --since 2026-01-01 --until 2026-01-31
+vaultos audit --follow --limit 0
+vaultos audit --verify
+```
+
+An owner sees received activity across paired devices. A server sees its own.
+The sending device shares new activity with owners by default during normal
+sync. The human can pause with `vaultos audit --sharing off` and resume with
+`--sharing on`. Paused entries stay local. Use `--device local` for this
+machine. `--verify` checks all devices even when filtering and exits 2 for
+incomplete verification. Preserve a backup and compare the first affected
+sequence with the original device. A gap may reflect the bounded Git window,
+a pause or tampering. An activity warning alone does not stop secret sync.
+
 ## Troubleshooting
 
 | Symptom | Action |
@@ -252,8 +276,8 @@ vaultos backup /absolute/new/dated-backup-directory
 ```
 
 Use the correct `VAULTOS_DATA_DIR` when nondefault. This copies `vault.enc`, the
-audit log and the sync index (the memory of which sync manifests were seen); the
-sync keys are inside the vault. No tokens are copied. Choose a new directory for
+audit log, the sync index and the encrypted archive of received activity.
+The sync keys are inside the vault. No tokens are copied. Choose a new directory for
 each snapshot. Keep backups private and on encrypted storage; do not upload them
 to the public source repository.
 
@@ -267,7 +291,7 @@ do not put real passwords into chat, tool arguments, or shell pipelines.
 
 With an unlocked headless owner, the human can use `projects`, `project`,
 `keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
-`approve`, `deny`, `pending` and `job` without stopping service.
+`approve`, `deny`, `pending`, `audit` and `job` without stopping service.
 Each command requires the master password and any Secret Key, which only the
 human supplies. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating

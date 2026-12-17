@@ -119,6 +119,43 @@ entry's JSON without `sig`. The 32-byte signing seed is random and sealed in the
 checked without unlocking. The vault metadata keeps the last entry's sequence and hash, so truncating the log or
 rewriting it without the seed is detected when the vault is unlocked. Entries hold no values.
 
+### Owner activity receipts
+
+The optional format 4 sync stream uses separate files in `audit/`. Its absence
+does not invalidate the record manifests. The publisher checks the local chain
+and selects only typed names, actions, actors, outcomes, sequence numbers and
+timestamps. It never forwards an original line or its free-form detail.
+
+* A batch in sequence order has `group` (device-history root), `device`,
+  `vault`, `previous`, `last` and `events`. The two endpoints are
+  `{seq,hash}` checkpoints on the original signed log. The audit key signs
+  `vaultos/v4/audit-projection/1` followed by NUL and the compact JSON in
+  Rust struct order. The signature authenticates the selection of fields.
+  Recipients cannot reconstruct or verify the withheld raw lines.
+* Serialize `{batch,signature}`, pad with spaces to a 256-byte boundary
+  and encrypt with age to the X25519 keys of the owners in the verified
+  membership history. No adaptive compression combines attacker-controlled
+  names and private metadata. Sizes still leak approximate lengths. Store at
+  `audit/DEVICE-FIRST.age` with the first sequence as 16 lowercase hex digits.
+* `audit/DEVICE.json` contains `{head,signature}`. The pinned sync Ed25519
+  key signs `vaultos/v4/sync-audit-head/1` followed by NUL and canonical JSON
+  of `head`. This binds the group, device, vault, audit public key, original
+  checkpoint, revision, publication time, sharing setting, latest checkpoint
+  and ordered parts. Each part names its first and last sequence, SHA-256
+  ciphertext digest and the device-history prefix naming its audience.
+  A receiver checks the sync signature against the signed device history,
+  then checks the enclosed audit signature, sequence and links. It compares
+  overlaps and the latest checkpoint with its private receipts. A full window
+  may drop only an old prefix. A missing range stays visible as a gap.
+* The owner keeps original ciphertext under `activity-segments/SHA256.age`.
+  `activity-state.enc` seals the certified heads, ranges, digests and
+  verification status with the normal raw XChaCha20-Poly1305 box, using the
+  group root as associated data and the sync index key derivation with
+  purpose `activity`. A publisher also pins its own checkpoint here.
+  Rollback detection assumes an intact local archive. It cannot establish
+  a tail the receiver never observed or tell whether a compromised writer
+  truthfully recorded a new event.
+
 ## Tokens and local keys
 
 | What | Form | Stored as |

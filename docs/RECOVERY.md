@@ -16,7 +16,9 @@ headless unit for this vault.
 vaultos backup /absolute/new/dated-backup-directory
 ```
 
-This copies `vault.enc`, the signed audit log (`audit-v4.log`) and the sync index, never tokens or other credentials. Choose a new dated directory for each snapshot. Restoring needs the master password and, if the vault has one, its Secret Key: keep both, separately from the backup. The Emergency Kit (Settings → Secret Key → Save Emergency Kit, or `vaultos secret-key kit FILE`) is a printable page with the key. Do not send backups in bug reports or commit them to the public source repository.
+This copies `vault.enc`, the signed audit log (`audit-v4.log`), the sync index, and any encrypted activity receipts (`activity-state.enc`) and segments (`activity-segments/`). It excludes tokens and machine credentials. Keep the receipts and segments together. The current Git tree alone cannot restore a removed device's history or a range that has expired. Restoring old receipts also rolls back what the owner can detect. Check [Activity](SYNC.md#activity-across-devices) after reconnecting the verified checkout.
+
+Choose a new dated directory for each snapshot. Keep the master password and any Secret Key separately from the backup. The Emergency Kit (Settings → Secret Key → Save Emergency Kit, or `vaultos secret-key kit FILE`) is a printable page with the key. Do not send backups in bug reports or commit them to the public source repository.
 
 A pull that changes the vault, and the upgrade from an 0.2 vault, keep their own copies of `vault.enc` in `backups/` inside the data directory. Only the newest 20 pull copies, plus any from the last 30 days, are kept, so they do not replace your own dated backups. Other files you place in `backups/` are never deleted.
 
