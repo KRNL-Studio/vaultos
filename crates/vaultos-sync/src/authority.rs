@@ -202,6 +202,45 @@ impl Authority {
         }
     }
 
+    /// Resolve an audience against a verified prefix of the device history.
+    /// An owner added later cannot open segments sealed before admission.
+    pub(super) fn owner_at(&self, id: &str, head: &str) -> Option<bool> {
+        let end = *self.positions.get(head)?;
+        let role =
+            self.history.0[..=end]
+                .iter()
+                .rev()
+                .find_map(|signed| match &signed.record.change {
+                    Change::Start { devices, .. } => {
+                        devices.iter().find(|d| d.id == id).map(|d| d.role)
+                    }
+                    Change::Pair { device } if device.id == id => Some(device.role),
+                    Change::Role { id: target, role } if target == id => Some(*role),
+                    Change::Remove { id: target, .. } if target == id => Some(Role::AgentServer),
+                    _ => None,
+                });
+        Some(role == Some(Role::Owner))
+    }
+
+    /// Historical signing identities for already archived activity. Removed
+    /// devices are never recipients or sources of new traffic.
+    pub(super) fn audit_devices(&self) -> BTreeMap<String, Device> {
+        let mut all = self.devices.clone();
+        for signed in &self.history.0 {
+            let devices = match &signed.record.change {
+                Change::Start { devices, .. } => devices.as_slice(),
+                Change::Pair { device } => std::slice::from_ref(device),
+                _ => continue,
+            };
+            for device in devices {
+                if self.removed.contains_key(&device.id) {
+                    all.insert(device.id.clone(), device.clone());
+                }
+            }
+        }
+        all
+    }
+
     pub fn trusted(&self) -> Map<String, Value> {
         self.devices
             .iter()

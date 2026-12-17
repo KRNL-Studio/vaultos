@@ -4,6 +4,7 @@
 //! Only the originating writer can authorize a new ciphertext. See `scope` for the
 //! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
+pub mod activity;
 mod authority;
 mod control;
 mod git;
@@ -303,6 +304,7 @@ struct Keys {
     // The group and the exact state verified at admission live inside the vault.
     group: Option<String>,
     anchor: Option<String>,
+    activity_start: Option<vaultos_core::format::AuditHead>,
 }
 
 impl std::fmt::Debug for Keys {
@@ -322,6 +324,7 @@ impl Keys {
             seed: Key32::from_bytes(random_array()),
             group: None,
             anchor: None,
+            activity_start: None,
         }
     }
 
@@ -344,6 +347,9 @@ impl Keys {
             seed,
             group: v.get("group").and_then(Value::as_str).map(str::to_owned),
             anchor: v.get("anchor").and_then(Value::as_str).map(str::to_owned),
+            activity_start: v
+                .get("activityStart")
+                .and_then(|a| serde_json::from_value(a.clone()).ok()),
         })
     }
 
@@ -356,6 +362,7 @@ impl Keys {
             "signingSeed": b64(self.seed.expose()),
             "group": self.group,
             "anchor": self.anchor,
+            "activityStart": self.activity_start,
         }))
     }
 
@@ -789,6 +796,7 @@ pub struct Plan {
     pub pending_rotation: usize,
     pub unreadable: Vec<Value>,
     pub deleted_projects: Vec<(String, String)>,
+    pub activity_warnings: Vec<vaultos_core::activity::Problem>,
 }
 
 impl Plan {
@@ -807,6 +815,7 @@ impl Plan {
             "deleted": self.deleted.len(),
             "conflicts": self.conflicts,
             "pendingRotation": self.pending_rotation,
+            "activityWarnings": self.activity_warnings,
         })
     }
 
@@ -838,6 +847,8 @@ pub struct Wrote {
     pub removed: usize,
     pub counter: u64,
     pub reencrypted_for_new_recipients: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_warning: Option<String>,
 }
 
 /// A push written and committed locally, ready to deliver.
@@ -1883,6 +1894,9 @@ impl Sync {
         self.write_index(&keys, &mut idx)?;
         self.clear_journal();
         wrote.counter = counter;
+        if !self.git.is_repo() {
+            self.local_activity(store, &keys, &mut wrote);
+        }
         Ok(wrote)
     }
 
@@ -1892,7 +1906,11 @@ impl Sync {
     fn changes(&self) -> Option<Changes> {
         let changed = self.git.changed_paths().ok()?;
         let tracked = self.git.tracked_paths(&["."]).ok()?;
-        let alone = |f: &str| !git_control(f) && (in_sync_dir(f) || !tracked.contains(f));
+        // Optional audit paths are committed only by activity_heartbeat
+        // after building a signed batch. Never sweep in existing changes.
+        let alone = |f: &str| {
+            !git_control(f) && (in_sync_dir(f) || f.starts_with("audit/") || !tracked.contains(f))
+        };
         Some(Changes {
             own: changed.iter().filter(|f| sync_file(f)).cloned().collect(),
             stray: changed.iter().filter(|f| stray(f)).cloned().collect(),
@@ -1920,7 +1938,26 @@ impl Sync {
         self.commit_push(store, message, wrote)
     }
 
+    /// A timer round flushes only alongside a refreshed heartbeat.
+    pub fn stage_poll(&self, store: &Store, message: Option<&str>) -> Result<Staged> {
+        if let Some(staged) = self.prepare_control(store, message)? {
+            return Ok(staged);
+        }
+        let wrote = self.push_local(store)?;
+        self.commit_round(store, message, wrote, false)
+    }
+
     fn commit_push(&self, store: &Store, message: Option<&str>, wrote: Wrote) -> Result<Staged> {
+        self.commit_round(store, message, wrote, true)
+    }
+
+    fn commit_round(
+        &self,
+        store: &Store,
+        message: Option<&str>,
+        wrote: Wrote,
+        manual: bool,
+    ) -> Result<Staged> {
         let keys = self.keys(store)?;
         let mut staged = Staged {
             fingerprint: store.content_fingerprint()?,
@@ -1989,11 +2026,12 @@ impl Sync {
             .filter(|f| *f != heartbeat)
             .collect();
         let commit = self.git.commit_paths(&own, &msg, &untrack);
-        self.publish_heartbeat(store)?;
-        let beat = self.git.commit_paths(
-            &[format!("peers/{}.json", keys.machine_id)],
-            &format!("heartbeat: {}", keys.machine_id),
-            &[],
+        let refreshed = self.refresh_heartbeat(store)?;
+        let beat = self.activity_heartbeat(
+            store,
+            &keys,
+            commit.ok && (refreshed || manual),
+            &mut staged.wrote,
         );
         // The next round commits whatever a failed commit left (commit_leftovers), so a
         // failed commit is worth retrying rather than a reason to stop.
@@ -2422,6 +2460,10 @@ impl Sync {
             plan.deleted_projects = doomed;
             return Ok(plan);
         }
+        // Optional receipt failures never veto or change a secret merge.
+        if let Some(auth) = &checked.authority {
+            plan.activity_warnings = self.receive_activity(&keys, auth);
+        }
         if plan.added.is_empty()
             && plan.updated.is_empty()
             && plan.deleted.is_empty()
@@ -2554,6 +2596,10 @@ impl Sync {
 
     /// Refresh the signed report on a material change or after 15 minutes.
     pub fn publish_heartbeat(&self, store: &Store) -> Result<()> {
+        self.refresh_heartbeat(store).map(|_| ())
+    }
+
+    fn refresh_heartbeat(&self, store: &Store) -> Result<bool> {
         self.ensure_dirs()?;
         let keys = self.keys(store)?;
         let idx = self.read_index(&keys)?;
@@ -2588,12 +2634,13 @@ impl Sync {
                     str_of(&previous, "signature"),
                 )
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         beat["at"] = json!(now_iso());
         let signed = json!({ "beat": beat, "signature": keys.sign(HEARTBEAT_CONTEXT, &beat) });
-        write_json(&path, &signed)
+        write_json(&path, &signed)?;
+        Ok(true)
     }
 
     /// The other devices' heartbeats, verified against their trusted keys.

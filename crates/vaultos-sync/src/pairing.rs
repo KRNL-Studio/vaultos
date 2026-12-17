@@ -66,6 +66,7 @@ impl Sync {
             return self.identity(store);
         }
         let mut keys = Keys::generate(label);
+        keys.activity_start = store.activity_head().ok();
         let auth = if fresh {
             let mut auth = Authority::default();
             auth.append(
