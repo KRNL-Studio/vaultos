@@ -1169,11 +1169,36 @@ fn conflict_cli_interactive_reveals_only_to_the_terminal_and_confirms_the_whole_
             .len(),
         2
     );
+    // A reveal also checks the pair. If a peer moved during review, the
+    // terminal must keep the first selection and ask about just the new pair.
+    let mut changed = "";
+    let refreshed = terminal::interact(a.command().args(["sync", "resolve"]), PASSWORD, |tty| {
+        tty.until(PROMPT);
+        tty.reply("l");
+        let next = tty.until(PROMPT);
+        changed = if next.contains("FIRST") {
+            "FIRST"
+        } else {
+            "SECOND"
+        };
+        b.put("Work", changed, "synthetic-refreshed");
+        b.push();
+        tty.reply("show remote");
+        let prompt = tty.until(PROMPT);
+        assert!(prompt.contains("Kept choices for 1 unchanged") && prompt.contains(changed));
+        assert!(!prompt.contains("synthetic-"));
+        tty.reply("b");
+        tty.until("[y/N] ");
+        tty.reply("no");
+    });
+    assert!(!refreshed.status.success());
+    assert!(!String::from_utf8_lossy(&refreshed.stdout).contains("synthetic-"));
     let confirmed = resolve(|tty| {
         tty.until(PROMPT);
         tty.reply("n");
         let summary = tty.until("[y/N] ");
         assert!(summary.contains("FIRST") && summary.contains("SECOND"));
+        assert!(summary.contains("Value different"));
         tty.reply("yes");
     });
     assert!(confirmed.status.success());
@@ -1181,7 +1206,12 @@ fn conflict_cli_interactive_reveals_only_to_the_terminal_and_confirms_the_whole_
     assert_eq!(saved["delivered"], true);
     b.pull();
     for key in ["FIRST", "SECOND"] {
-        a.read("Work", key, "synthetic-that");
-        b.read("Work", key, "synthetic-that");
+        let value = if key == changed {
+            "synthetic-refreshed"
+        } else {
+            "synthetic-that"
+        };
+        a.read("Work", key, value);
+        b.read("Work", key, value);
     }
 }

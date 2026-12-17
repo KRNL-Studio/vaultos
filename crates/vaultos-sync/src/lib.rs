@@ -2147,6 +2147,11 @@ impl Sync {
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
     pub fn push_remote(&self, store: &mut Store, message: Option<&str>) -> Result<Value> {
         let _held = self.try_hold()?;
+        self.push_and_audit(store, message)
+    }
+
+    /// Also used after a guided merge, which already holds the sync lock.
+    fn push_and_audit(&self, store: &mut Store, message: Option<&str>) -> Result<Value> {
         let mut result = self.push_remote_locked(store, message);
         self.flush_control_audit(store)?;
         if let Ok(out) = &mut result {
@@ -2336,7 +2341,7 @@ impl Sync {
 
     /// The verified three-way comparison shared by automatic pulls, the old
     /// accept-conflicts command and guided review.
-    fn prepare_merge(&self, store: &Store) -> Result<Merge> {
+    fn prepare_merge(&self, store: &mut Store) -> Result<Merge> {
         self.ensure_dirs()?;
         let checked = self.check(store, true, &BTreeSet::new());
         self.flush_control_audit(store)?;

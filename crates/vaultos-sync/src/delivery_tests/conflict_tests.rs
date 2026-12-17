@@ -553,3 +553,88 @@ fn repeated_pulls_retain_the_base_for_a_later_remote_delete() {
     b.pull();
     b.check_value("KEY", "local");
 }
+
+#[test]
+fn choices_cannot_deliver_a_separate_pending_access_change() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "KEY", "initial");
+    owner.push();
+    peer.pull();
+    tests::set(&mut owner.store, "KEY", "local");
+    tests::set(&mut peer.store, "KEY", "remote");
+    peer.push();
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    assert_eq!(owner.review().conflicts.len(), 1);
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage device approval");
+    let before = owner.review();
+    let choices = select(&before, |_| Choice::Both);
+    let saves = owner.store.change_count();
+    let head = owner.sync.git.remote_head();
+    let refused = owner
+        .sync
+        .resolve_conflicts(&mut owner.store, &before.digest, &choices)
+        .expect_err("do not publish access changes");
+    assert_eq!(refused.code, "CONTROL_PENDING");
+    assert_eq!(owner.store.change_count(), saves);
+    assert_eq!(owner.sync.git.remote_head(), head);
+    assert!(owner.index().control_pending());
+    owner.sync.cancel_control(&mut owner.store).expect("cancel");
+    let review = owner.review();
+    owner.settle(&review, &choices);
+    peer.pull();
+    peer.check_value("KEY_COPY", "remote");
+    assert!(!peer
+        .sync
+        .read_history()
+        .expect("authority")
+        .devices
+        .contains_key(&joining.id));
+}
+
+#[test]
+fn delivery_failure_is_a_saved_decision_and_retry_does_not_duplicate_copies() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut a, mut b) = pair(root.path());
+    tests::set(&mut a.store, "KEY", "initial");
+    a.push();
+    b.pull();
+    tests::set(&mut a.store, "KEY", "local");
+    tests::set(&mut b.store, "KEY", "remote");
+    b.push();
+    let before = a.review();
+    let choices = select(&before, |_| Choice::Both);
+    let saves = a.store.change_count();
+    a.git(&["config", "remote.origin.receivepack", "false"]);
+    let out = a
+        .sync
+        .resolve_conflicts(&mut a.store, &before.digest, &choices)
+        .expect("save");
+    assert!(matches!(
+        out,
+        Resolution::Saved {
+            delivered: false,
+            warning: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(a.store.change_count(), saves + 1);
+    a.check_value("KEY_COPY", "remote");
+    a.git(&["config", "--unset", "remote.origin.receivepack"]);
+    a.restart();
+    let again = a
+        .sync
+        .resolve_conflicts(&mut a.store, &before.digest, &choices)
+        .expect("refresh");
+    assert!(matches!(again, Resolution::Changed { .. }));
+    assert_eq!(a.store.change_count(), saves + 1);
+    a.push();
+    b.pull();
+    b.check_value("KEY", "local");
+    b.check_value("KEY_COPY", "remote");
+    assert_eq!(b.store.list_items("Example").expect("items").len(), 2);
+}

@@ -4,7 +4,9 @@ use super::{emit, say, Fail, Result, Store};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use vaultos_sync::{Choice, Conflict, ConflictChoice, ConflictSide, Resolution, Side, Sync};
+use vaultos_sync::{
+    Choice, Conflict, ConflictChoice, ConflictReview, ConflictSide, Resolution, Side, Sync,
+};
 
 #[derive(Debug, clap::Args)]
 pub(super) struct Resolve {
@@ -114,6 +116,20 @@ fn ask(tty: &mut File, prompt: &str) -> Result<String> {
     Ok(answer.trim().to_ascii_lowercase())
 }
 
+fn retain_choices(
+    tty: &mut File,
+    review: &ConflictReview,
+    chosen: &mut BTreeMap<String, Choice>,
+) -> Result<()> {
+    chosen.retain(|id, _| review.conflicts.iter().any(|c| c.id == *id));
+    writeln!(
+        tty,
+        "The vault or remote changed. Nothing was saved. Kept choices for {} unchanged item(s).",
+        chosen.len()
+    )
+    .map_err(terminal_error)
+}
+
 pub(super) fn resolve(
     sync: &Sync,
     store: &mut Store,
@@ -136,7 +152,7 @@ pub(super) fn resolve(
             Fail::new("Open a terminal, or supply --digest and --choice for every conflict.")
         })?;
     let mut chosen = BTreeMap::new();
-    loop {
+    'review: loop {
         if review.conflicts.is_empty() {
             return say("No conflicts to review.");
         }
@@ -152,13 +168,32 @@ pub(super) fn resolve(
                     "b" | "both" => break Choice::Both,
                     "n" | "newer" => {
                         for item in &review.conflicts {
+                            if c.id != item.id && !chosen.contains_key(&item.id) {
+                                writeln!(tty, "\n{}", summary(item)).map_err(terminal_error)?;
+                            }
                             chosen.insert(item.id.clone(), item.newer);
                         }
                         break 'items;
                     }
                     action @ ("show local" | "show remote") => {
-                        let side = if action == "show local" { Side::Local } else { Side::Remote };
-                        let values = sync.reveal_conflict(store, &c.id, side)?;
+                        let (side, version) = if action == "show local" {
+                            (Side::Local, &c.local)
+                        } else {
+                            (Side::Remote, &c.remote)
+                        };
+                        if version.state == "deleted" {
+                            writeln!(tty, "A permanent deletion has no value to show.").map_err(terminal_error)?;
+                            continue;
+                        }
+                        let values = match sync.reveal_conflict(store, &c.id, side) {
+                            Ok(values) => values,
+                            Err(e) if e.code == "REVIEW_CHANGED" => {
+                                review = sync.conflicts(store)?;
+                                retain_choices(&mut tty, &review, &mut chosen)?;
+                                continue 'review;
+                            }
+                            Err(e) => return Err(e.into()),
+                        };
                         serde_json::to_writer(&mut tty, &*values.open()).map_err(|_| Fail::new("Cannot show this value"))?;
                         writeln!(tty).map_err(terminal_error)?;
                     }
@@ -196,8 +231,7 @@ pub(super) fn resolve(
         match sync.resolve_conflicts(store, &review.digest, &choices)? {
             Resolution::Changed { review: next } => {
                 review = next;
-                chosen.retain(|id, _| review.conflicts.iter().any(|c| c.id == *id));
-                writeln!(tty, "The vault or remote changed. Nothing was saved. Kept choices for {} unchanged item(s).",chosen.len()).map_err(terminal_error)?;
+                retain_choices(&mut tty, &review, &mut chosen)?;
             }
             done => return finish(&done),
         }

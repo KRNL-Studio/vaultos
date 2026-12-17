@@ -115,6 +115,10 @@ fn differences(a: Option<&Record>, b: Option<&Record>) -> Vec<&'static str> {
         ("Trash", a.trashed_at != b.trashed_at),
         ("Custom fields", a.fields != b.fields),
         ("Attachments", a.attachments != b.attachments),
+        (
+            "Last value change",
+            a.secret_changed_at != b.secret_changed_at,
+        ),
         ("Created", a.created_at != b.created_at),
         ("Edited", a.updated_at != b.updated_at),
     ]
@@ -564,6 +568,15 @@ impl Sync {
         if digest != review.digest {
             return Ok(Resolution::Changed { review });
         }
+        // A pending access proposal has its own signed checkout. Its delivery
+        // would not publish the records below, and choosing a version must
+        // never double as confirmation of a change to the device list.
+        if self.read_index(&merge.keys)?.transition.is_some() {
+            return Err(SyncError::new(
+                "CONTROL_PENDING",
+                "Finish or cancel the previous access change before saving conflict choices.",
+            ));
+        }
         let recovery = merge.resolve(&review, choices)?;
         if !confirmed() {
             return Err(SyncError::locked());
@@ -585,17 +598,14 @@ impl Sync {
             }
             return Err(error);
         }
-        let (delivered, warning) = match self.stage_push(store, None) {
-            Ok(staged) => {
-                let out = self.deliver(&staged);
-                (
-                    out["delivered"] == true,
-                    out["error"]
-                        .as_str()
-                        .or_else(|| out["warning"].as_str())
-                        .map(str::to_owned),
-                )
-            }
+        let (delivered, warning) = match self.push_and_audit(store, None) {
+            Ok(out) => (
+                out["delivered"] == true,
+                out["error"]
+                    .as_str()
+                    .or_else(|| out["warning"].as_str())
+                    .map(str::to_owned),
+            ),
             Err(e) => (false, Some(e.message)),
         };
         Ok(Resolution::Saved {

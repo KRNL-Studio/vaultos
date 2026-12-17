@@ -315,6 +315,9 @@ Confirmation fetches again and checks the vault, both versions, the proposed
 names, device membership and project permissions. A changed review saves
 nothing. The desktop and terminal keep selections for unchanged comparisons.
 Review the changed ones, then confirm the full set again.
+If a device or project access change is waiting, finish it with
+`vaultos sync push` or cancel it with `vaultos sync cancel` first.
+Saving conflict choices cannot approve an access change.
 
 A confirmed merge saves once, including ordinary incoming changes, then
 uses the normal signed push. Look for `delivered: true`. If delivery fails

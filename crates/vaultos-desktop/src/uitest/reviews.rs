@@ -19,7 +19,7 @@ fn set(s: &mut Store, project: &str, key: &str, text: &str, actor: &str) -> Resu
     Ok(())
 }
 
-fn push(sync: &Sync, store: &Store) -> Result<()> {
+fn push(sync: &Sync, store: &mut Store) -> Result<()> {
     if sync.push_remote(store, None)?["delivered"] != true {
         return Err(SyncError::new(
             "TEST",
@@ -46,7 +46,7 @@ fn prepare(root: &Path, store: &mut Store, action: &str) -> Result<()> {
     if action == "changeRemote" {
         peer.unlock(&peer_password, None)?;
         set(&mut peer, "Tools", "SECOND", "synthetic-latest", HUMAN)?;
-        return push(&peer_sync, &peer);
+        return push(&peer_sync, &mut peer);
     }
     if action == "changePending" {
         let rows = store.pending_reviews()?;
@@ -71,7 +71,7 @@ fn prepare(root: &Path, store: &mut Store, action: &str) -> Result<()> {
     peer.create(&peer_password, None, KdfParams::FLOOR)?;
     let joined = peer_sync.setup(&mut peer, remote.to_str().unwrap_or_default(), "Office")?;
     admit(&peer_sync, &mut peer, &identity)?;
-    push(&peer_sync, &peer)?;
+    push(&peer_sync, &mut peer)?;
     owner.pull_remote(store, false)?;
     admit(&owner, store, &joined["identity"])?;
     push(&owner, store)?;
@@ -80,7 +80,7 @@ fn prepare(root: &Path, store: &mut Store, action: &str) -> Result<()> {
         set(store, "Tools", key, "synthetic-here", HUMAN)?;
         set(&mut peer, "Tools", key, "synthetic-away", HUMAN)?;
     }
-    push(&peer_sync, &peer)?;
+    push(&peer_sync, &mut peer)?;
     let projects = ["Tools".to_string(), "Work".to_string()];
     let agent = store.enrol_agent("Builder", None, &projects, &[], Wildcards::default())?;
     set(
