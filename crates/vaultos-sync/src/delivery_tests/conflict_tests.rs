@@ -90,6 +90,9 @@ fn three_devices_verify_one_signed_batch_with_rename_copies_and_history() {
     for key in ["LEFT", "RIGHT", "BOTH", "BOTH_COPY", "NAME", "META"] {
         tests::set(&mut a.store, key, "synthetic-base");
     }
+    a.store
+        .add_attachment("Example", "BOTH", "example.txt", b"fixture", HUMAN)
+        .expect("attachment bound to the original item");
     a.push();
     b.pull();
     c.pull();
@@ -135,6 +138,8 @@ fn three_devices_verify_one_signed_batch_with_rename_copies_and_history() {
             .expect("conflict")
     };
     assert_eq!(find("BOTH").both_name, "BOTH_COPY_3");
+    assert!(find("BOTH").copy_omits_attachments);
+    assert!(!find("NAME").copy_omits_attachments);
     assert_eq!(find("NAME").remote.key, "RENAMED");
     assert!(find("NAME").differences.contains(&"Name"));
     let meta = find("META");
@@ -182,6 +187,14 @@ fn three_devices_verify_one_signed_batch_with_rename_copies_and_history() {
         device.check_value("BOTH_COPY", "synthetic-base");
         device.check_value("BOTH_COPY_2", "synthetic-incoming");
         device.check_value("BOTH_COPY_3", "synthetic-there");
+        for (name, count) in [("BOTH", 1), ("BOTH_COPY_3", 0)] {
+            let item = device
+                .store
+                .find_item("Example", name)
+                .expect("lookup")
+                .expect("resolved item");
+            assert_eq!(item.attachments.len(), count);
+        }
         device.check_value("RENAMED", "synthetic-there");
         assert!(device
             .store

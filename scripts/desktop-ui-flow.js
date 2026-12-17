@@ -98,7 +98,13 @@
         press(await query("#confirm-password"), "Escape");
         assert((await window.vault.pending()).length === 2, "cancel saved nothing");
         await click("Approve 2");
-        await query("#confirm-password");
+        const invalid = await query("#confirm-password");
+        fill(invalid, "synthetic-invalid");
+        press(invalid, "Enter");
+        await text("Wrong password");
+        assert(invalid.value === "" && document.activeElement === invalid, "failed confirmation clears and refocuses the password");
+        assert((await window.vault.pending()).length === 2, "wrong password saved nothing");
+        await sleep(1100); // The normal password retry delay applies to reviews too.
         await ui("changePending");
         await confirmBatch();
         await text("Skipped Work / AGENT_B");
