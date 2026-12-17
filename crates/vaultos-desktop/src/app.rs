@@ -10,6 +10,8 @@
 //! still waiting (for its turn, for Touch ID, for another process to hand over the vault)
 //! cannot finish after a later Lock.
 
+mod remote;
+
 use crate::enclave::{self, Unsealed};
 use crate::keyring::{self, Keyring};
 use crate::platform::{self, Clipboard};
@@ -866,7 +868,7 @@ impl App {
     }
 
     /// Shows one Touch ID sheet at a time. `Err` when a Lock happened meanwhile.
-    async fn prompt(self: &Arc<Self>, reason: &str) -> Result<bool, String> {
+    async fn prompt(self: &Arc<Self>, reason: &str, reuse: bool) -> Result<bool, String> {
         if !platform::touch_id_available() {
             return Ok(false);
         }
@@ -875,7 +877,7 @@ impl App {
         if lock(&self.proof).epoch != epoch {
             return Err("Vault is locked".into());
         }
-        if self.fresh() {
+        if reuse && self.fresh() {
             return Ok(true);
         }
         self.prompting.fetch_add(1, Ordering::SeqCst);
@@ -1029,7 +1031,7 @@ impl App {
         if !enabled || self.fresh() {
             return Ok(());
         }
-        if self.prompt(reason).await? {
+        if self.prompt(reason, true).await? {
             return Ok(());
         }
         // An action that already carries the master password is confirmed by it.

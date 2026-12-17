@@ -428,3 +428,17 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .env-review .key-groups { max-height: 45vh; overflow: auto; }
 .env-review .mono { white-space: pre-wrap; margin: 4px 0 12px; }
 .env-review .row2 { flex-wrap: wrap; }
+
+/* The labels stay separate from any text supplied by a paired server. */
+.remote-request, .remote-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.remote-request { padding: 10px 0; border-top: 1px solid var(--divider); overflow-wrap: anywhere; }
+.remote-request bdi, .remote-origin strong, .remote-origin .mono, .remote-field bdi { display: block; }
+.remote-request .btn { flex: none; }
+.remote-modal .box { overflow: auto; max-height: 100%; overflow-wrap: anywhere; }
+.remote-modal .card-body { min-width: 0; }
+.remote-origin .mono { font-size: 11px; color: var(--soft); }
+.remote-details { margin: 0; max-height: 43vh; overflow: auto; }
+.remote-field { padding: 7px 0; border-top: 1px solid var(--divider); }
+.remote-field dt { color: var(--soft); font-size: 12px; }
+.remote-field dd { margin: 2px 0 0; white-space: pre-wrap; }
+.remote-actions .btn { flex: 1 0 auto; }

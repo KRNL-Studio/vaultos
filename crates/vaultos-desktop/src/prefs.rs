@@ -9,10 +9,11 @@ use vaultos_core::fs_safe::{atomic_write, read_regular};
 
 const FILE: &str = "desktop-prefs.json";
 pub const DEFAULT_SHORTCUT: &str = "Shift+CommandOrControl+Space";
-const BOOLEANS: [&str; 6] = [
+const BOOLEANS: [&str; 7] = [
     "menuBar",
     "launchAtLogin",
     "notifyApprovals",
+    "notifyRemoteApprovals",
     "notifyExpiry",
     "sshAgent",
     "checkUpdates",
@@ -58,6 +59,7 @@ pub struct Prefs {
     pub shortcut: String,
     pub launch_at_login: bool,
     pub notify_approvals: bool,
+    pub notify_remote_approvals: bool,
     pub notify_expiry: bool,
     /// Serve the vault's SSH keys to ssh and Git; off until the human turns it on.
     pub ssh_agent: bool,
@@ -74,6 +76,7 @@ impl Default for Prefs {
             shortcut: DEFAULT_SHORTCUT.into(),
             launch_at_login: false,
             notify_approvals: false,
+            notify_remote_approvals: true,
             notify_expiry: false,
             ssh_agent: false,
             check_updates: true,
@@ -88,6 +91,7 @@ impl Prefs {
             "shortcut": self.shortcut,
             "launchAtLogin": self.launch_at_login,
             "notifyApprovals": self.notify_approvals,
+            "notifyRemoteApprovals": self.notify_remote_approvals,
             "notifyExpiry": self.notify_expiry,
             "sshAgent": self.ssh_agent,
             "checkUpdates": self.check_updates,
@@ -100,6 +104,7 @@ impl Prefs {
             "menuBar" => self.menu_bar = v,
             "launchAtLogin" => self.launch_at_login = v,
             "notifyApprovals" => self.notify_approvals = v,
+            "notifyRemoteApprovals" => self.notify_remote_approvals = v,
             "sshAgent" => self.ssh_agent = v,
             "checkUpdates" => self.check_updates = v,
             _ => self.notify_expiry = v,

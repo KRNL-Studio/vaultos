@@ -141,3 +141,85 @@ test("closing the file picker or navigating away never commits an import", async
     assert.equal(actions.length, 0);
     assert.equal(context.modal, undefined);
 });
+
+const remoteSource = readFileSync(join(__dirname, "../renderer/remote-approvals.js"), "utf8");
+
+function remotePage() {
+    const { context, actions } = page({ remoteApprovals: async () => [] });
+    context.isUnlockedView = () => true;
+    context.document = { querySelector: () => null };
+    runInNewContext(remoteSource, context);
+    return { context, actions };
+}
+
+function remoteRequest(access = true) {
+    return {
+        id: "a".repeat(64), server: "b".repeat(16), device: "Build <host>",
+        access, expiresAt: Math.floor(Date.now() / 1000) + 600,
+        description: {
+            command: access ? "request-access" : "edit",
+            details: [
+                [ "agent", [ "<img src=x>" ] ],
+                [ "projects", [ "Demo" ] ],
+                access ? [ "scopes", [ "read", "inject" ] ] : [ "replaceKeys", [ "DEMO_KEY" ] ]
+            ]
+        }
+    };
+}
+
+test("the remote review renders untrusted text literally and signs only the chosen request", async () => {
+    for (const [index, choice] of [ "once", "hour", "until-revoked", "deny" ].entries()) {
+        const { context, actions } = remotePage();
+        const request = remoteRequest();
+        context.reviewRemote(request);
+        const { modal } = context;
+        assert.equal(modal.querySelector("bdi").textContent, '"Build <host>"');
+        const rows = modal.querySelector(".remote-details").children;
+        assert.equal(rows[0].querySelector("dd").children[0].textContent, '"<img src=x>"');
+        assert.ok(!modal.html.includes("<host>") && !rows[0].html.includes("<img"));
+        assert.equal(rows[2].querySelector("dd").children.length, 2);
+        const choices = modal.querySelector(".remote-actions").children;
+        assert.deepEqual(choices.map(button => button.textContent), [ "Once", "1 hour", "Until revoked" ]);
+        const selected = [...choices, modal.querySelectorAll("button")[1]][index];
+        await Promise.all([selected.onclick(), selected.onclick()]);
+        assert.deepEqual(actions, [[ "decideRemote", request.id, choice ]]);
+        assert.ok(context.closed);
+    }
+});
+
+test("a remote admin change is single-command only and closing the dialog signs nothing", async () => {
+    const { context, actions } = remotePage();
+    const target = element();
+    context.renderRemoteApprovals(target, [remoteRequest(false)]);
+    target.children[0].querySelector("button").onclick();
+    const modal = context.modal;
+    const choices = modal.querySelector(".remote-actions").children;
+    assert.deepEqual(choices.map(button => button.textContent), [ "Approve once" ]);
+    const row = modal.querySelector(".remote-details").children[2];
+    assert.equal(row.querySelector("dt").textContent, "Overwrite");
+    assert.equal(row.querySelector("dd").children[0].textContent, '"DEMO_KEY"');
+    context.escape();
+    assert.ok(context.closed);
+    assert.deepEqual(actions, []);
+});
+
+test("remote popups skip active editors, bad text and stale lists after a lock", async () => {
+    const { context, actions } = remotePage();
+    const target = element();
+    context.document.activeElement = { matches: () => true };
+    context.window.vault.remoteApprovals = async () => [remoteRequest()];
+    await context.refreshRemoteApprovals(true, target);
+    assert.equal(target.children.length, 1);
+    assert.equal(context.modal, undefined);
+    for (const bad of [ "fake\nchoice", "ab\u202ecd", "x".repeat(257) ]) {
+        const request = remoteRequest();
+        request.description.details[0][1][0] = bad;
+        assert.throws(() => context.reviewRemote(request), /invalid text/);
+    }
+    context.document.activeElement = null;
+    const inFlight = context.refreshRemoteApprovals(true, target);
+    context.isUnlockedView = () => false;
+    await inFlight;
+    assert.equal(context.modal, undefined);
+    assert.deepEqual(actions, []);
+});
