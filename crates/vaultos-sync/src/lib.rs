@@ -13,6 +13,7 @@ mod git;
 mod journal;
 pub mod nudge;
 mod pairing;
+mod project_values;
 mod scope;
 
 pub use authority::Role;
@@ -47,6 +48,10 @@ const APP: &str = "VaultOS-Preview";
 const MARKER: &str = "vaultos-sync.json";
 const MARKER_VERSION: u64 = 4;
 const FORMAT: u64 = 4;
+// A signed minor version, still using format 4's marker, authority, signature domain,
+// file bindings and counters. An unpatched client rejects this *before* a push, even if
+// all the extended records are opaque to it. The requirement follows future snapshots.
+const PROJECT_VALUES_VERSION: &str = "4.2";
 const DIRS: [&str; 6] = [
     "records",
     "tombstones",
@@ -463,6 +468,7 @@ impl Entry {
 /// it had accepted when it was made, and its files.
 #[derive(Debug)]
 struct Accepted {
+    project_values: bool,
     version: u64,
     authority: Option<String>,
     scopes: Scopes,
@@ -493,7 +499,12 @@ impl Accepted {
         let version = match m.get("syncVersion") {
             None => 2,
             Some(n) if n.as_u64() == Some(3) => 3,
-            Some(n) if n.as_u64() == Some(MARKER_VERSION) => MARKER_VERSION,
+            Some(n)
+                if n.as_u64() == Some(MARKER_VERSION)
+                    || matches!(n.as_str(), Some("4.1" | PROJECT_VALUES_VERSION)) =>
+            {
+                MARKER_VERSION
+            }
             _ => return Err("Unsupported sync manifest version"),
         };
         let legacy = version == 2;
@@ -509,6 +520,7 @@ impl Accepted {
             None
         };
         let mut a = Accepted {
+            project_values: m["syncVersion"].is_string(),
             version,
             authority,
             scopes: if legacy {
@@ -587,6 +599,7 @@ impl Accepted {
 struct Checked {
     batches: BTreeMap<String, approvals::Batch>,
     outbox: Vec<String>,
+    project_values: bool,
     authority: Option<Authority>,
     scopes: Scopes,
     frozen: BTreeMap<String, String>,
@@ -634,7 +647,7 @@ impl Checked {
         let mut frozen = self.frozen.clone();
         frozen.remove(&keys.machine_id);
         let mut manifest = json!({
-            "syncVersion": MARKER_VERSION,
+            "syncVersion": if self.project_values { json!(PROJECT_VALUES_VERSION) } else { json!(MARKER_VERSION) },
             "authority": self.authority.as_ref().map(Authority::head),
             "scopes": self.scopes,
             "frozen": frozen,
@@ -692,6 +705,8 @@ struct Index {
     control_audit: Vec<control::Outcome>,
     format: u64,
     records: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    value_bases: Option<vaultos_core::crypto::Sealed>,
     tombstones: BTreeMap<String, String>,
     last_push: Option<LastPush>,
     seen_manifests: BTreeMap<String, Seen>,
@@ -1687,6 +1702,7 @@ impl Sync {
                 .get(&keys.machine_id)
                 .map_or_else(Vec::new, |b| b.messages.clone()),
             batches,
+            project_values: accepted.iter().any(|a| a.project_values),
             authority,
             current_snapshot,
             problems,
@@ -1788,6 +1804,13 @@ impl Sync {
             .into_values()
             .filter(|r| allowed(&project_tag(&r.project_id)))
             .collect();
+        checked.project_values |= local.iter().any(|r| {
+            let record = &r.record;
+            record.environment_catalog.is_some()
+                || record.link.is_some()
+                || !record.shares.is_empty()
+                || !record.overrides.is_empty()
+        });
         let auth = checked
             .authority
             .as_ref()
@@ -2020,6 +2043,10 @@ impl Sync {
             at: pushed_at,
         });
         idx.recipients_hash = recipients_hash;
+        idx.remember_values(
+            &keys,
+            local.iter().map(|r| (&r.project_id, &r.hash, &r.record)),
+        )?;
         self.write_index(&keys, &mut idx)?;
         #[cfg(test)]
         journal::fault::after("index")?;
@@ -2554,7 +2581,9 @@ impl Sync {
             .map(|t| (t.reference.clone(), t.deleted_at.clone()))
             .collect();
         // What this device last knew the repository held, per record: the merge base.
-        let base = self.read_index(&keys)?.records;
+        let index = self.read_index(&keys)?;
+        let mut values = project_values::Merge::new(&keys, &index, &local, &remote)?;
+        let base = &index.records;
         let base_is =
             |reference: &str, hash: &str| base.get(&opaque(reference)) == Some(&keys.keyed(hash));
         let mut plan = Plan {
@@ -2625,6 +2654,9 @@ impl Sync {
                 continue;
             }
             let dispute = Dispute::edits(reference, lo, rp);
+            if values.concurrent(store, lo, rp, dispute.remote_wins, &mut plan)? {
+                continue;
+            }
             if dispute.remote_wins {
                 plan.updated.push(rp.clone());
             }
@@ -2653,6 +2685,7 @@ impl Sync {
                 plan.deleted.push(reference.clone());
             }
         }
+        values.reconcile(&local, &remote, &mut plan)?;
         // Two new IDs can occupy the same project/key. Only pair items
         // absent on the other side and without a shared base or deletion.
         // A rename or a concurrent edit of an existing ID is handled above.
@@ -2760,6 +2793,13 @@ impl Sync {
                 ),
             ));
         }
+        let mut excluded: Vec<_> = store
+            .list_projects()?
+            .into_iter()
+            .filter(|p| !checked.scopes.allows(&project_tag(&p.id), &keys.machine_id))
+            .map(|p| p.id)
+            .collect();
+        excluded.sort();
         // Optional receipt failures never veto or change a secret merge.
         if let Some(auth) = &checked.authority {
             plan.activity_warnings = self.receive_activity(&keys, auth);
@@ -2769,7 +2809,7 @@ impl Sync {
         } else {
             &[]
         };
-        if !plan.changes() {
+        if excluded == store.excluded_link_projects()? && !plan.changes() {
             self.mark_merged(store, &keys, &remote, &plan, resolved)?;
             return Ok(plan);
         }
@@ -2802,6 +2842,7 @@ impl Sync {
                 .keys()
                 .filter_map(|r| r.strip_prefix("project:").map(str::to_owned))
                 .collect(),
+            excluded_link_projects: Some(excluded),
         };
         plan.deleted_projects = match reviewed {
             Some(recovery) => store.apply_reviewed_sync(&changes, &recovery)?,
@@ -2828,18 +2869,23 @@ impl Sync {
         if idx.recipients_hash.is_none() {
             idx.recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         }
-        let merged: BTreeMap<String, String> = store
+        let merged: BTreeMap<_, _> = store
             .sync_records()?
             .into_iter()
-            .map(|r| (format!("{}:{}", r.project_id, r.record.id), r.hash))
+            .map(|r| {
+                (
+                    format!("{}:{}", r.project_id, r.record.id),
+                    (r.hash, r.record.rev),
+                )
+            })
             .collect();
         for (reference, rp) in remote {
-            let Some(hash) = merged.get(reference) else {
+            let Some((hash, rev)) = merged.get(reference) else {
                 continue;
             };
             let name = opaque(reference);
             let remote_hash = keys.keyed(&rp.hash);
-            if *hash == rp.hash {
+            if *hash == rp.hash || *rev > rp.record.rev {
                 idx.records.insert(name, remote_hash);
             } else if idx.records.get(&name) != Some(&remote_hash) {
                 idx.records.remove(&name);
@@ -2865,6 +2911,10 @@ impl Sync {
                     .insert(opaque(&d.reference), keys.keyed(&r.hash));
             }
         }
+        idx.remember_values(
+            keys,
+            remote.values().map(|r| (&r.project_id, &r.hash, &r.record)),
+        )?;
         self.write_index(keys, &mut idx)
     }
 

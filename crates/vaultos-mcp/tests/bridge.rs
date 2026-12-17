@@ -150,6 +150,32 @@ fn the_bridge_speaks_for_the_enrolled_agent() {
     store
         .set_agent_run_commands(&issued.id, &["/bin/sh  -c".to_owned()])
         .unwrap();
+    for name in ["dev", "prod", "staging"] {
+        store
+            .configure_environment("Example App", name, None, "human")
+            .expect("environment");
+    }
+    store
+        .set_item_in(
+            "Example App",
+            &Fields {
+                key: "HUMAN_KEY".into(),
+                value: Some(SecretString::new("synthetic-production")),
+                ..Default::default()
+            },
+            Some("prod"),
+            "human",
+        )
+        .expect("override");
+    store
+        .set_agent_environments(
+            &issued.id,
+            &vaultos_core::agents::EnvironmentChange {
+                project: "Example App".into(),
+                names: ["normal", "dev", "prod"].map(str::to_owned).to_vec(),
+            },
+        )
+        .expect("grant");
     store.lock();
     drop(store);
 
@@ -229,6 +255,45 @@ fn the_bridge_speaks_for_the_enrolled_agent() {
         std::fs::read_to_string(&target).unwrap(),
         "HUMAN_KEY='synthetic-human-value'\n"
     );
+
+    // The same tools select environments for reads and writes. A caller cannot request
+    // a new environment or repoint a link just by adding arguments.
+    let scoped = |name| json!({"project":"Example App", "environment":name});
+    assert!(mcp.tool("list_secrets", scoped("staging")).0);
+    assert_eq!(
+        mcp.ok("list_secrets", scoped("dev"))[0]["source"],
+        "fallback"
+    );
+    assert_eq!(
+        mcp.ok("list_secrets", scoped("prod"))[0]["source"],
+        "override"
+    );
+    assert!(
+        mcp.tool(
+            "set_secret",
+            json!({"project":"Example App", "key":"HUMAN_KEY","link":{}})
+        )
+        .0
+    );
+    let mut request = scoped("dev");
+    request["target_path"] = json!(target);
+    request["strict"] = json!(true);
+    assert!(mcp.tool("inject_secrets", request.clone()).0);
+    request["environment"] = json!("prod");
+    let saved = mcp.ok("inject_secrets", request);
+    assert_eq!(saved["origins"][0]["source"], "override");
+    assert!(std::fs::read_to_string(&target)
+        .expect("output")
+        .contains("synthetic-production"));
+    let ran = mcp.ok(
+        "run_with_secrets",
+        json!({
+            "project":"Example App", "environment":"prod", "cwd":work,
+            "command":["/bin/sh","-c",r#"printf '%s' "$HUMAN_KEY""#],
+        }),
+    );
+    assert_eq!(ran["origins"][0]["source"], "override");
+    assert!(ran["stdout"] == "<concealed by VaultOS>");
 
     // An allowed command gets the values; the agent sees them masked.
     let ran = mcp.ok(

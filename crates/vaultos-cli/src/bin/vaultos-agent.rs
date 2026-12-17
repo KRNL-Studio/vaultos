@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use vaultos_cli::project_values;
 use vaultos_cli::{
     emit, enroll_live, read_stdin, remote, unsaved_token, write_token, Enroll, Fail, JobCommand,
     Result,
@@ -15,6 +16,7 @@ use vaultos_cli::{
 use vaultos_client::run::{RunMode, JOB_DEFAULT_SECONDS, JOB_MAX_SECONDS, RUN_SECONDS};
 use vaultos_client::{enc, Client};
 use vaultos_core::admin::JobQuery;
+use vaultos_core::environments::Lookup;
 
 const TOKEN_HELP: &str = "Token: VAULTOS_AGENT_TOKEN, VAULTOS_AGENT_TOKEN_FILE (mode 0600), or \
 VAULTOS_AGENT=NAME for <data dir>/agents/NAME.token. VAULTOS_DATA_DIR selects a non-default \
@@ -30,6 +32,8 @@ data directory.";
 struct Cli {
     #[command(flatten)]
     remote: remote::Options,
+    #[command(flatten)]
+    values: project_values::Options,
     #[command(subcommand)]
     command: Command,
 }
@@ -177,14 +181,24 @@ struct RunArgs {
 }
 
 impl RunArgs {
-    fn submit(self, client: &Client, mode: RunMode, timeout_seconds: u64) -> Result<Value> {
-        let body = Map::from_iter([
+    fn submit(
+        self,
+        client: &Client,
+        mode: RunMode,
+        timeout_seconds: u64,
+        lookup: &Lookup,
+    ) -> Result<Value> {
+        let mut body = Map::from_iter([
             ("project".into(), json!(self.project)),
             ("command".into(), json!(self.command)),
             ("cwd".into(), json!(absolute(std::path::Path::new("."))?)),
             ("keys".into(), json!(self.keys.as_deref().map(split_keys))),
             ("timeout_seconds".into(), json!(timeout_seconds)),
         ]);
+        if let Some(name) = &lookup.environment {
+            body.insert("environment".into(), json!(name));
+            body.insert("strict".into(), json!(lookup.strict));
+        }
         Ok(client.run_command(mode, body)?)
     }
 }
@@ -206,7 +220,7 @@ fn split_keys(k: &str) -> Vec<String> {
         .collect()
 }
 
-fn run(command: Command, client: &Client, options: &remote::Options) -> Result<()> {
+fn run(command: Command, client: &Client, options: &remote::Options, values: project_values::Options) -> Result<()> {
     options.validate()?;
     let wait = if options.remote {
         if !matches!(
@@ -224,7 +238,26 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
     } else {
         None
     };
-    let get = |route: &str| client.request("GET", route, None).map_err(Fail::from);
+    let reading = matches!(
+        command,
+        Command::Keys { .. }
+            | Command::Search { .. }
+            | Command::Projects
+            | Command::Exec { .. }
+            | Command::Inject { .. }
+            | Command::Run { .. }
+            | Command::Job(AgentJob::Start { .. })
+            | Command::Pending
+    );
+    let supported = reading || matches!(command, Command::Add { .. } | Command::Import { .. });
+    let lookup = values.checked(supported, reading)?;
+    lookup.validate()?;
+    let selection = (!lookup.is_normal()).then(|| json!(lookup));
+    let get = |route: &str| {
+        client
+            .request("GET", route, selection.as_ref())
+            .map_err(Fail::from)
+    };
     match command {
         Command::Status => emit(&client.status()),
         Command::Whoami => emit(&get("/whoami")?),
@@ -262,7 +295,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
             keys,
             files,
             command,
-        } => vaultos_cli::exec::run(client, &project, keys.as_deref(), &files, command),
+        } => vaultos_cli::exec::run(client, &project, keys.as_deref(), &files, command, &lookup),
         Command::Inject {
             project,
             file,
@@ -291,12 +324,16 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
                     body["ttl_seconds"] = json!(ttl_minutes * 60);
                 }
             }
+            project_values::add_selection(&mut body, &lookup);
             let r = client.request("POST", "/inject", Some(&body))?;
             let mut out = Map::new();
             out.insert("project".into(), r["project"].clone());
             out.insert("file".into(), r["target"].clone());
             out.insert("format".into(), r["format"].clone());
             out.insert("wrote".into(), r["count"].clone());
+            for field in ["origins", "skipped"] {
+                if let Some(entries) = r.get(field) { out.insert(field.into(), entries.clone()); }
+            }
             if temp {
                 out.insert("deleteAfterSeconds".into(), r["deleteAfterSeconds"].clone());
             }
@@ -341,6 +378,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
                 body.insert("provider".into(), json!(p));
             }
             let mut body = Value::Object(body);
+            project_values::add_selection(&mut body, &lookup);
             let route = format!("/projects/{}/secrets", enc(&project));
             let wait = wait.map(remote::Wait::arm).transpose()?;
             let r = if wait.is_some() {
@@ -358,6 +396,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
                 "owner": r["owner"],
                 "injectApproved": r["injectApproved"],
             });
+            project_values::add_selection(&mut out, &lookup);
             if let Some(approval) = r.get("approval") {
                 out["approval"] = approval.clone();
             }
@@ -375,6 +414,7 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
             if create_project {
                 body["createProject"] = json!(true);
             }
+            project_values::add_selection(&mut body, &lookup);
             let wait = wait.map(remote::Wait::arm).transpose()?;
             let result = if wait.is_some() {
                 client.request_within("POST", "/import", Some(&body), remote::STATUS_TIMEOUT)?
@@ -387,12 +427,13 @@ fn run(command: Command, client: &Client, options: &remote::Options) -> Result<(
             }
         }
         Command::Job(AgentJob::Start { args, timeout_seconds }) =>
-            emit(&args.submit(client, RunMode::Job, timeout_seconds)?),
+            emit(&args.submit(client, RunMode::Job, timeout_seconds, &lookup)?),
         Command::Job(AgentJob::Manage(command)) =>
             emit(&client.request("POST", "/jobs", Some(&json!(JobQuery::from(command))))?),
         Command::Run { args, timeout_seconds } => {
             use std::io::Write;
-            let r = args.submit(client, RunMode::Once, timeout_seconds)?;
+            let r = args.submit(client, RunMode::Once, timeout_seconds, &lookup)?;
+            project_values::report_reply(&r)?;
             if let Some(held) = r["heldForApproval"].as_array().filter(|h| !h.is_empty()) {
                 let names: Vec<&str> = held.iter().filter_map(Value::as_str).collect();
                 eprintln!("vaultos-agent: left out keys awaiting approval: {}", names.join(", "));
@@ -468,7 +509,7 @@ fn main() -> ExitCode {
     } else {
         client
     };
-    match run(cli.command, &client, &cli.remote) {
+    match run(cli.command, &client, &cli.remote, cli.values) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
             if cli.remote.remote {

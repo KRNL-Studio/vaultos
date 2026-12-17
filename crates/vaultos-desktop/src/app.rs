@@ -416,6 +416,9 @@ impl App {
     /// this process keeps the vault open for enrolled agents.
     pub fn lock_window(&self) {
         let _gate = lock(&self.finishing);
+        if let Some(handle) = self.handle() {
+            handle.end_watches();
+        }
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.human.store(false, Ordering::SeqCst);
         if let Some(app) = self.tauri.get() {

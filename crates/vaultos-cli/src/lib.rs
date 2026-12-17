@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 pub mod exec;
 pub mod remote;
+pub mod project_values;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum JobCommand {

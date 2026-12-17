@@ -35,6 +35,8 @@ pub enum Code {
     Token,
     Refused,
     Interrupted,
+    /// A timed out, idempotent read on an existing watch session.
+    WatchTimeout,
 }
 
 impl Code {
@@ -46,6 +48,7 @@ impl Code {
             Code::Token => "token",
             Code::Refused => "refused",
             Code::Interrupted => "interrupted",
+            Code::WatchTimeout => "watch_timeout",
         }
     }
 
@@ -55,7 +58,7 @@ impl Code {
             Code::NotRunning => 3,
             Code::Locked => 4,
             Code::Token => 5,
-            Code::Refused | Code::Interrupted => 1,
+            Code::Refused | Code::Interrupted | Code::WatchTimeout => 1,
         }
     }
 }
@@ -487,13 +490,15 @@ impl Client {
         if status.get("locked") != Some(&Value::Bool(false)) {
             return Err(ClientError::new(Code::Locked, messages::LOCKED));
         }
+        check_project_values(&status, body)?;
         send(&session, method, route, body, Some(token), timeout)
     }
 
     /// An owner request (unlock, lock, stop, admin): the session token alone. Works on a
     /// locked daemon.
     pub fn owner(&self, method: &str, route: &str, body: Option<&Value>) -> Result<Value> {
-        let (session, _) = self.ensure_up()?;
+        let (session, status) = self.ensure_up()?;
+        check_project_values(&status, body)?;
         send(&session, method, route, body, None, REQUEST_TIMEOUT)
     }
 
@@ -594,6 +599,49 @@ impl Client {
     }
 }
 
+/// Continue only against the originally authorized owner. No daemon discovery,
+/// interactive prompt, auto-unlock or retry on another session during a watch.
+pub fn watch_request(
+    session: &Session,
+    id: &str,
+    token: &SecretString,
+    action: &str,
+) -> Result<Value> {
+    watch_request_with_timeout(session, id, token, action, Duration::from_secs(3))
+}
+
+/// Cap the socket wait at the authorization's remaining lifetime.
+pub fn watch_request_with_timeout(
+    session: &Session,
+    id: &str,
+    token: &SecretString,
+    action: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut body = serde_json::json!({"id":id, "token":token.expose(), "action":action});
+    let result = send(session, "POST", "/human/watch", Some(&body), None, timeout);
+    vaultos_core::secret::scrub_json(&mut body);
+    result
+}
+
+// Older owners ignore unknown fields on value and agent requests. Check the
+// capability on the very session we will use before sending anything to it.
+fn check_project_values(status: &Value, body: Option<&Value>) -> Result<()> {
+    if body.is_some_and(|b| {
+        b.get("environment").is_some()
+            || b.get("strict").is_some()
+            || b.get("requireProjectValues").is_some()
+            || b.get("watchSeconds").is_some()
+    }) && status["projectValues"] != true
+    {
+        return Err(ClientError::new(
+            Code::Refused,
+            "Update the running VaultOS owner to use environments or render watches",
+        ));
+    }
+    Ok(())
+}
+
 fn send(
     session: &Session,
     method: &str,
@@ -632,7 +680,17 @@ fn send_with(
         payload.as_deref().map(Vec::as_slice),
         timeout,
     )
-    .map_err(|_| ClientError::new(Code::Interrupted, messages::INTERRUPTED))?;
+    .map_err(|error| {
+        use std::io::ErrorKind;
+        if route == "/human/watch"
+            && matches!(error, http::HttpError::Io(e)
+                if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+        {
+            ClientError::new(Code::WatchTimeout, "Watch request timed out")
+        } else {
+            ClientError::new(Code::Interrupted, messages::INTERRUPTED)
+        }
+    })?;
     let value: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
     if r.status == 423 {
         return Err(ClientError {
@@ -658,6 +716,22 @@ fn send_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_owners_cannot_misinterpret_named_or_repeated_lookups() {
+        let old = serde_json::json!({});
+        let new = serde_json::json!({"projectValues":true});
+        for body in [
+            serde_json::json!({"environment":"dev"}),
+            serde_json::json!({"strict":true}),
+            serde_json::json!({"requireProjectValues":true}),
+            serde_json::json!({"watchSeconds":600}),
+        ] {
+            assert!(check_project_values(&old, Some(&body)).is_err());
+            assert!(check_project_values(&new, Some(&body)).is_ok());
+        }
+        assert!(check_project_values(&old, Some(&serde_json::json!({"project":"App"}))).is_ok());
+    }
 
     #[test]
     fn encodes_like_encode_uri_component() {

@@ -465,7 +465,9 @@ async function renderTrash() {
                 return;
             }
             try {
-                await human("emptyTrash");
+                const reviewed = await projectValues.reviewDelete(null, null, "Empty Trash");
+                if (!reviewed) return;
+                await human("emptyTrash", reviewed);
                 render();
             } catch (e) {
                 err.textContent = cleanError(e);
@@ -476,7 +478,7 @@ async function renderTrash() {
     for (const {project: project, item: item} of items) {
         const card = el(`<div class="secret card"><div class="head"><span class="key mono"></span><span class="pname"></span></div><div class="note"></div><div class="actions"></div></div>`);
         card.querySelector(".key").textContent = item.key;
-        card.querySelector(".pname").textContent = project;
+        card.querySelector(".pname").textContent = project + (item.linked ? " · Linked" : "");
         card.querySelector(".note").textContent = `Moved to the Trash ${String(item.trashedAt).slice(0, 10)}`;
         const restore = el(`<button class="iconbtn">Restore</button>`);
         restore.onclick = async () => {
@@ -500,7 +502,9 @@ async function renderTrash() {
                 return;
             }
             try {
-                await human("purgeSecret", project, item.key);
+                const reviewed = await projectValues.reviewDelete(project, item.key, "Delete for good");
+                if (!reviewed) return;
+                await human("purgeSecret", project, item.key, reviewed);
                 render();
             } catch (e) {
                 err.textContent = cleanError(e);
@@ -632,9 +636,9 @@ const ACTION_LABELS = {
 
 async function renderVersions() {
     const revision = renderVersion;
-    const {project: project, secret: key} = view;
+    const {project: project, secret: key, lookup = {}} = view;
     $app.appendChild(topbar({
-        crumb: backTo(key, {
+        crumb: backTo(key, lookup.environment ? { name: "project", project, lookup, focusKey: key } : {
             name: "secret",
             project: project,
             secret: key
@@ -644,7 +648,11 @@ async function renderVersions() {
     const entries = await window.vault.itemHistory(project, key);
     if (revision !== renderVersion) return;
     scroll.appendChild(el(`<div class="section"><h1 class="label mono"></h1><span class="label">Versions</span></div>`)).querySelector(".label").textContent = key;
-    scroll.appendChild(el(`<p class="note" style="margin:-4px 2px 12px">Restoring a version keeps the current owner, delegation and attachments, and can be undone.</p>`));
+    const note = el(`<p class="note" style="margin:-4px 2px 12px"></p>`);
+    note.textContent = lookup.environment ?
+        "Review and restore only the " + lookup.environment + " override. Other values stay as they are." :
+        "Restoring a normal version keeps all overrides, ownership, delegation and attachments. You can undo it.";
+    scroll.appendChild(note);
     const err = el(`<div class="err"></div>`);
     scroll.appendChild(err);
     if (!entries.length) scroll.appendChild(el(`<div class="empty"><div class="big">No versions yet</div></div>`));
@@ -656,13 +664,7 @@ async function renderVersions() {
             const b = el(`<button class="btn ghost sm">Restore this version</button>`);
             b.onclick = async () => {
                 try {
-                    await window.vault.restoreVersion(e.id);
-                    view = {
-                        name: "project",
-                        project: project,
-                        focusKey: key
-                    };
-                    render();
+                    await projectValues.reviewVersion(project, key, lookup, e);
                 } catch (x) {
                     err.textContent = cleanError(x);
                 }

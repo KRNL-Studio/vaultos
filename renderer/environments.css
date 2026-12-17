@@ -1,0 +1,23 @@
+.environment-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 0 0 12px; padding: 10px 12px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px;
+}
+.environment-field, .environment-fields { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.environment-fields { gap: 12px; }
+.environment-bar .environment-field { flex: 1 1 140px; }
+.environment-select {
+  width: 100%; min-width: 0; padding: 6px 8px; font: inherit;
+  color: var(--ink); background: var(--btn); border: 1px solid var(--control-border);
+  border-radius: var(--r);
+}
+.environment-check { display: flex; align-items: center; gap: 6px; cursor: pointer; overflow-wrap: anywhere; }
+.environment-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.modal .box.environment-box { max-width: 520px; max-height: 100%; overflow-y: auto; }
+.environment-box :is(.label, .note, li, th, td) { overflow-wrap: anywhere; }
+.environment-links { padding-left: 20px; margin: 0; }
+.environment-diff { max-height: 42vh; overflow: auto; }
+.environment-diff table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; }
+.environment-diff th, .environment-diff td { text-align: left; vertical-align: top; padding: 7px 4px; border-bottom: 1px solid var(--border); }
+.environment-diff th .badge { display: block; width: fit-content; margin-top: 4px; }
+.environment-box .err:empty, .environment-diff:empty { display: none; }

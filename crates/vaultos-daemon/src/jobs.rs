@@ -308,6 +308,7 @@ impl Jobs {
             project,
             purpose,
             held_for_approval,
+            origins,
             too_short,
             grant,
         } = api::run_plan_with_admission(store, request, RunMode::Job, |agent| self.admit(agent))?;
@@ -369,6 +370,9 @@ impl Jobs {
         let mut reply = job.status();
         reply["heldForApproval"] = json!(held_for_approval);
         reply["tooShortToMask"] = json!(too_short);
+        if !origins.is_empty() {
+            reply["origins"] = json!(origins);
+        }
         // A failed launch must preserve all previous logs.
         if let Some(mut old) =
             eviction(&entries, &job.grant.agent_id).and_then(|i| entries.remove(i))

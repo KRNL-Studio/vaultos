@@ -82,7 +82,7 @@ async function refreshAccessReviews(target) {
 function reviewEnv(preview) {
     return new Promise(resolve => {
         const modal = el('<div class="modal" role="dialog" aria-modal="true"><div class="box wide card env-review"><div class="card-head"><h2 class="card-title">Import .env</h2></div><div class="card-body"><p class="note"></p><div class="key-groups" tabindex="0"></div><div class="row2"><button class="btn ghost">Cancel</button><button class="btn primary">Import</button></div></div></div></div>');
-        modal.querySelector(".note").textContent = "Review the keys for " + JSON.stringify(preview.project) + ".";
+        modal.querySelector(".note").textContent = "Review the keys for " + JSON.stringify(preview.project) + (preview.environment ? " in " + preview.environment : "") + ".";
         const groups = modal.querySelector(".key-groups");
         for (const [label, keys] of [ [ "New keys", preview.newKeys ], [ "Will overwrite", preview.overwrittenKeys ] ]) {
             const heading = el('<h3 class="label"></h3>');
@@ -105,12 +105,12 @@ function reviewEnv(preview) {
     });
 }
 
-async function importEnvInto(project, status) {
+async function importEnvInto(project, status, lookup) {
     status.className = "note import-status";
     status.textContent = "";
     let pending;
     try {
-        pending = await window.vault.previewEnv(project);
+        pending = await window.vault.previewEnv(project, lookup);
         if (!pending || !status.isConnected || !await reviewEnv(pending.preview)) return false;
         await human("importEnv", pending.id);
         const { newKeys, overwrittenKeys } = pending.preview;

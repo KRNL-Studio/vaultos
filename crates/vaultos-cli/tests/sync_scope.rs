@@ -12,6 +12,9 @@ use vaultos_core::crypto::{b64, hkdf, hmac_sha256, sha256_hex, sign_ed25519, unb
 use vaultos_core::secret::{Key32, SecretValue};
 use vaultos_core::{KdfParams, SecretString, Store};
 
+#[path = "sync_scope/project_values.rs"]
+mod project_values;
+
 const PASSWORD: &str = "synthetic-scope-vault";
 
 struct Device {
@@ -113,9 +116,17 @@ impl Device {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .expect("start CLI");
+            .spawn().expect("start CLI");
         writeln!(child.stdin.take().expect("stdin"), "{PASSWORD}\n{value}").expect("send input");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait().expect("poll CLI").is_none() {
+            if std::time::Instant::now() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Timed out waiting for CLI");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         child.wait_with_output().expect("finish CLI")
     }
 

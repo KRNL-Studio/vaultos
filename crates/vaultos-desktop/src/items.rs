@@ -39,16 +39,43 @@ pub async fn restore(app: &Arc<App>, project: String, key: String) -> Reply {
     Ok(json!({ "ok": true, "key": key }))
 }
 
-pub async fn purge(app: &Arc<App>, project: String, key: String) -> Reply {
-    app.gate("delete an item permanently").await?;
-    let key = store(app, move |s| s.purge_item(&project, &key, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
+pub fn check_link_review(current: &[String], reviewed: &[String]) -> Result<(), Error> {
+    if current != reviewed {
+        return Err(Error::Conflict(
+            "The linked keys changed. Review them again before deleting.".into(),
+        ));
+    }
+    Ok(())
 }
 
-pub async fn empty_trash(app: &Arc<App>) -> Reply {
-    app.gate("empty the Trash").await?;
-    let n = store(app, |s| s.empty_trash(HUMAN)).await?;
-    Ok(json!({ "ok": true, "purged": n }))
+pub async fn purge(
+    app: &Arc<App>,
+    target: Option<(String, String)>,
+    reviewed: Vec<String>,
+) -> Reply {
+    let generation = app.generation();
+    app.gate(if target.is_some() {
+        "delete an item permanently"
+    } else {
+        "empty the Trash"
+    })
+    .await?;
+    let me = app.clone();
+    store(app, move |s| {
+        if !me.human_unlocked() || me.generation() != generation {
+            return Err(Error::Locked);
+        }
+        if let Some((project, key)) = target {
+            check_link_review(&s.linked_from(&project, Some(&key), HUMAN)?, &reviewed)?;
+            let key = s.purge_item(&project, &key, HUMAN)?;
+            Ok(json!({ "ok": true, "key": key }))
+        } else {
+            check_link_review(&s.linked_from_trash(HUMAN)?, &reviewed)?;
+            let n = s.empty_trash(HUMAN)?;
+            Ok(json!({ "ok": true, "purged": n }))
+        }
+    })
+    .await
 }
 
 /// A new Ed25519 SSH key for an item's value, with its public key and fingerprint. Nothing
@@ -203,11 +230,6 @@ pub async fn remove_attachment(app: &Arc<App>, project: String, key: String, id:
 
 pub async fn item_history(app: &Arc<App>, project: String, key: String) -> Reply {
     to_json(store(app, move |s| s.item_history(&project, &key, HUMAN)).await?)
-}
-
-pub async fn restore_version(app: &Arc<App>, id: String) -> Reply {
-    let key = store(app, move |s| s.restore_version(&id, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
 }
 
 pub async fn watchtower(app: &Arc<App>) -> Reply {
@@ -366,7 +388,12 @@ pub struct PendingImport {
     preview: ImportPreview,
 }
 
-pub async fn preview_env(app: &Arc<App>, handle: &AppHandle, project: String) -> Reply {
+pub async fn preview_env(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    project: String,
+    environment: Option<String>,
+) -> Reply {
     let generation = app.generation();
     // The native picker can stay open while the CLI changes projects. Bind
     // the review to the project the human actually opened in the window.
@@ -394,7 +421,7 @@ pub async fn preview_env(app: &Arc<App>, handle: &AppHandle, project: String) ->
         if s.find_project(&target.0)?.as_ref() != Some(&target) {
             return Err(Error::Conflict("Project changed. Open it again.".into()));
         }
-        let preview = import.preview(s, &target.0)?;
+        let preview = import.preview_in(s, &target.0, environment.as_deref())?;
         Ok((import, preview))
     })
     .await?;

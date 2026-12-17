@@ -133,6 +133,10 @@ pub fn read_import(path: &Path) -> Result<SecretString> {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportPreview {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    #[serde(skip)]
+    pub(crate) environment_id: Option<String>,
     pub project: String,
     pub created_project: bool,
     pub keys: Vec<String>,
@@ -169,9 +173,22 @@ impl EnvImport {
     }
 
     pub fn preview(&self, store: &Store, project: &str) -> Result<ImportPreview> {
+        self.preview_in(store, project, None)
+    }
+
+    pub fn preview_in(
+        &self,
+        store: &Store,
+        project: &str,
+        environment: Option<&str>,
+    ) -> Result<ImportPreview> {
         crate::validate::text(project, "project name", 256, false)?;
         let found = store.find_project(project.trim())?;
         let mut preview = ImportPreview {
+            environment: environment.map(str::to_owned),
+            environment_id: environment
+                .map(|e| store.environment(project.trim(), e).map(|e| e.id.clone()))
+                .transpose()?,
             project: found
                 .as_ref()
                 .map_or_else(|| project.trim().to_owned(), |p| p.1.clone()),
@@ -183,15 +200,36 @@ impl EnvImport {
             versions: Vec::new(),
         };
         for field in &self.0 {
+            if environment.is_some() && field.value.as_ref().is_none_or(SecretString::is_empty) {
+                return Err(Error::invalid(format!(
+                    "Empty override for {}. Remove an override explicitly.",
+                    field.key
+                )));
+            }
             preview.keys.push(field.key.clone());
             if let Some(id) = &preview.project_id {
-                if let Some(existing) = store.find_item(id, &field.key)? {
+                let lookup = environment
+                    .map(crate::environments::Lookup::named)
+                    .unwrap_or_default();
+                if let Some(existing) = store.find_item_in(id, &field.key, &lookup)? {
+                    if existing.linked {
+                        return Err(Error::invalid(format!(
+                            "{} is linked. Edit its source instead.",
+                            field.key
+                        )));
+                    }
                     // set_item also accepts ids. Never silently overwrite a different key.
                     if existing.key != field.key {
                         return Err(Error::invalid("An env key conflicts with an item id"));
                     }
                     preview.versions.push((existing.id, existing.rev));
-                    preview.overwritten_keys.push(field.key.clone());
+                    if environment.is_some()
+                        && existing.source != Some(crate::environments::Source::Override)
+                    {
+                        preview.new_keys.push(field.key.clone());
+                    } else {
+                        preview.overwritten_keys.push(field.key.clone());
+                    }
                     continue;
                 }
             }
@@ -204,7 +242,8 @@ impl EnvImport {
     /// writing the audit entry and saving the whole import once.
     pub fn apply(&self, store: &mut Store, reviewed: &ImportPreview) -> Result<()> {
         use crate::model::HUMAN;
-        if self.preview(store, &reviewed.project)? != *reviewed {
+        if self.preview_in(store, &reviewed.project, reviewed.environment.as_deref())? != *reviewed
+        {
             return Err(Error::Conflict(
                 "The project changed. Review the import again.".into(),
             ));
@@ -215,7 +254,7 @@ impl EnvImport {
                 None => s.create_project(&reviewed.project, HUMAN)?.0,
             };
             for fields in &self.0 {
-                s.set_item(&id, fields, HUMAN)?;
+                s.set_item_in(&id, fields, reviewed.environment.as_deref(), HUMAN)?;
             }
             s.audit_keys(
                 "import",

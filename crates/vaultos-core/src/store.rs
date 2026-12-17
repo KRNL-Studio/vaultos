@@ -10,6 +10,7 @@ use crate::audit::{self, Signatures};
 use crate::canon::record_hash;
 use crate::crypto::{b64, random_id, sha256_hex, KdfParams, Sealed};
 use crate::env;
+use crate::environments::{Lookup, Origin};
 use crate::error::{Error, Result};
 use crate::format::{
     aad, account_unlock_key, check_id, mac_key, new_vault_id, open_audit_seed, open_json,
@@ -36,11 +37,15 @@ mod activity;
 mod browser;
 mod items;
 mod leak;
+mod links;
 mod passkeys;
 mod reviews;
+mod remove_environment;
 mod run;
 mod ssh;
 mod sync;
+mod values;
+mod versions;
 pub use browser::{Browser, Filled, LoginMatch, Pairing, DEFAULT_PROJECT};
 pub use items::{
     Finding, ImportResult, ItemVersion, Otp, TrashedItem, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES,
@@ -49,7 +54,7 @@ pub use items::{
 pub use leak::Named;
 pub use passkeys::{Created, NewPasskeyRequest, PasskeyMatch, PasskeyUse, Used};
 pub use reviews::{PendingDecision, PendingReview};
-pub use run::EnvValues;
+pub use run::{EnvValues, Resolved};
 pub use ssh::SshIdentity;
 pub use sync::{check_record, SyncChanges, SyncRecord, SyncRecovery};
 
@@ -89,6 +94,7 @@ pub(crate) struct Project {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct State {
+    pub project_values: bool,
     pub meta: VaultMeta,
     pub projects: Vec<Project>,
     pub history: Vec<history::Entry>,
@@ -125,6 +131,10 @@ pub struct ProjectSummary {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemSummary {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::environments::Source>,
     pub id: String,
     pub key: String,
     pub provider: String,
@@ -170,6 +180,7 @@ pub struct Saved {
 
 #[derive(Debug)]
 pub struct Revealed {
+    pub origin: Origin,
     pub key: String,
     pub value: SecretString,
     pub password: SecretString,
@@ -179,6 +190,21 @@ pub struct Revealed {
     pub username: String,
     pub email: String,
     pub url: String,
+}
+
+/// Only destination names and a generic reason, including for agent exports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    pub key: String,
+    pub linked: bool,
+    pub reason: &'static str,
+}
+
+#[derive(Debug)]
+pub struct ProjectExport {
+    pub name: String,
+    pub items: Vec<Exported>,
+    pub skipped: Vec<Skipped>,
 }
 
 /// One item with its values, for [`Store::export_project`].
@@ -461,11 +487,17 @@ fn encode(keys: &Keys, st: &mut State, audit_head: Option<&AuditHead>) -> Result
     let vid = keys.vault_id.as_str();
     let mut projects = Vec::with_capacity(st.projects.len());
     for p in &mut st.projects {
+        // Check the complete project before saving, after both sync and history
+        // restores. A version from before a move must never carry an override
+        // into another project, even if it has a same-named environment.
+        p.check_override_ids()?;
+        st.project_values |= p.meta.environment_catalog.is_some();
         if p.sealed_meta.is_none() {
             p.sealed_meta = Some(seal_json(&p.pk, &aad("project", &[vid, &p.id]), &p.meta)?);
         }
         let mut items = Vec::with_capacity(p.items.len());
         for i in &mut p.items {
+            st.project_values |= i.meta.link.is_some() || !i.meta.shares.is_empty();
             if i.sealed_meta.is_none() {
                 i.sealed_meta = Some(seal_json(
                     &p.pk,
@@ -492,7 +524,14 @@ fn encode(keys: &Keys, st: &mut State, audit_head: Option<&AuditHead>) -> Result
     }
     let mut meta = st.meta.clone();
     meta.audit_head = audit_head.cloned();
+    st.project_values |= st
+        .meta
+        .agents
+        .iter()
+        .any(|a| a.get("environmentGrants").is_some());
     let mut file = VaultFile {
+        requires_project_values_v1: st.project_values,
+        requires_project_values_v2: st.project_values,
         v: crate::format::VERSION,
         vault_id: keys.vault_id.clone(),
         kdf: keys.kdf.clone(),
@@ -571,16 +610,16 @@ pub(crate) fn decode(file: &VaultFile, auk: Key32) -> Result<(Keys, State)> {
         audit_seed,
     };
     meta.audit_head = head;
-    Ok((
-        keys,
-        State {
-            meta,
-            projects,
-            history: hist,
-            sealed_history: Some(file.history.clone()),
-            history_grew: false,
-        },
-    ))
+    let mut state = State {
+        project_values: file.requires_project_values_v1 || file.requires_project_values_v2,
+        meta,
+        projects,
+        history: hist,
+        sealed_history: Some(file.history.clone()),
+        history_grew: false,
+    };
+    state.reconcile_links()?;
+    Ok((keys, state))
 }
 
 fn new_keys(
@@ -746,8 +785,14 @@ impl Store {
             keys.vault_id.as_bytes(),
             b"vaultos/v4/env-import",
         );
-        let review = serde_json::to_vec(&(preview, &preview.project_id, &preview.versions))
-            .map_err(|_| Error::invalid("Cannot encode the import review"))?;
+        // Keep existing reviews valid across an upgrade. Named imports also bind
+        // the environment id, so a recreated environment can't inherit a review.
+        let review = if let Some(id) = &preview.environment_id {
+            serde_json::to_vec(&(preview, &preview.project_id, id, &preview.versions))
+        } else {
+            serde_json::to_vec(&(preview, &preview.project_id, &preview.versions))
+        }
+        .map_err(|_| Error::invalid("Cannot encode the import review"))?;
         Ok(hex(&hmac_sha256_parts(
             &key,
             &[&review, b"\0", contents.expose().as_bytes()],
@@ -1202,6 +1247,7 @@ impl Store {
                 pk,
                 wrapped_pk,
                 meta: ProjectMeta {
+                    environment_catalog: None,
                     name: name.clone(),
                     owner: actor.to_owned(),
                     created_at: now.clone(),
@@ -1303,6 +1349,10 @@ impl Store {
             let pi = st.project(id_or_name)?;
             let before = to_value(&project_v3(k, &st.projects[pi])?);
             let p = st.projects.remove(pi);
+            let retired = st.retire_destination(&p.id)?;
+            if p.meta.environment_catalog.is_some() {
+                st.tombstone(format!("{}:{}", p.id, sync::CATALOG_ID), actor, Map::new());
+            }
             for i in &p.items {
                 st.tombstone(
                     format!("{}:{}", p.id, i.id),
@@ -1323,7 +1373,7 @@ impl Store {
                 None,
                 Payload {
                     before: Some(before),
-                    after: None,
+                    after: Some(retired),
                 },
                 None,
             )?;
@@ -1360,13 +1410,7 @@ impl Store {
 
     /// A project's items, without those in the Trash.
     pub fn list_items(&self, project: &str) -> Result<Vec<ItemSummary>> {
-        let st = self.state()?;
-        let p = &st.projects[st.project(project)?];
-        Ok(p.items
-            .iter()
-            .filter(|i| i.meta.trashed_at.is_empty())
-            .map(summary)
-            .collect())
+        self.list_items_in(project, &Lookup::default())
     }
 
     /// A project's id and name, by id or case-insensitive name.
@@ -1396,12 +1440,7 @@ impl Store {
 
     /// One item's metadata, by key or id.
     pub fn find_item(&self, project: &str, key_or_id: &str) -> Result<Option<ItemSummary>> {
-        let st = self.state()?;
-        let p = &st.projects[st.project(project)?];
-        Ok(p.items
-            .iter()
-            .find(|i| i.meta.key == key_or_id || i.id == key_or_id)
-            .map(summary))
+        self.find_item_in(project, key_or_id, &Lookup::default())
     }
 
     /// Projects whose name, and items whose key or provider, contain `q` (case-insensitive).
@@ -1424,6 +1463,7 @@ impl Store {
                     || i.meta.tags.iter().any(|t| t.to_lowercase().contains(&q))
                 {
                     out.push(SearchHit::Secret {
+                        linked: i.meta.link.is_some(),
                         project: p.meta.name.clone(),
                         key: i.meta.key.clone(),
                         provider: i.meta.provider.clone(),
@@ -1439,15 +1479,46 @@ impl Store {
     /// over the items `actor` sees. Secret custom fields are left out of the hash: an agent
     /// cannot reveal them, so it must not be able to test guesses against them either.
     pub fn fingerprints(&self, actor: &str) -> Result<Vec<Fingerprint>> {
+        self.fingerprints_in(actor, None, &Lookup::default())
+    }
+
+    pub fn fingerprints_in(
+        &self,
+        actor: &str,
+        project: Option<&str>,
+        lookup: &Lookup,
+    ) -> Result<Vec<Fingerprint>> {
         let keys = &self.open()?.keys;
         let mut out = Vec::new();
         for p in &self.state()?.projects {
+            if project.is_some_and(|pid| pid != p.id) {
+                continue;
+            }
+            p.lookup(lookup)?;
             for i in p.items.iter().filter(|i| i.meta.shown_to(actor)) {
                 let mut record = keys.record(p, i)?;
                 for f in record.fields.iter_mut().filter(|f| f.is_secret()) {
                     f.value.clear();
                 }
+                // Never hash ungranted values, foreign ids or approvals for comparison.
+                record.overrides.clear();
+                record.shares.clear();
+                let linked = record.link.take().is_some();
+                let mut origin = None;
+                if linked || !lookup.is_normal() {
+                    let Ok(selected) = self.state()?.select(p, i, lookup) else {
+                        continue;
+                    };
+                    if !selected.available() {
+                        continue;
+                    }
+                    record.value.clone_from(&selected.open(keys)?.value);
+                    record.password.clear();
+                    origin = Some(selected.origin);
+                }
                 out.push(Fingerprint {
+                    linked,
+                    origin,
                     project: p.meta.name.clone(),
                     project_id: p.id.clone(),
                     key: i.meta.key.clone(),
@@ -1478,6 +1549,32 @@ impl Store {
         keys: Option<&[String]>,
         actor: &str,
     ) -> Result<Injected> {
+        self.inject_in(
+            project,
+            target,
+            InjectOptions {
+                format,
+                merge,
+                keys,
+                lookup: &Lookup::default(),
+            },
+            actor,
+        )
+    }
+
+    pub fn inject_in(
+        &mut self,
+        project: &str,
+        target: &Path,
+        options: InjectOptions<'_>,
+        actor: &str,
+    ) -> Result<Injected> {
+        let InjectOptions {
+            format,
+            merge,
+            keys,
+            lookup,
+        } = options;
         if !target.is_absolute() {
             return Err(Error::invalid("target_path must be absolute"));
         }
@@ -1489,7 +1586,9 @@ impl Store {
             project: pname,
             pairs,
             held_for_approval: held,
-        } = self.approved_values(project, keys)?;
+            origins,
+            skipped,
+        } = self.approved_values(project, keys, lookup, true)?;
         let shown = target.to_string_lossy().into_owned();
         self.audit_keys_with_evidence(
             "inject",
@@ -1510,6 +1609,8 @@ impl Store {
             count: pairs.len(),
             format: format.as_str().to_owned(),
             held_for_approval: held,
+            origins,
+            skipped,
         })
     }
 
@@ -1533,9 +1634,20 @@ impl Store {
 
     /// Creates or updates an item. On update, fields left `None` keep their values.
     pub fn set_item(&mut self, project: &str, fields: &Fields, actor: &str) -> Result<Saved> {
+        self.set_item_in(project, fields, None, actor)
+    }
+
+    pub fn set_item_in(
+        &mut self,
+        project: &str,
+        fields: &Fields,
+        environment: Option<&str>,
+        actor: &str,
+    ) -> Result<Saved> {
         validate::fields(fields)?;
         self.mutate(|k, st| {
             let pi = st.project(project)?;
+            let env = environment.map(|name| st.projects[pi].environment(name)).transpose()?;
             let now = now_iso();
             let existing = st.projects[pi]
                 .items
@@ -1548,6 +1660,12 @@ impl Store {
                         "This key name belongs to an archived item or one in the Trash. Ask the human, or use another name.".into(),
                     ));
                 }
+                if p.items[ii].meta.link.is_some() {
+                    return Err(Error::forbidden("Linked keys are read-only. The owner can change the link or edit its source."));
+                }
+                if env.is_some() && !p.items[ii].meta.trashed_at.is_empty() {
+                    return Err(Error::Conflict("Restore this key from the Trash first".into()));
+                }
                 can_edit(&p.items[ii].meta, actor)?;
                 let before = k.record(p, &p.items[ii])?;
                 let mut after = before.clone();
@@ -1556,9 +1674,7 @@ impl Store {
                         slot.clone_from(v);
                     }
                 };
-                if let Some(v) = &fields.value {
-                    after.value = v.expose().to_owned();
-                }
+                values::set_value(&mut after, fields, env)?;
                 if let Some(v) = &fields.password {
                     after.password = v.expose().to_owned();
                 }
@@ -1625,11 +1741,7 @@ impl Store {
             let mut r = Record::default();
             r.id = random_id();
             r.key.clone_from(&fields.key);
-            r.value = fields
-                .value
-                .as_ref()
-                .map(|v| v.expose().to_owned())
-                .unwrap_or_default();
+            values::set_value(&mut r, fields, env)?;
             r.provider = provider;
             r.note = fields.note.clone().unwrap_or_default();
             r.username = fields.username.clone().unwrap_or_default();
@@ -1697,6 +1809,15 @@ impl Store {
             if !i.meta.shown_to(actor) {
                 return Err(Error::missing_key(key));
             }
+            if actor != HUMAN
+                && (i.meta.link.is_some()
+                    || !i.meta.override_ids.is_empty()
+                    || !i.meta.shares.is_empty())
+            {
+                return Err(Error::forbidden(
+                    "Only the human can delete this shared or multi-environment key",
+                ));
+            }
             can_delete(&i.meta, actor)?;
         }
         let meta = self.change_meta_as(project, key, actor, "trash_secret", |m| {
@@ -1740,6 +1861,9 @@ impl Store {
         agent: &str,
         on: bool,
     ) -> Result<Vec<String>> {
+        if on && self.find_item(project, key)?.is_some_and(|i| i.linked) {
+            return Err(Error::forbidden("Only the human can change links"));
+        }
         let reference = if is_agent(agent) {
             agent.to_owned()
         } else {
@@ -1791,6 +1915,11 @@ impl Store {
                 .position(|i| i.meta.key == key || i.id == key)
                 .ok_or_else(|| Error::not_found(format!("secret not found: {key}")))?;
             let before = k.record(&st.projects[si], &st.projects[si].items[ii])?;
+            if before.link.is_some() || !before.shares.is_empty() || !before.overrides.is_empty() {
+                return Err(Error::invalid(
+                    "Cannot move a shared key or one with overrides between projects",
+                ));
+            }
             if st.projects[di]
                 .items
                 .iter()
@@ -1880,7 +2009,17 @@ impl Store {
 
     /// Decrypts one item's secret and records the reveal in the audit chain.
     pub fn reveal(&mut self, project: &str, key: &str, actor: &str) -> Result<Revealed> {
-        let (revealed, project_name) = {
+        self.reveal_in(project, key, &Lookup::default(), actor)
+    }
+
+    pub fn reveal_in(
+        &mut self,
+        project: &str,
+        key: &str,
+        lookup: &Lookup,
+        actor: &str,
+    ) -> Result<Revealed> {
+        let (revealed, project_name, label) = {
             let st = self.state()?;
             let keys = &self.open()?.keys;
             let pi = st.project(project)?;
@@ -1890,7 +2029,13 @@ impl Store {
             if !i.meta.shown_to(actor) && is_agent(actor) {
                 return Err(Error::missing_key(key));
             }
-            let secret = keys.open_secret(p, i)?;
+            let selected = st.select(p, i, lookup)?;
+            let secret = selected.open(keys)?;
+            let label = if selected.origin.explicit() {
+                selected.origin.description()
+            } else {
+                i.meta.key.clone()
+            };
             // Concealed and one-time code fields are the human's.
             let fields = if is_agent(actor) {
                 &[][..]
@@ -1899,6 +2044,7 @@ impl Store {
             };
             (
                 Revealed {
+                    origin: selected.origin,
                     key: i.meta.key.clone(),
                     value: SecretString::new(secret.value.clone()),
                     password: SecretString::new(secret.password.clone()),
@@ -1912,16 +2058,17 @@ impl Store {
                     url: i.meta.url.clone(),
                 },
                 p.meta.name.clone(),
+                label,
             )
         };
-        if project_name.contains('/') {
+        if project_name.contains('/') || revealed.origin.explicit() {
             self.audit_keys_with_evidence(
                 "reveal",
                 actor,
                 &project_name,
                 std::iter::once(revealed.key.as_str()),
                 crate::activity::Outcome::Success,
-                &format!("{project_name}/{}", revealed.key),
+                &format!("{project_name}/{label}"),
             )?;
         } else {
             self.audit("reveal", &format!("{project_name}/{}", revealed.key), actor)?;
@@ -1936,16 +2083,46 @@ impl Store {
         project: &str,
         actor: &str,
     ) -> Result<(String, Vec<Exported>)> {
+        self.export_project_in(project, &Lookup::default(), actor)
+    }
+
+    pub fn export_project_in(
+        &mut self,
+        project: &str,
+        lookup: &Lookup,
+        actor: &str,
+    ) -> Result<(String, Vec<Exported>)> {
+        let report = self.export_project_report(project, lookup, actor)?;
+        Ok((report.name, report.items))
+    }
+
+    pub fn export_project_report(
+        &mut self,
+        project: &str,
+        lookup: &Lookup,
+        actor: &str,
+    ) -> Result<ProjectExport> {
         forbidden_unless_human(actor, "exporting values")?;
+        let mut skipped = Vec::new();
         let (name, items) = {
             let st = self.state()?;
             let keys = &self.open()?.keys;
             let p = &st.projects[st.project(project)?];
+            p.lookup(lookup)?;
             let mut items = Vec::with_capacity(p.items.len());
             for i in p.items.iter().filter(|i| i.meta.trashed_at.is_empty()) {
-                let secret = keys.open_secret(p, i)?;
+                // A normal document also contains logins, notes and typed items.
+                let selected = if lookup.is_normal() && i.meta.link.is_none() {
+                    st.select(p, i, lookup)?
+                } else {
+                    let Some(selection) = st.export_selection(p, i, lookup, &mut skipped)? else {
+                        continue;
+                    };
+                    selection
+                };
+                let secret = selected.open(keys)?;
                 items.push(Exported {
-                    meta: summary(i),
+                    meta: st.describe(p, i, lookup),
                     value: SecretString::new(secret.value.clone()),
                     password: SecretString::new(secret.password.clone()),
                     fields: secret
@@ -1958,7 +2135,11 @@ impl Store {
             (p.meta.name.clone(), items)
         };
         self.audit("export", &name, actor)?;
-        Ok((name, items))
+        Ok(ProjectExport {
+            name,
+            items,
+            skipped,
+        })
     }
 
     // ── History ─────────────────────────────────────────────────────────────────────────
@@ -2068,7 +2249,7 @@ impl Store {
                 "create_project" => {
                     let pi = pi.ok_or_else(refuse)?;
                     let after_id = payload.after.as_ref().and_then(|a| a.get("id")).and_then(Value::as_str).unwrap_or("");
-                    if st.projects[pi].id != after_id || !st.projects[pi].items.is_empty() {
+                    if st.projects[pi].id != after_id || !st.projects[pi].items.is_empty() || st.projects[pi].meta.environment_catalog.is_some() {
                         return Err(refuse());
                     }
                     let p = st.projects.remove(pi);
@@ -2083,10 +2264,23 @@ impl Store {
                         .clone()
                         .ok_or_else(refuse)
                         .and_then(|v| serde_json::from_value(v).map_err(|_| refuse()))?;
-                    let p = project_from_v3(k, &before, |r| restore(r, 0, 0))?;
+                    let mut p = project_from_v3(k, &before, |r| restore(r, 0, 0))?;
+                    if let Some(catalog) = &mut p.meta.environment_catalog {
+                        catalog.rev = catalog.rev.checked_add(1).ok_or(Error::Integrity)?;
+                        catalog.updated_at = now_iso();
+                        p.meta.updated_at.clone_from(&catalog.updated_at);
+                        p.sealed_meta = None;
+                    }
                     let pid = p.id.clone();
+                    if let Some(retired) = payload.after {
+                        st.restore_destination(&p, retired)?;
+                    }
                     st.projects.push(p);
                     st.meta.tombstones.retain(|t| t.reference != format!("project:{pid}") && !t.reference.starts_with(&format!("{pid}:")));
+                    st.reconcile_links()?;
+                }
+                "remove_environment" => {
+                    st.recover_environment(k, payload.before.ok_or_else(refuse)?)?;
                 }
                 "update_settings" => {
                     return Err(Error::invalid("Change settings explicitly; security settings cannot be undone through history"))
@@ -2182,6 +2376,8 @@ pub enum SearchHit {
         project: String,
     },
     Secret {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        linked: bool,
         project: String,
         key: String,
         provider: String,
@@ -2192,6 +2388,10 @@ pub enum SearchHit {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Fingerprint {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
     pub project: String,
     pub project_id: String,
     pub key: String,
@@ -2203,11 +2403,23 @@ pub struct Fingerprint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Injected {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<Skipped>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<Origin>,
     pub project: String,
     pub target: String,
     pub count: usize,
     pub format: String,
     pub held_for_approval: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct InjectOptions<'a> {
+    pub format: env::Format,
+    pub merge: bool,
+    pub keys: Option<&'a [String]>,
+    pub lookup: &'a Lookup,
 }
 
 /// `store.js` `expiryInfo`: none, active, expiring (7 days or fewer) or expired.
@@ -2309,12 +2521,17 @@ fn secret_changed(a: &Record, b: &Record) -> bool {
             .filter(|(_, empty)| !empty)
             .collect()
     };
-    a.value != b.value || a.password != b.password || secrets(a) != secrets(b)
+    a.value != b.value
+        || a.password != b.password
+        || a.overrides != b.overrides
+        || secrets(a) != secrets(b)
 }
 
 fn summary(i: &Item) -> ItemSummary {
     let (expiry_status, days_left) = expiry_info(&i.meta.expires_at);
     ItemSummary {
+        linked: i.meta.link.is_some(),
+        source: None,
         id: i.id.clone(),
         key: i.meta.key.clone(),
         provider: i.meta.provider.clone(),
@@ -2349,6 +2566,7 @@ fn summary(i: &Item) -> ItemSummary {
 
 pub(crate) fn project_v3(k: &Keys, p: &Project) -> Result<ProjectV3> {
     Ok(ProjectV3 {
+        environment_catalog: p.meta.environment_catalog.clone(),
         id: p.id.clone(),
         name: p.meta.name.clone(),
         secrets: p
@@ -2375,6 +2593,7 @@ pub(crate) fn project_from_v3(
         pk,
         wrapped_pk,
         meta: ProjectMeta {
+            environment_catalog: v.environment_catalog.clone(),
             name: v.name.clone(),
             owner: v.owner.clone(),
             created_at: v.created_at.clone(),
@@ -2453,6 +2672,7 @@ pub(crate) fn from_v3(
             sync_keys: None,
             audit_head: None,
             browsers: Vec::new(),
+            excluded_link_projects: Vec::new(),
             created_at: now_iso(),
             extra: v3.extra.clone(),
         },

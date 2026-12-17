@@ -1158,3 +1158,62 @@ fn scoped_removal_requires_narrowing_and_accepts_confirmation_from_a_lagging_pee
     assert!(c.sync.pull(&mut c.store, true, false).is_err());
     assert_eq!(a.fingerprint(), b.fingerprint());
 }
+
+#[test]
+fn conflicting_overrides_need_review_and_leave_link_approvals_intact() {
+    use vaultos_core::environments::Lookup;
+
+    let (_root, repo, mut a, mut b) = pair();
+    a.set("Provider", "IMPORTED", "synthetic-base");
+    a.set("Consumer", "OTHER", "synthetic-other");
+    for p in ["Provider", "Consumer"] {
+        a.store
+            .configure_environment(p, "protected-test", Some(true), "human")
+            .unwrap();
+    }
+    a.store
+        .link_item("Consumer", "SHARED", "Provider", "IMPORTED", false, "human")
+        .unwrap();
+    let select = Lookup::named("protected-test");
+    let edit = |d: &mut Dev, value: &str| {
+        d.store
+            .set_item_in(
+                "Provider",
+                &Fields {
+                    key: "IMPORTED".into(),
+                    value: Some(SecretString::new(value)),
+                    ..Default::default()
+                },
+                Some("protected-test"),
+                "human",
+            )
+            .unwrap();
+    };
+    let value = |d: &mut Dev| {
+        d.store
+            .reveal_in("Consumer", "SHARED", &select, "human")
+            .unwrap()
+            .value
+    };
+    edit(&mut a, "synthetic-before");
+    a.push();
+    b.pull();
+    assert!(value(&mut b).expose() == "synthetic-before");
+    edit(&mut a, "synthetic-local");
+    edit(&mut b, "synthetic-remote");
+    edit(&mut b, "synthetic-newest");
+    b.push();
+    let err = a.sync.pull(&mut a.store, true, false).unwrap_err();
+    assert_eq!((err.code, err.conflicts), ("CONFLICTS_PENDING", 1));
+    assert!(value(&mut a).expose() == "synthetic-local");
+    let plan = a.accept();
+    assert_eq!(plan.conflicts[0]["resolution"], "remote");
+    assert!(value(&mut a).expose() == "synthetic-newest");
+    assert!(a.value("Consumer", "SHARED") == "synthetic-base");
+    for private in ["protected-test", "IMPORTED", "SHARED", "synthetic-newest"] {
+        assert!(contains(&repo, private).is_empty());
+    }
+}
+
+#[path = "sync/project_values.rs"]
+mod project_values;

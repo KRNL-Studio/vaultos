@@ -3,6 +3,8 @@
 //! agents or sync. Every non-public call needs the human's unlock and resets the idle timer.
 
 mod reviews;
+#[path = "project_values.rs"]
+mod project_values;
 
 use crate::app::{blocking, lock, App};
 use crate::{export, items, keyring, login, platform, prefs, search, settings, ui, update};
@@ -11,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use vaultos_core::agents::{AccessReview, Wildcards, ALL_SCOPES};
+use vaultos_core::environments::Lookup;
 use vaultos_core::model::HUMAN;
 use vaultos_core::validate::FieldInput;
 use vaultos_core::{Error, Fields, SecretKey, SecretString, Store};
@@ -125,6 +128,11 @@ fn changes(channel: &str) -> bool {
     !matches!(
         channel,
         "projects"
+            | "environments"
+            | "compareEnvironments"
+            | "trashLinks"
+            | "linkedFrom"
+            | "linkSource"
             | "secrets"
             | "reveal"
             | "copy"
@@ -166,6 +174,8 @@ fn changes(channel: &str) -> bool {
             | "secretKeyState"
             | "saveEmergencyKit"
             | "itemHistory"
+            | "previewEnvironmentRemoval"
+            | "previewVersion"
             | "watchtower"
             | "breachCheck"
             | "scanFolder"
@@ -252,6 +262,7 @@ fn field_input(v: &Value) -> Result<FieldInput, String> {
 fn revealed_json(r: &vaultos_core::store::Revealed) -> Value {
     json!({
         "key": r.key,
+        "origin": r.origin,
         "value": r.value.expose(),
         "password": r.password.expose(),
         "provider": r.provider,
@@ -266,13 +277,14 @@ async fn reveal(
     app: &Arc<App>,
     project: String,
     key: String,
+    lookup: Lookup,
 ) -> Result<vaultos_core::store::Revealed, String> {
-    store(app, move |s| s.reveal(&project, &key, HUMAN)).await
+    store(app, move |s| s.reveal_in(&project, &key, &lookup, HUMAN)).await
 }
 
-async fn copy_value(app: &Arc<App>, project: String, key: String) -> Reply {
+async fn copy_value(app: &Arc<App>, project: String, key: String, lookup: Lookup) -> Reply {
     app.gate("copy a secret value").await?;
-    let r = reveal(app, project, key).await?;
+    let r = reveal(app, project, key, lookup).await?;
     let value = if r.value.expose().is_empty() {
         &r.password
     } else {
@@ -282,7 +294,7 @@ async fn copy_value(app: &Arc<App>, project: String, key: String) -> Reply {
         return Err("This key has no value to copy".into());
     }
     let mode = app.copy_secret(value.expose())?;
-    Ok(json!({ "ok": true, "mode": mode }))
+    Ok(json!({ "ok": true, "mode": mode, "origin": r.origin }))
 }
 
 async fn search_items(app: &Arc<App>, q: &Value) -> Reply {
@@ -498,6 +510,10 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             app.lock(true);
             Ok(json!({ "ok": true }))
         }
+        "environments" | "configureEnvironment" | "compareEnvironments" | "linkedFrom"
+        | "previewEnvironmentRemoval" | "removeEnvironment"
+        | "previewVersion" | "restoreVersion"
+        | "linkSource" | "linkSecret" | "renameSecret" | "setAgentEnvironments" => project_values::call(app, channel, a).await,
         "projects" => store(app, |s| s.list_projects())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
@@ -508,38 +524,53 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         }
         "deleteProject" => {
             let id = a.str(0, "project")?;
-            let (id, name) = store(app, move |s| s.delete_project(&id, HUMAN)).await?;
+            let reviewed = a.strings(1, "linked keys")?;
+            let (id, name) = store(app, move |s| {
+                project_values::reviewed_links(s, &id, None, &reviewed)?;
+                s.delete_project(&id, HUMAN)
+            }).await?;
             Ok(json!({ "id": id, "name": name }))
         }
         "secrets" => {
             let p = a.str(0, "project")?;
-            store(app, move |s| s.list_items(&p))
+            let lookup = project_values::lookup(a, 1)?;
+            store(app, move |s| s.list_items_in(&p, &lookup))
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
         "setSecret" => {
             let p = a.str(0, "project")?;
             let fields = item_fields(a.get(1))?;
-            store(app, move |s| s.set_item(&p, &fields, HUMAN))
+            let lookup = project_values::lookup(a, 2)?;
+            store(app, move |s| s.set_item_in(&p, &fields, lookup.environment.as_deref(), HUMAN))
                 .await
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
         }
         "deleteSecret" => {
             let (p, k) = (a.str(0, "project")?, a.str(1, "key")?);
-            store(app, move |s| s.delete_item(&p, &k, HUMAN)).await?;
+            let lookup = project_values::lookup(a, 2)?;
+            let reviewed = a.strings(3, "linked keys")?;
+            store(app, move |s| {
+                project_values::reviewed_links(s, &p, Some(&k), &reviewed)?;
+                match lookup.environment {
+                    Some(name) => s.clear_override(&p, &k, &name, HUMAN),
+                    None => s.delete_item(&p, &k, HUMAN),
+                }
+            }).await?;
             Ok(json!({ "ok": true }))
         }
         "reveal" => {
             app.gate("reveal a secret value").await?;
-            let r = reveal(app, a.str(0, "project")?, a.str(1, "key")?).await?;
+            let r = reveal(app, a.str(0, "project")?, a.str(1, "key")?, project_values::lookup(a, 2)?).await?;
             Ok(revealed_json(&r))
         }
-        "copy" => copy_value(app, a.str(0, "project")?, a.str(1, "key")?).await,
+        "copy" => copy_value(app, a.str(0, "project")?, a.str(1, "key")?, project_values::lookup(a, 2)?).await,
         "search" => search_items(app, a.get(0)).await,
         "trash" => items::trash(app).await,
         "restoreSecret" => items::restore(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "purgeSecret" => items::purge(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "emptyTrash" => items::empty_trash(app).await,
+        "trashLinks" => store(app, |s| Ok(json!(s.linked_from_trash(HUMAN)?))).await,
+        "purgeSecret" => items::purge(app, Some((a.str(0, "project")?, a.str(1, "key")?)), a.strings(2, "linked keys")?).await,
+        "emptyTrash" => items::purge(app, None, a.strings(0, "linked keys")?).await,
         "generate" => items::generate(a.get(0)),
         "generateSshKey" => items::generate_ssh_key(&a.str(0, "comment")?),
         "browsers" => {
@@ -596,13 +627,12 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             items::remove_attachment(app, p, k, id).await
         }
         "itemHistory" => items::item_history(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "restoreVersion" => items::restore_version(app, a.str(0, "history entry")?).await,
         "watchtower" => items::watchtower(app).await,
         "breachCheck" => items::breach_check(app).await,
         "scanFolder" => items::scan_folder(app, handle).await,
         "saveLeakIndex" => items::save_leak_index(app).await,
         "importFile" => items::import_file(app, handle, a.str(0, "project")?).await,
-        "previewEnv" => items::preview_env(app, handle, a.str(0, "project")?).await,
+        "previewEnv" => items::preview_env(app, handle, a.str(0, "project")?, project_values::lookup(a, 1)?.environment).await,
         "importEnv" | "cancelEnv" => items::finish_env(app, a.str(0, "import")?, channel == "importEnv").await,
         "getDesktopPrefs" => Ok(prefs_state(app)),
         "checkUpdate" => update::check(handle).await,
@@ -644,7 +674,7 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "setSecretKey" => set_secret_key(app, handle, a).await,
         "removeSecretKey" => remove_secret_key(app, a).await,
         "saveEmergencyKit" => save_emergency_kit(app, handle, a).await,
-        "export" => export::export_project(app, handle, a.str(0, "project")?).await,
+        "export" => export::export_project(app, handle, a.str(0, "project")?, project_values::lookup(a, 1)?).await,
         "agents" => store(app, |s| s.list_agents())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
@@ -896,7 +926,7 @@ pub async fn quick(
             let (p, k) = (a.str(0, "project")?, a.str(1, "key")?);
             let field = a.opt_str(2).unwrap_or_else(|| "value".into());
             let r = match field.as_str() {
-                "value" => copy_value(&app, p, k).await?,
+                "value" => copy_value(&app, p, k, Lookup::default()).await?,
                 "username" | "email" => {
                     let item = quick_record(&app, p, k).await?;
                     let text = if field == "username" {

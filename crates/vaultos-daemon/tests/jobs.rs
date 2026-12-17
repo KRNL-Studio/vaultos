@@ -462,6 +462,44 @@ fn incremental_project_removal_stops_jobs_even_if_access_is_restored() -> Result
 }
 
 #[test]
+fn dropping_normal_access_stops_a_job_using_fallback_even_if_quickly_restored() -> Result {
+    use vaultos_core::agents::EnvironmentChange;
+
+    let f = Fixture::new()?;
+    let mut body = f.body(TREE);
+    body["environment"] = json!("dev");
+    f.handle
+        .with_store(|s| s.configure_environment("Example", "dev", None, HUMAN))?;
+    let start = || f.agent.request("POST", "/jobs/start", Some(&body));
+    assert!(start().is_err());
+    let grant = |names: &[&str]| {
+        f.handle.with_store(|s| {
+            s.set_agent_environments(
+                &f.agent_id,
+                &EnvironmentChange {
+                    project: "Example".into(),
+                    names: names.iter().map(|n| (*n).to_owned()).collect(),
+                },
+            )
+        })
+    };
+    grant(&["normal", "dev"])?;
+    let reply = start()?;
+    let id = reply["jobId"].as_str().ok_or("missing job id")?;
+    assert_eq!(reply["origins"][0]["source"], "fallback");
+    let ids = pids(&f);
+    grant(&["dev"])?;
+    grant(&["normal", "dev"])?;
+    assert_gone(&ids);
+    f.check_stop(id, "revoked", "system")?;
+    assert_eq!(
+        query(&f.agent, "output", id).expect_err("old job").status,
+        Some(404)
+    );
+    Ok(())
+}
+
+#[test]
 fn removing_an_injected_keys_approval_is_final_for_that_job() -> Result {
     let f = Fixture::new()?;
     let id = f.start(TREE)?;

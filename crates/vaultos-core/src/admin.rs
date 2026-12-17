@@ -6,6 +6,11 @@ use crate::{Error, Fields, Result, SecretString, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod project_values;
+use crate::agents::EnvironmentChange;
+use crate::environments::Lookup;
+pub use project_values::ProjectValues;
+
 const VIA: &str = "admin CLI";
 
 // Only these wire fields may serialize a SecretString.
@@ -29,6 +34,14 @@ pub struct Request {
     #[serde(default, with = "secret")]
     pub secret_key: SecretString,
     pub command: Admin,
+}
+
+/// Only an authenticated human can see or revoke live render authorizations.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WatchQuery {
+    List,
+    Stop { id: String },
 }
 
 /// Job controls are also available to the initiating agent. Only the live owner
@@ -102,6 +115,7 @@ impl ProjectChange {
     deny_unknown_fields
 )]
 pub enum Admin {
+    ProjectValues(ProjectValues),
     Projects,
     Project {
         project: String,
@@ -119,13 +133,19 @@ pub enum Admin {
     },
     Keys {
         project: String,
+        #[serde(default, skip_serializing_if = "Lookup::is_normal")]
+        lookup: Lookup,
     },
     Show {
         project: String,
+        #[serde(default, skip_serializing_if = "Lookup::is_normal")]
+        lookup: Lookup,
         key: String,
     },
     Set {
         project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
         key: String,
         #[serde(with = "secret")]
         value: SecretString,
@@ -135,10 +155,16 @@ pub enum Admin {
     },
     Remove {
         project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirmed: bool,
         key: String,
     },
     ImportEnv {
         project: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
         #[serde(with = "secret")]
         contents: SecretString,
         /// Omit for a preview. A commit must match the owner's review digest.
@@ -168,6 +194,7 @@ pub enum Admin {
     ShareActivity {
         enabled: bool,
     },
+    Watch(WatchQuery),
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -175,6 +202,8 @@ pub enum Admin {
         projects: Option<ProjectChange>,
         roots: Option<Selection>,
         commands: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        environments: Vec<EnvironmentChange>,
     },
     Revoke {
         name: String,
@@ -197,6 +226,7 @@ impl Admin {
             projects,
             roots,
             commands,
+            ..
         } = self
         else {
             return Err(Error::invalid("Expected a grant"));
@@ -241,6 +271,7 @@ impl Admin {
                 projects,
                 roots,
                 commands,
+                environments,
                 ..
             } => {
                 let a = plan.existing().ok_or_else(agent_missing)?;
@@ -258,6 +289,9 @@ impl Admin {
                             }
                         }
                         s.set_agent_access(&a.id, &plan.projects, &plan.roots, plan.wildcards)?;
+                    }
+                    for change in environments {
+                        s.set_agent_environments(&a.id, change)?;
                     }
                     if scopes.is_some() {
                         s.set_agent_scopes(&a.id, &plan.scopes)?;
@@ -282,6 +316,11 @@ impl Admin {
         !matches!(
             self,
             Self::Projects
+                | Self::ProjectValues(
+                    ProjectValues::List { .. }
+                        | ProjectValues::Diff { .. }
+                        | ProjectValues::RemoveEnvironment { expect: None, .. }
+                )
                 | Self::Project { .. }
                 | Self::Keys { .. }
                 | Self::Show { .. }
@@ -294,6 +333,7 @@ impl Admin {
                 | Self::Job(_)
                 | Self::Reviews
                 | Self::Activity(_)
+                | Self::Watch(_)
                 | Self::Pending
         )
     }
@@ -308,6 +348,7 @@ impl Admin {
     pub fn execute_for_owner(self, store: &mut Store, desktop: bool) -> Result<Value> {
         let project_result = |(id, name): (String, String)| json!({ "id": id, "name": name });
         Ok(match self {
+            Self::ProjectValues(op) => op.execute(store)?,
             Self::Projects => json!(store.list_projects()?),
             Self::Project { project } => {
                 let (id, _) = store
@@ -327,15 +368,32 @@ impl Admin {
                 if !confirmed {
                     return Err(Error::invalid("Confirm project deletion with --yes"));
                 }
-                project_result(store.delete_project(&project, HUMAN)?)
+                let links = store.linked_from(&project, None, HUMAN)?;
+                let mut output = project_result(store.delete_project(&project, HUMAN)?);
+                if !links.is_empty() {
+                    output["unavailableLinks"] = json!(links);
+                }
+                output
             }
-            Self::Keys { project } => json!(store.list_items(&project)?),
-            Self::Show { project, key } => json!(store
-                .find_item(&project, &key)?
-                .filter(|i| i.trashed_at.is_empty())
-                .ok_or_else(|| Error::missing_key(&key))?),
+            Self::Keys { project, lookup } => json!(store.list_items_in(&project, &lookup)?),
+            Self::Show {
+                project,
+                key,
+                lookup,
+            } => {
+                let item = store
+                    .find_item_in(&project, &key, &lookup)?
+                    .filter(|i| i.trashed_at.is_empty())
+                    .ok_or_else(|| Error::missing_key(&key))?;
+                let mut reply = json!(item);
+                if item.linked {
+                    reply["linkedTo"] = json!(store.link_source(&project, &key, HUMAN)?);
+                }
+                reply
+            }
             Self::Set {
                 project,
+                environment,
                 key,
                 value,
                 note,
@@ -361,20 +419,52 @@ impl Admin {
                     } else if created {
                         s.create_project(&project, HUMAN)?;
                     }
-                    Ok((created, s.set_item(&project, &fields, HUMAN)?))
+                    Ok((
+                        created,
+                        s.set_item_in(&project, &fields, environment.as_deref(), HUMAN)?,
+                    ))
                 })?;
-                json!({ "project": project, "stored": saved.key, "createdProject": created })
+                let mut output =
+                    json!({ "project": project, "stored": saved.key, "createdProject": created });
+                if let Some(env) = environment {
+                    output["environment"] = json!(env);
+                }
+                output
             }
-            Self::Remove { project, key } => {
-                json!({ "project": project, "removed": store.delete_item(&project, &key, HUMAN)? })
+            Self::Remove {
+                project,
+                key,
+                environment,
+                confirmed,
+            } => {
+                let links = store.linked_from(&project, Some(&key), HUMAN)?;
+                if !links.is_empty() && !confirmed {
+                    return Err(Error::Conflict(format!(
+                        "This change affects linked keys: {}. Review them, then repeat with --yes.",
+                        links.join(", ")
+                    )));
+                }
+                let removed = match &environment {
+                    Some(env) => store.clear_override(&project, &key, env, HUMAN)?,
+                    None => store.delete_item(&project, &key, HUMAN)?,
+                };
+                let mut output = json!({ "project": project, "removed": removed });
+                if let Some(env) = environment {
+                    output["environment"] = json!(env);
+                }
+                if !links.is_empty() {
+                    output["affectedLinks"] = json!(links);
+                }
+                output
             }
             Self::ImportEnv {
                 project,
+                environment,
                 contents,
                 expect,
             } => {
                 let import = crate::env::EnvImport::parse(&contents)?;
-                let preview = import.preview(store, &project)?;
+                let preview = import.preview_in(store, &project, environment.as_deref())?;
                 let digest = store.env_import_digest(&preview, &contents)?;
                 let mut result = json!(preview);
                 if let Some(expected) = &expect {
@@ -419,6 +509,9 @@ impl Admin {
                 }
                 store.decide_access(&reviews, approve, VIA)?;
                 json!({ "approved": approve, "requests": reviews })
+            }
+            Self::Watch(_) => {
+                return Err(Error::invalid("Watches require a running VaultOS owner"))
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
             Self::Activity(_) => {

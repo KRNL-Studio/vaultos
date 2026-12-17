@@ -101,6 +101,14 @@ v, vaultId, kdf {alg, m, t, p, salt}, secretKey ({id} or null), vaultKey, auditK
 meta, projects [{id, key, meta, items [{id, rev, meta, secret}]}], history
 ```
 
+Once a vault uses project environments or linked keys, C includes
+`"requiresProjectValuesV1":true` then `"requiresProjectValuesV2":true` immediately
+after `v`. The first preview included only V1 and still verifies. The requirement stays
+set even if the data persists only in encrypted history. Older v4 readers
+reject unknown outer fields. The environment catalog is sealed in project
+metadata. Link pointers, source approvals and override IDs are sealed in item
+metadata. Override values are inside the item secret box.
+
 Each box is `{"n", "c"}`. VaultOS writes C followed by `,"mac":"…"` before the closing brace.
 Because the MAC covers C rather than the bytes read, the same values with other whitespace or
 field order still verify. It is verified after VK is unwrapped and before anything else is
@@ -255,10 +263,31 @@ as it does on pull. A retired writer's entry needs a signed copy from a
 project recipient and a counter within the signed retirement bound.
 See [the sync guide](../SYNC.md#limit-a-server-to-one-project).
 
+A format 4 manifest can require the project-values extension by signing
+`"syncVersion":"4.2"` with the format 4 context. Readers also accept the
+original `"4.1"` preview using the same context. The repository marker and
+device history remain at 4. A reader that cannot process the extension must
+refuse the signed manifest. Writers propagate the requirement from accepted
+manifests. The optional record hash fields are `overrides`, `link`, `shares` and
+`environmentCatalog`. They are omitted on ordinary records. Each environment
+catalog travels as a separate revisioned record with the reserved item ID
+`vaultos-environments-v1`. An alias and its source-side approval travel under
+their respective project recipients. In 4.2 the alias carries just the hex
+SHA-256 of `vaultos/v4/link`, the source project ID, the source item ID and
+a hex-encoded random 16-byte nonce, separated with NUL bytes. The source
+approval holds the nonce and exact destination IDs. This permits checking
+a match without putting the source IDs in destination metadata.
+See [environments and links](../SYNC.md#environments-and-links).
+
 The local `sync-index.json` keys record hashes with HMAC-SHA256 under
 HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`). The MAC over the
 canonical unsigned index uses the separate `vaultos/v4/sync-index/mac`
-context. For a pending device or scope change, the live index authenticates
+context. The optional `valueBases` table contains device-keyed fingerprints
+of the normal component and each override, bound to the whole-record base.
+It uses the same box format under the `vaultos/v4/sync-index/project-values`
+key with the machine ID as associated data. The override HMAC context is
+`vaultos/v4/sync-index/override`. This keeps environment IDs and associations
+out of the cleartext index. For a pending device or scope change, the live index authenticates
 the Git base and branch, the signed transition and, once prepared, the exact
 commit and candidate index MAC. The candidate index takes effect only after
 the fetched remote branch contains that commit. The old pins survive a

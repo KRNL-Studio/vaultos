@@ -36,7 +36,7 @@
     const button = (name, exact = true) => until(() => [ ...document.querySelectorAll("button, [role=button], .crumb") ].find(b => shown(b) && named(b, name, exact)), `button ${name}`);
     const field = placeholder => until(() => [ ...document.querySelectorAll("input, textarea") ].find(e => shown(e) && e.placeholder === placeholder), `field ${placeholder}`);
     const query = selector => until(() => [ ...document.querySelectorAll(selector) ].find(shown), selector);
-    const text = t => until(() => document.body.innerText.includes(t), `text ${t}`);
+    const text = t => until(() => document.body.innerText.includes(t), t.startsWith("Value:") ? "revealed value" : `text ${t}`);
     const click = async name => (await button(name)).click();
     const fill = (e, v) => {
         e.focus();
@@ -254,6 +254,138 @@
         await button("Example App", false);
     };
 
+    async function projectValuesFlow() {
+        const select = (control, name) => {
+            control.value = name;
+            control.dispatchEvent(new Event("change", { bubbles: true }));
+        };
+        const create = async name => {
+            await click("New environment…");
+            const input = await field("dev, staging or prod");
+            assert(input.labels.length === 1, "environment name has a label");
+            fill(input, name);
+            assert((await query(".environment-box input.chk")).checked === (name === "prod"), "prod starts protected");
+            await click("Create environment");
+            await until(() => document.querySelector(".environment-bar select")?.value === name, "selected environment");
+        };
+        const card = key => document.querySelector(`.secret.card[data-key="${key}"]`);
+        const action = async (key, label) => {
+            const b = await until(() => [ ...card(key).querySelectorAll("button") ].find(b => named(b, label, true)), label);
+            b.click();
+        };
+        await create("dev");
+        await text("Fallback to normal");
+        await action("DEMO_API_KEY", "Set override…");
+        const override = "synthetic-development-override";
+        fill(await query(".environment-box input[type=password]"), override);
+        await click("Save override");
+        await until(() => card("DEMO_API_KEY")?.querySelector(".badge")?.textContent === "Override", "saved override");
+        await action("DEMO_API_KEY", "Reveal");
+        await text("Value: " + override);
+        // Simulate changes arriving while the project screen is already open.
+        await action("DEMO_API_KEY", "Hide");
+        await window.vault.deleteSecret("Example App", "DEMO_API_KEY", { environment: "dev" });
+        await action("DEMO_API_KEY", "Reveal");
+        await until(() => card("DEMO_API_KEY").querySelector("[data-value-source]").textContent === "Fallback to normal", "actual fallback");
+        await action("DEMO_API_KEY", "Hide");
+        await window.vault.setSecret("Example App", { key: "DEMO_API_KEY", value: override }, { environment: "dev" });
+        await action("DEMO_API_KEY", "Reveal");
+        await text("Value: " + override);
+        assert(card("DEMO_API_KEY").querySelector("[data-value-source]").textContent === "Override", "actual override");
+        await window.vault.setSecret("Example App", { key: "DEMO_API_KEY", value: "synthetic-rotated-dev" }, { environment: "dev" });
+        await action("DEMO_API_KEY", "Versions…");
+        await button("Restore this version");
+        const versions = [ ...document.querySelectorAll(".secret.card button") ].filter(b => named(b, "Restore this version", true));
+        versions[1].click();
+        await text("Restore only the dev override.");
+        assert(!document.querySelector(".environment-box").innerText.includes(override), "version review hides values");
+        await click("Restore value");
+        await until(() => card("DEMO_API_KEY") && document.querySelector(".environment-bar select")?.value === "dev", "restore returns to dev");
+        await action("DEMO_API_KEY", "Reveal");
+        await text("Value: " + override);
+        await create("prod");
+        assert(!document.body.innerText.includes(override), "switch hides the previously revealed value");
+        await text("Missing override");
+        assert((await query(".environment-bar input.chk")).disabled, "protected environment stays strict");
+        assert(await failure(window.vault.copy("Example App", "DEMO_API_KEY", { environment: "prod" })), "protected copy cannot fall back");
+        await click("Compare…");
+        await click("Compare");
+        const diff = await query(".environment-diff table");
+        assert(diff.textContent.includes("DEMO_API_KEY") && diff.textContent.includes("Missing"), "compare shows missing keys");
+        assert(!diff.textContent.includes(value) && !diff.textContent.includes(override), "compare shows no secret values");
+        press(diff, "Escape");
+        await until(() => !document.querySelector(".modal"), "dismissed comparison");
+        await create("temporary");
+        await action("DEMO_API_KEY", "Set override…");
+        fill(await query(".environment-box input[type=password]"), override);
+        await click("Save override");
+        await until(() => card("DEMO_API_KEY")?.querySelector("[data-value-source]")?.textContent === "Override", "override to remove");
+        await click("Settings…");
+        await click("Remove environment…");
+        const removed = await query(".environment-review");
+        assert(removed.textContent.includes("DEMO_API_KEY") && !document.querySelector(".environment-box").textContent.includes(override), "value-free removal review");
+        await click("Remove environment");
+        await until(() => document.querySelector(".environment-bar select")?.value === "", "normal after removal");
+        assert(!(await window.vault.environments("Example App")).some(e => e.name === "temporary"), "removed environment");
+        select(await query(".environment-bar select"), "");
+        await button("Link key…");
+        await window.vault.createProject("Shared source");
+        await window.vault.setSecret("Shared source", { key: "ORIGINAL", value: "synthetic-linked-item" });
+        await click("Link key…");
+        const alias = await query(".environment-box input.mono");
+        fill(alias, "ALIAS");
+        await until(() => document.querySelector(".environment-box select:last-of-type") && !document.querySelector(".environment-box .primary").disabled, "link review");
+        await click("Create link");
+        await until(() => card("ALIAS")?.innerText.includes("Linked"), "linked badge");
+        await action("ALIAS", "Reveal");
+        await text("Value: synthetic-linked-item");
+        await action("ALIAS", "Change link…");
+        await until(() => document.querySelectorAll(".environment-box select")[1]?.selectedOptions[0]?.text === "ORIGINAL", "current source key");
+        const source = await query(".environment-box select");
+        assert(source.selectedOptions[0].text === "Shared source", "current source project");
+        press(source, "Escape");
+        await until(() => !document.querySelector(".modal"), "dismissed link");
+        assert(await failure(window.vault.setSecret("Example App", { key: "ALIAS", value: "synthetic" })), "editing cannot turn a link into a new secret");
+        assert(await failure(window.vault.deleteSecret("Shared source", "ORIGINAL")), "deletion requires reviewing dependent links");
+        (await button("Projects", false)).click();
+        (await button("Shared source", false)).click();
+        await action("ORIGINAL", "Move to Trash");
+        await text("Example App/ALIAS");
+        await click("Cancel");
+        await window.vault.deleteSecret("Shared source", "ORIGINAL", {}, [ "Example App/ALIAS" ]);
+        assert((await window.vault.trashLinks()).includes("Example App/ALIAS"), "Trash review lists aliases");
+        assert(await failure(window.vault.purgeSecret("Shared source", "ORIGINAL")), "permanent deletion requires review");
+        assert(await failure(window.vault.emptyTrash()), "emptying the Trash requires review");
+        await window.vault.restoreSecret("Shared source", "ORIGINAL");
+        (await button("Projects", false)).click();
+        (await button("Example App", false)).click();
+        await until(() => card("ALIAS"), "returned to the project");
+    }
+
+    async function agentEnvironmentsFlow() {
+        const project = (await window.vault.projects()).find(p => p.name === "Example App");
+        const { id } = await window.vault.enrolAgent("UI build agent", [ "read" ], [ project.id ], [], {});
+        const agent = async () => (await window.vault.agents()).find(a => a.id === id);
+        await click("Agents");
+        await click("Environments…");
+        const checks = () => [ ...document.querySelectorAll(".environment-box input.chk") ];
+        await until(() => checks().length === 3, "agent environment choices");
+        assert(checks()[0].checked && checks().slice(1).every(c => !c.checked), "agent begins with normal access alone");
+        assert(checks().every(c => c.labels.length), "environment grant checkboxes have labels");
+        checks()[0].click();
+        checks().find(c => c.labels[0].textContent.includes("prod · Protected")).click();
+        await click("Save access");
+        await until(() => !document.querySelector(".modal"), "grant saved");
+        const grant = (await agent()).environmentGrants[project.id];
+        assert(!grant.normal && grant.environments.prod && !grant.environments.dev, "only prod granted");
+        await click("Environments…");
+        await until(() => checks().length === 3, "reopened environment choices");
+        assert(!checks()[0].checked && checks().filter(c => c.checked).length === 1, "grant survives reloading");
+        await click("Cancel");
+        await window.vault.revokeAgent(id);
+        await click("Settings");
+    }
+
     const phases = {
         // Setup, locked IPC, create, reveal, lock, unlock, popups, sync pull, search.
         main: async () => {
@@ -337,12 +469,16 @@
             await text("SYNTH_2FA");
             const saved = (await window.vault.secrets("Example App")).find(s => s.key === "SYNTH_2FA");
             assert(saved.hasOtp && saved.tags.join() === "ci", "saving unchanged keeps the code and tags");
+            await projectValuesFlow();
+            await ui("log", "Project environments, comparison, linked keys and deletion review passed.");
             (await button("Projects", false)).click();
             await click("Watchtower");
             await button("Check now");
             await reviewFlow();
-            // The Secret Key: added after its Emergency Kit is saved, the kit saved again, removed.
             await click("Settings");
+            await agentEnvironmentsFlow();
+            await ui("log", "Explicit desktop environment grants passed.");
+            // The Secret Key: added after its Emergency Kit is saved, the kit saved again, removed.
             fill(await field("Master password"), password);
             await click("Add a Secret Key");
             await button("Replace Secret Key");
@@ -425,7 +561,7 @@
             }
             await ui("finish", {
                 ok: true,
-                report: "Desktop flow passed: setup, locked IPC, create, reveal, lock, unlock, blocked popups, sync pull reason, search, Activity filters, paging and sharing, typed items, Trash, Watchtower, Secret Key and Emergency Kit, Quick Access, close to menu bar, overlapping unlocks, lock before sleep."
+                report: "Desktop flow passed: setup, locked IPC, create, reveal, lock, unlock, blocked popups, sync pull reason, search, Activity filters, paging and sharing, typed items, environments, links, reviews, conflict resolution, Trash, Watchtower, Secret Key and Emergency Kit, Quick Access, close to menu bar, overlapping unlocks, lock before sleep."
             });
         }
     };

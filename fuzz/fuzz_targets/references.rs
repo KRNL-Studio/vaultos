@@ -22,13 +22,18 @@ fuzz_target!(|data: &[u8]| {
                 && s.encode_utf16().count() <= 256
         };
         if storable(project) && storable(item) && storable(field) {
-            let r = SecretRef {
+            let mut r = SecretRef {
+                lookup: Default::default(),
                 project: (*project).to_owned(),
                 item: (*item).to_owned(),
                 field: (*field).to_owned(),
             };
             let again = SecretRef::parse(&r.to_uri()).expect("a reference to stored names parses");
             assert_eq!(again, r);
+            r.lookup.environment = Some("prod".into());
+            r.lookup.strict = true;
+            let named = SecretRef::parse(&r.to_uri()).expect("a named reference parses");
+            assert_eq!(named, r);
         }
     }
     if let Ok(found) = refs::placeholders(text) {

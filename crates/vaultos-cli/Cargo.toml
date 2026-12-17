@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-nix = { version = "0.32", features = ["signal", "term"] }
+nix = { version = "0.32", features = ["signal", "term", "fs"] }
 rpassword = "7"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }

@@ -21,6 +21,7 @@ pub mod canon;
 pub mod crypto;
 pub mod emergency_kit;
 pub mod env;
+pub mod environments;
 pub mod error;
 pub mod format;
 pub mod fs_safe;

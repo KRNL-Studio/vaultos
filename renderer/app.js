@@ -655,7 +655,7 @@ function searchPanel(scroll, revision) {
             row.id = `search-result-${i}`;
             row.querySelector(".tile").textContent = initialOf(item.key);
             row.querySelector(".name").textContent = item.key;
-            row.querySelector(".sub").textContent = [ item.project, item.username || item.email, item.host ].filter(Boolean).join(" · ");
+            row.querySelector(".sub").textContent = [ item.project, item.linked && "Linked", item.username || item.email, item.host ].filter(Boolean).join(" · ");
             if (item.hasValue) {
                 // Inside an option a button would not be reachable, so the keyboard copies with
                 // ⌘⏎ (described on the search field) and this one is for the pointer.
@@ -754,14 +754,17 @@ async function renderProject() {
         }
     }));
     const scroll = el(`<div class="scroll"></div>`);
-    const all = await window.vault.secrets(project);
+    const lookup = view.lookup || {};
+    const [ all, catalog ] = await Promise.all([ window.vault.secrets(project, lookup), window.vault.environments(project) ]);
     if (revision !== renderVersion) return;
     const archivedCount = all.filter(s => s.archived).length;
     const secrets = all.filter(s => !!view.showArchived === !!s.archived).sort((a, b) => (b.favorite ? 1 : 0) - (a.favorite ? 1 : 0));
     scroll.appendChild(el(`<div class="section"><h1 class="label">${esc(project)}${view.showArchived ? " · Archived" : ""}</h1><span class="label">${secrets.length} ${secrets.length === 1 ? "item" : "items"}</span></div>`));
     const actionRow = el(`<div class="actionrow"></div>`);
     const add = el(`<button class="btn primary"><span aria-hidden="true">+</span> Add key</button>`);
+    if (lookup.environment) add.textContent = "Add override";
     add.onclick = () => {
+        if (lookup.environment) return projectValues.override(project, lookup);
         view = {
             name: "secret",
             project: project,
@@ -772,11 +775,13 @@ async function renderProject() {
     const exp = el(`<button class="btn ghost" title="Export as password-protected PDF">Export</button>`);
     exp.onclick = async () => {
         exp.textContent = "Exporting…";
-        const r = await human("exportProject", project);
+        expErr.textContent = "";
+        const r = await human("exportProject", project, lookup).catch(e => ({ error: cleanError(e) }));
         if (revision !== renderVersion) return;
         if (r.ok) {
             exp.textContent = "Exported ✓";
             exp.classList.add("copied");
+            projectValues.reportSkipped(expErr, r.skipped);
         } else if (r.canceled) {
             exp.textContent = "Export";
         } else {
@@ -792,7 +797,7 @@ async function renderProject() {
     dotenv.onclick = async () => {
         dotenv.disabled = true;
         try {
-            if (await importEnvInto(project, importStatus) && revision === renderVersion) {
+            if (await importEnvInto(project, importStatus, lookup) && revision === renderVersion) {
                 view.importResult = importStatus.textContent;
                 render();
             }
@@ -814,7 +819,7 @@ async function renderProject() {
     actionRow.appendChild(add);
     actionRow.appendChild(exp);
     actionRow.appendChild(dotenv);
-    actionRow.appendChild(imp);
+    if (!lookup.environment) actionRow.appendChild(imp);
     if (archivedCount || view.showArchived) {
         const arch = el(`<button class="btn ghost"></button>`);
         arch.textContent = view.showArchived ? "Back to items" : `Archived (${archivedCount})`;
@@ -822,6 +827,7 @@ async function renderProject() {
             view = {
                 name: "project",
                 project: project,
+                lookup,
                 showArchived: !view.showArchived
             };
             render();
@@ -829,19 +835,20 @@ async function renderProject() {
         actionRow.appendChild(arch);
     }
     scroll.appendChild(actionRow);
+    projectValues.toolbar(actionRow, project, catalog, lookup);
     const importStatus = el(`<div class="note import-status" role="status" style="margin:-4px 2px 8px"></div>`);
     if (view.importResult) {
         importStatus.textContent = view.importResult;
         delete view.importResult;
     }
     scroll.appendChild(importStatus);
-    const expErr = el(`<div class="err" style="margin-top:-8px"></div>`);
+    const expErr = el(`<div class="err" role="status" style="margin-top:-8px"></div>`);
     scroll.appendChild(expErr);
     if (!secrets.length) scroll.appendChild(view.showArchived ? el(`<div class="empty"><div class="big">Nothing archived</div></div>`) : el(`<div class="empty"><div class="big">No keys yet</div><p>No keys stored here yet.</p></div>`));
     for (const s of secrets) {
         const prov = providerById(s.provider);
         const sub = [ s.username && `@${esc(s.username)}`, s.email && esc(s.email), s.url && esc(s.url) ].filter(Boolean).join(" · ");
-        const badges = [];
+        const badges = projectValues.badges(s);
         if (s.favorite) badges.push(`<span class="badge fav" title="Favorite">★ Favorite</span>`);
         if (s.kind && s.kind !== "api_key") badges.push(`<span class="badge">${esc(kindLabel(s.kind))}</span>`);
         for (const t of s.tags || []) badges.push(`<span class="badge tag">#${esc(t)}</span>`);
@@ -874,8 +881,9 @@ async function renderProject() {
                 shown = false;
                 return;
             }
-            const r = await human("reveal", project, s.key);
+            const r = await human("reveal", project, s.key, lookup);
             if (revision !== renderVersion) return;
+            projectValues.report(card, r.origin, "Revealed");
             const lines = [ (s.provider === "password" ? "Password: " : "Value: ") + (r.value || "(empty)") ];
             if (r.password) lines.push("Account pw: " + r.password);
             valEl.textContent = lines.join("\n");
@@ -886,9 +894,9 @@ async function renderProject() {
         };
         const copyBtn = el(`<button class="iconbtn">Copy</button>`);
         copyBtn.onclick = async () => {
-            await human("copy", project, s.key);
+            const r = await human("copy", project, s.key, lookup);
             if (revision !== renderVersion) return;
-            announce(`Copied ${s.key}`);
+            projectValues.report(card, r.origin, "Copied");
             copyBtn.textContent = "Copied";
             copyBtn.classList.add("copied");
             setTimeout(() => {
@@ -906,10 +914,7 @@ async function renderProject() {
             render();
         };
         const delBtn = el(`<button class="iconbtn danger" title="Move to the Trash; restore it there within 30 days">Move to Trash</button>`);
-        delBtn.onclick = async () => {
-            await window.vault.deleteSecret(project, s.key);
-            render();
-        };
+        delBtn.onclick = () => projectValues.remove(project, s, lookup);
         const favBtn = el(`<button class="iconbtn" aria-pressed="${!!s.favorite}">${s.favorite ? "Unfavorite" : "Favorite"}</button>`);
         favBtn.onclick = async () => {
             await window.vault.setSecret(project, {
@@ -952,7 +957,8 @@ async function renderProject() {
             };
             ownActions.push(dlg);
         }
-        [ showBtn, copyBtn, editBtn, ...ownActions, favBtn, archBtn, delBtn ].forEach(b => actions.appendChild(b));
+        const normal = [ showBtn, copyBtn, editBtn, ...ownActions, favBtn, archBtn, delBtn ];
+        actions.append(...projectValues.actions(project, s, lookup, catalog, normal));
         scroll.appendChild(card);
     }
     const del = el(`<button class="btn danger" style="margin-top:24px">Delete project</button>`);
@@ -967,15 +973,18 @@ async function renderProject() {
             }, 2800);
             return;
         }
-        await window.vault.deleteProject(project);
+        const reviewed = await projectValues.reviewDelete(project, null, "Delete project");
+        if (!reviewed) return;
+        await window.vault.deleteProject(project, reviewed);
         view = {
             name: "projects"
         };
         render();
         if (revision !== renderVersion) return;
     };
-    scroll.appendChild(del);
+    if (!lookup.environment) scroll.appendChild(del);
     $app.appendChild(scroll);
+    projectValues.focus(scroll);
     if (view.focusKey) {
         const card = [ ...scroll.querySelectorAll(".secret.card") ].find(c => c.dataset.key === view.focusKey);
         view.focusKey = null;
@@ -1852,6 +1861,7 @@ async function renderAgents() {
             };
         };
         [ accessBtn, runBtn, revealScope, reissue, revoke ].forEach(b => actions.appendChild(b));
+        projectValues.agentAccess(actions, a);
         scroll.appendChild(card);
     }
     if (!list.length) scroll.appendChild(el(`<div class="empty"><div class="big">No agents</div><p>Nothing can write to this vault yet.</p></div>`));
@@ -2325,7 +2335,8 @@ async function renderHistory() {
     if (!entries.length) scroll.appendChild(el(`<div class="empty"><div class="big">No changes yet</div><p>Edits to projects and keys will show up here.</p></div>`));
     for (const entry of entries) {
         const row = el(`<div class="secret card"><div class="key">${esc(entry.action)} ${esc(entry.key || "")}</div><p class="note">${esc(entry.ts)} · ${esc(agentLabel(entry.actor))}</p></div>`);
-        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project" ].includes(entry.action)) {
+        if (entry.action === "remove_environment") row.querySelector(".key").textContent = "Removed environment · " + entry.project + " / " + entry.ref;
+        if (!entry.reverted && [ "create_secret", "update_secret", "delete_secret", "update_meta", "trash_secret", "restore_secret", "create_project", "delete_project", "remove_environment" ].includes(entry.action)) {
             const undo = el('<button class="btn ghost sm">Undo</button>');
             undo.onclick = async () => {
                 await window.vault.revert(entry.id);
