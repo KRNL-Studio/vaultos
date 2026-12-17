@@ -31,7 +31,7 @@ pub(super) enum AccessChange {
 }
 
 impl AccessChange {
-    fn from_history(auth: &Authority) -> Result<Self> {
+    pub(super) fn from_history(auth: &Authority) -> Result<Self> {
         Ok(match auth.last_change() {
             Change::Remove { id, .. } => Self::Remove { id: id.clone() },
             Change::Pair { device } => Self::Trust {
@@ -50,7 +50,7 @@ impl AccessChange {
         })
     }
 
-    fn key(&self) -> (&'static str, &str) {
+    pub(super) fn key(&self) -> (&'static str, &str) {
         match self {
             Self::Remove { id } => ("sync_untrust", id),
             Self::Trust { id, .. } => ("sync_trust", id),

@@ -810,3 +810,102 @@ fn a_group_without_controllers_bootstraps_only_the_explicit_migrator() {
         "all"
     );
 }
+
+#[test]
+fn non_git_sync_folder_reports_access_changes_done_and_audits_them() {
+    let root = tempfile::tempdir().expect("test root");
+    let mut owner = Peer::new(root.path(), "Owner");
+    let mut peer = Peer::new(root.path(), "Peer");
+    let mut third = Peer::new(root.path(), "Third");
+    assert!(!owner.sync.git.is_repo());
+    let audits = |p: &Peer| -> Vec<(String, String)> {
+        p.vault
+            .verify_audit()
+            .expect("audit")
+            .1
+            .into_iter()
+            .map(|e| (e.action, e.detail))
+            .collect()
+    };
+
+    peer.sync
+        .approve(&mut peer.vault, &owner.id, &owner.code)
+        .expect("pin owner");
+    let approved = owner
+        .sync
+        .approve_role(&mut owner.vault, &peer.id, &peer.code, Role::AgentServer)
+        .expect("approve");
+    assert_eq!(approved["pending"], false, "{approved}");
+    assert_eq!(approved["delivered"], true, "{approved}");
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&peer.id)));
+
+    third
+        .sync
+        .approve(&mut third.vault, &owner.id, &owner.code)
+        .expect("pin owner");
+    let trusted = owner
+        .sync
+        .trust(
+            &mut owner.vault,
+            &third.keys().identity(),
+            &third.code,
+            Role::AgentServer,
+        )
+        .expect("trust");
+    assert_eq!(trusted["pending"], false, "{trusted}");
+    assert_eq!(trusted["delivered"], true, "{trusted}");
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&third.id)));
+
+    let role = owner
+        .sync
+        .set_role(&mut owner.vault, &peer.id, Role::Owner)
+        .expect("role");
+    assert_eq!(role["delivered"], true, "{role}");
+    assert_eq!(role["pending"], false, "{role}");
+    assert_eq!(role["discarded"], false, "{role}");
+    assert_eq!(peer.role(), "owner");
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_role" && d.contains(&peer.id)));
+
+    owner.put("Private");
+    owner.push();
+    let scoped = owner.set("Private", &["Owner"]).expect("scope");
+    assert_eq!(scoped["delivered"], true, "{scoped}");
+    assert_eq!(scoped["pending"], false, "{scoped}");
+    assert_eq!(scoped["discarded"], false, "{scoped}");
+    assert!(audits(&owner).iter().any(|(a, _)| a == "sync_scope"));
+
+    let removed_remote = owner
+        .sync
+        .untrust_remote(&mut owner.vault, &peer.id)
+        .expect("untrust_remote");
+    assert_eq!(removed_remote["removed"], true, "{removed_remote}");
+    assert_eq!(removed_remote["delivered"], true, "{removed_remote}");
+    assert_eq!(removed_remote["pending"], false, "{removed_remote}");
+    assert_eq!(removed_remote["discarded"], false, "{removed_remote}");
+    assert!(!owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&peer.id));
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_untrust" && d.contains(&peer.id)));
+
+    let removed_local = owner
+        .sync
+        .untrust(&mut owner.vault, &third.id)
+        .expect("untrust");
+    assert_eq!(removed_local["removed"], true, "{removed_local}");
+    assert_eq!(removed_local["delivered"], true, "{removed_local}");
+    assert_eq!(removed_local["pending"], false, "{removed_local}");
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_untrust" && d.contains(&third.id)));
+}
