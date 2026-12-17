@@ -2,6 +2,7 @@
 //! and `run_with_secrets` give a command.
 
 use super::*;
+use crate::activity::Outcome;
 use crate::refs::{SecretRef, MAX_REFS};
 use crate::totp::Totp;
 
@@ -41,7 +42,7 @@ impl Store {
             == keys.len()
     }
 
-    /// Resolves references in order, with one audit entry for all of them. Agents cannot
+    /// Resolves references in order, auditing keys by project. Agents cannot
     /// see archived or trashed items, nor read one-time codes; their scopes are checked by
     /// the caller.
     pub fn resolve_refs(
@@ -56,14 +57,16 @@ impl Store {
             )));
         }
         let mut out = Vec::with_capacity(refs.len());
-        let mut named = Vec::with_capacity(refs.len());
+        let mut local_refs = Vec::with_capacity(refs.len());
+        let mut named = std::collections::BTreeMap::<String, Vec<String>>::new();
         let st = self.state()?;
         let k = &self.open()?.keys;
         let mut missing = Vec::new();
         for r in refs {
             match resolve_ref(st, k, r, actor) {
-                Ok((name, value)) => {
-                    named.push(name);
+                Ok((project, key, value)) => {
+                    local_refs.push(format!("{project}/{key}/{}", r.field));
+                    named.entry(project).or_default().push(key);
                     out.push(value);
                 }
                 Err(Error::NotFound(name)) => {
@@ -84,17 +87,28 @@ impl Store {
                 )))
             }
         }
-        named.dedup();
-        self.audit(
-            "resolve",
-            &format!("{purpose}: {}", named.join(", ")),
-            actor,
-        )?;
+        local_refs.dedup();
+        let evidence = format!("{purpose}: {}", local_refs.join(", "));
+        if named.is_empty() {
+            named.insert(String::new(), Vec::new());
+        }
+        for (project, mut keys) in named {
+            keys.sort();
+            keys.dedup();
+            self.audit_keys_with_evidence(
+                "resolve",
+                actor,
+                &project,
+                keys.iter().map(String::as_str),
+                Outcome::Success,
+                &evidence,
+            )?;
+        }
         Ok(out)
     }
 
     /// A project's approved values, chosen as [`Store::inject`] chooses them, for a
-    /// program's environment. Recorded as one audit entry naming the purpose (the command).
+    /// program's environment. Keep command evidence local.
     pub fn env_values(
         &mut self,
         project: &str,
@@ -103,14 +117,17 @@ impl Store {
         actor: &str,
     ) -> Result<EnvValues> {
         let values = self.approved_values(project, keys)?;
-        self.audit(
+        self.audit_keys_with_evidence(
             "run",
+            actor,
+            &values.project,
+            values.pairs.iter().map(|(k, _)| k.as_str()),
+            Outcome::Recorded,
             &format!(
                 "{} ({} keys): {purpose}",
                 values.project,
                 values.pairs.len()
             ),
-            actor,
         )?;
         Ok(values)
     }
@@ -170,7 +187,7 @@ fn resolve_ref(
     k: &Keys,
     r: &SecretRef,
     actor: &str,
-) -> Result<(String, Zeroizing<String>)> {
+) -> Result<(String, String, Zeroizing<String>)> {
     let missing = || Error::not_found(r.to_uri());
     let pi = st.project(&r.project).map_err(|_| missing())?;
     let p = &st.projects[pi];
@@ -231,6 +248,9 @@ fn resolve_ref(
             }
         }
     };
-    let name = format!("{}/{}/{}", p.meta.name, i.meta.key, r.field);
-    Ok((name, Zeroizing::new(value)))
+    Ok((
+        p.meta.name.clone(),
+        i.meta.key.clone(),
+        Zeroizing::new(value),
+    ))
 }

@@ -111,13 +111,76 @@ update VaultOS).
 
 ## Audit log
 
-`audit-v4.log` is one JSON entry per line: `seq`, `at`, `actor`, `action`, `detail` (control
-characters replaced, at most 1024 characters), `prev` (hex SHA-256 of the previous line; 64 zeros
-for the first) and `sig`: Ed25519 over `"vaultos/v4/audit"` ‖ 0x00 ‖ vault id ‖ 0x00 ‖ the
+`audit-v4.log` has one JSON entry per line with `seq`, `at`, `actor`, `action`,
+`detail`, `prev` and `sig`. The `prev` field is the hex SHA-256 of the previous
+line, or 64 zeros for the first. The signature uses Ed25519 over `"vaultos/v4/audit"` ‖ 0x00 ‖ vault id ‖ 0x00 ‖ the
 entry's JSON without `sig`. The 32-byte signing seed is random and sealed in the vault
 (`auditSeed`); its public key is in the file in the clear (`auditKey`), so the log can be
 checked without unlocking. The vault metadata keeps the last entry's sequence and hash, so truncating the log or
-rewriting it without the seed is detected when the vault is unlocked. Entries hold no values.
+rewriting it without the seed is detected when the vault is unlocked.
+
+The writer replaces control characters and limits each field to 1024
+characters. For runs, resolutions, injections, imports and some reveals, the
+detail can contain two such fields. A typed header precedes the original local evidence, separated
+by a JSON-escaped U+001F. Earlier writers stripped that character. The
+entire detail is signed. The reader discards the suffix before projecting
+metadata. The writer never inserts secret values, but raw commands, paths and
+diagnostics can contain sensitive text supplied by a caller.
+
+### Owner activity receipts
+
+The optional format 4 sync stream uses separate files in `audit/`. Its absence
+does not invalidate the record manifests. The publisher checks the local chain
+and selects only typed names, actions, actors, outcomes, sequence numbers and
+timestamps. It never forwards an original line or its free-form detail.
+
+* A batch in sequence order has `group` (device-history root), `device`,
+  `vault`, `previous`, `last` and `events`. The two endpoints are
+  `{seq,hash}` checkpoints on the original signed log. The audit key signs
+  `vaultos/v4/audit-projection/1` followed by NUL and the compact JSON in
+  Rust struct order. The signature authenticates the selection of fields.
+  Recipients cannot reconstruct or verify the withheld raw lines.
+* Serialize `{batch,signature}`, pad with spaces to a 256-byte boundary
+  and encrypt with age to the X25519 keys of the owners in the verified
+  membership history. No adaptive compression combines attacker-controlled
+  names and private metadata. Sizes still leak approximate lengths. Store at
+  `audit/DEVICE-FIRST.age` with the first sequence as 16 lowercase hex digits.
+* `audit/DEVICE.json` contains `{head,signature}`. The pinned sync Ed25519
+  key signs `vaultos/v4/sync-audit-head/1` followed by NUL and canonical JSON
+  of `head`. This binds the group, device, vault, audit public key, original
+  checkpoint, revision, publication time, sharing setting, latest checkpoint,
+  secret manifest counter, any restart or retention boundary and the ordered
+  parts. Each part names its first and last sequence, final chain hash,
+  SHA-256 ciphertext digest and the device-history prefix naming its audience.
+  An explicit signed pause suppresses the warning when later secret manifests
+  arrive without a new activity checkpoint.
+  A receiver checks the sync signature against the signed device history,
+  then checks the enclosed audit signature, sequence and links. It compares
+  overlaps and the latest checkpoint with its private receipts. A full window
+  of 384 segments may drop only an old prefix. The signed boundary records
+  the last expired sequence and its membership history. The receiver checks
+  the audience before reporting lost coverage. An audit-signed resume event
+  identifies a pause. Other unexplained holes are integrity failures.
+* A restart binds the old device-wide checkpoint, a verified local starting
+  checkpoint and a recording time. The receiver verifies the original local
+  sequence and audit signature before mapping each new row to
+  `previous.seq + (local.seq - start.seq)`. Received rows never change their
+  sequence. The owner retains earlier restart mappings when the window rolls.
+  A writer that cannot verify the local log can sign an unavailable status
+  without advancing its sequence.
+* Before a fetch, the publisher sets aside uncommitted activity files and
+  restores the committed versions. A leftover segment can complete an older
+  committed checkpoint only if the signed digest matches and the audience
+  is still current. The writer checks the exact header and segment bytes
+  against the Git commit before pinning them.
+* The owner keeps original ciphertext under `activity-segments/SHA256.age`.
+  `activity-state.enc` seals the certified heads, ranges, digests and
+  verification status with the normal raw XChaCha20-Poly1305 box, using the
+  group root as associated data and the sync index key derivation with
+  purpose `activity`. A publisher also pins its own checkpoint here.
+  Rollback detection assumes an intact local archive. It cannot establish
+  a tail the receiver never observed or tell whether a compromised writer
+  truthfully recorded a new event.
 
 ## Tokens and local keys
 

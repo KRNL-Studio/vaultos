@@ -6,6 +6,8 @@
 
 #[path = "vaultos/conflicts.rs"]
 mod conflicts;
+#[path = "vaultos/audit.rs"]
+mod audit;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/health.rs"]
@@ -120,6 +122,8 @@ enum Command {
     /// Inspect or stop any agent's jobs through the unlocked owner (requires the password)
     #[command(subcommand)]
     Job(vaultos_cli::JobCommand),
+    /// Read and verify activity on this device and the owner's paired devices
+    Audit(audit::Args),
     /// List projects
     Projects,
     /// List a project's key names and metadata
@@ -550,6 +554,9 @@ struct Ctx {
     data_dir: PathBuf,
     password_stdin: bool,
     secret_key_file: Option<PathBuf>,
+    // Only a follower spans repeated owner connections. Keep its credentials
+    // in memory for this command, still authenticating each fresh read.
+    follow_key: Option<std::sync::OnceLock<Option<SecretKey>>>,
     stop_backend: bool,
 }
 
@@ -745,6 +752,17 @@ impl Ctx {
     }
 
     fn read_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
+        let Some(cache) = &self.follow_key else {
+            return self.load_secret_key(required);
+        };
+        if let Some(key) = cache.get() {
+            return Ok(key.clone());
+        }
+        let key = self.load_secret_key(required)?;
+        Ok(cache.get_or_init(|| key).clone())
+    }
+
+    fn load_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
         if let Some(file) = &self.secret_key_file {
             let bytes = zeroize::Zeroizing::new(fs_safe::read_regular(file, 256)?);
             let text = std::str::from_utf8(&bytes)
@@ -936,6 +954,10 @@ impl Ctx {
                 let mut open = self.unlock_owned(self.store()?, lock, password)?;
                 let mut first = true;
                 operation(&mut |command| {
+                    // Reading evidence must never trigger a save or reset a damaged log.
+                    if let Admin::Activity(query) = command {
+                        return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
+                    }
                     // Preserve the usual human-unlock cleanup, except for previews.
                     if first
                         && !matches!(
@@ -1349,7 +1371,8 @@ impl Ctx {
         for (name, bytes) in index.into_iter().chain(log) {
             fs_safe::atomic_write(&target.join(name), &bytes)?;
         }
-        say("Encrypted vault, audit log and sync index backed up. Restoring needs the password and Secret Key; agent tokens and machine credentials were not copied.")
+        vaultos_sync::activity::backup(dir, target)?;
+        say("Encrypted vault, audit log, sync index and received activity backed up. Restoring needs the password and Secret Key. Agent tokens and machine credentials were not copied.")
     }
 
     fn rotate_password(&self) -> Result<()> {
@@ -1741,6 +1764,8 @@ fn run(cli: Cli) -> Result<()> {
         data_dir,
         password_stdin: cli.password_stdin,
         secret_key_file: cli.secret_key_file,
+        follow_key: matches!(&cli.command, Command::Audit(args) if args.follow)
+            .then(std::sync::OnceLock::new),
         stop_backend: cli.stop_backend,
     };
     match cli.command {
@@ -1776,6 +1801,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
+        Command::Audit(args) => audit::run(&ctx, args),
         Command::Projects => ctx.admin(Admin::Projects),
         Command::Project(command) => ctx.admin(match command {
             ProjectCommand::Show { project } => Admin::Project { project },

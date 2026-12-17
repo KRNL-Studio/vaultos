@@ -103,6 +103,7 @@ struct State {
     sent: Option<usize>,
     conflicts: usize,
     peer_problems: Vec<String>,
+    activity_warnings: Vec<String>,
     discarded_changes: Vec<Value>,
     running: bool,
     /// The daemon is stopping: no new round starts.
@@ -135,6 +136,11 @@ impl State {
     }
 
     fn received(&mut self, plan: &vaultos_sync::Plan) {
+        self.activity_warnings = plan
+            .activity_warnings
+            .iter()
+            .map(|p| p.message.clone())
+            .collect();
         self.received = Some(json!({
             "added": plan.added.len(),
             "updated": plan.updated.len(),
@@ -173,6 +179,14 @@ pub(crate) fn settings(store: &Store) -> (bool, u64) {
 }
 
 impl AutoSync {
+    pub(crate) fn activity(
+        &self,
+        store: &Store,
+        query: &vaultos_core::activity::Query,
+    ) -> vaultos_core::Result<vaultos_sync::activity::Page> {
+        Sync::new(store.data_dir(), &self.repo).activity(store, query)
+    }
+
     pub fn new(repo: PathBuf) -> AutoSync {
         AutoSync {
             repo,
@@ -187,6 +201,7 @@ impl AutoSync {
                 sent: None,
                 conflicts: 0,
                 peer_problems: Vec::new(),
+                activity_warnings: Vec::new(),
                 discarded_changes: Vec::new(),
                 running: false,
                 stopping: false,
@@ -265,6 +280,7 @@ impl AutoSync {
             "conflicts": s.conflicts,
             "peerStalled": !s.peer_problems.is_empty(),
             "peerProblems": s.peer_problems,
+            "activityWarnings": s.activity_warnings,
         })
     }
 
@@ -478,7 +494,7 @@ impl AutoSync {
         }
         let was_halted = self.st().halted;
         let attempt_at = now_iso();
-        let outcome = self.attempt(shared, pull_only);
+        let outcome = self.attempt(shared, pull_only, manual);
         let (unlocked, discarded) = shared.with_store(|store| {
             let sync = Sync::new(store.data_dir(), &self.repo);
             (
@@ -529,6 +545,9 @@ impl AutoSync {
                 }
                 let sent = pushed["written"].as_u64().unwrap_or(0) as usize;
                 s.received(&plan);
+                if let Some(warning) = pushed["activityWarning"].as_str() {
+                    s.activity_warnings.push(warning.to_owned());
+                }
                 s.sent = Some(sent);
                 s.conflicts = 0;
                 s.peer_problems = problems;
@@ -601,6 +620,7 @@ impl AutoSync {
         &self,
         shared: &Shared,
         pull_only: bool,
+        manual: bool,
     ) -> Result<(vaultos_sync::Plan, Option<Value>, Vec<String>), SyncError> {
         let data_dir = shared.data_dir.clone();
         let sync = Sync::new(&data_dir, &self.repo);
@@ -645,10 +665,11 @@ impl AutoSync {
                 .unwrap_or_default()
                 .to_owned();
             let packets = shared.remote.packets(shared, store, &sync);
-            let staged = sync.stage_with_approvals(
+            let staged = sync.stage_round(
                 store,
                 Some(&format!("autosync from {id}")),
                 packets.as_deref(),
+                manual,
             );
             if staged.is_err() && store.is_unlocked() {
                 let _ = sync.flush_control_audit(store);

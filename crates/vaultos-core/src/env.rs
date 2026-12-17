@@ -217,10 +217,12 @@ impl EnvImport {
             for fields in &self.0 {
                 s.set_item(&id, fields, HUMAN)?;
             }
-            s.audit(
+            s.audit_keys(
                 "import",
-                &format!("{}: {} keys", reviewed.project, self.0.len()),
                 HUMAN,
+                &reviewed.project,
+                reviewed.keys.iter().map(String::as_str),
+                crate::activity::Outcome::Success,
             )
         })
     }

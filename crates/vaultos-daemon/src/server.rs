@@ -950,6 +950,13 @@ fn human_admin(
                 return remote::owner(shared, store, Some((&id, choice))).map(Reply::ok);
             }
             let connect = matches!(command, Admin::Connect { dry_run: false, .. });
+            if let Admin::Activity(query) = command {
+                let page = shared
+                    .autosync
+                    .activity(store, &query)
+                    .map_err(|e| Reply::from_error(&e))?;
+                return Ok(Reply::ok(serde_json::json!(page)));
+            }
             if let Admin::Job(query) = command {
                 let result = shared
                     .jobs

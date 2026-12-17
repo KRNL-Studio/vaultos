@@ -145,6 +145,7 @@ fn changes(channel: &str) -> bool {
             | "decideRemote"
             | "previewEnv"
             | "cancelEnv"
+            | "activity"
             | "history"
             | "chooseFolder"
             | "syncStatus"
@@ -748,6 +749,17 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         }
         "pending" | "reviewCount" | "revealPending" | "decidePending"
         | "syncConflicts" | "revealConflict" | "syncResolve" => reviews::call(app, channel, a).await,
+        "activity" => {
+            let query = serde_json::from_value(a.get(0).clone()).map_err(|_| "Invalid activity filter")?;
+            let page = store(app, move |s| vaultos_sync::activity::read(s, &query)).await?;
+            Ok(json!(page))
+        }
+        "setActivitySharing" => {
+            let enabled = a.get(0).as_bool().ok_or("Choose whether to share activity")?;
+            app.gate("change activity sharing").await?;
+            store(app, move |s| s.set_activity_sharing(enabled)).await?;
+            Ok(json!({ "sharing": enabled }))
+        }
         "history" => {
             let limit = a.get(0).as_u64().unwrap_or(100).clamp(1, 1000) as usize;
             store(app, move |s| s.list_history(limit))

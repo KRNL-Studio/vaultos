@@ -267,6 +267,64 @@ transition cannot authorize an operation. Local password authorization remains
 available for eligible commands. For the limits of Git delivery, see
 [remote approval security](../SECURITY.md#remote-approvals).
 
+## Activity across devices
+
+Open **Projects → Activity** on an owner device, or run
+[`vaultos audit`](AGENTS.md#read-activity). Each device keeps its full
+signed log locally. It shares new entries by default when paired. Existing
+installations start at their first push with this version. There is no upload
+of the earlier log. Each encrypted segment goes only to the owners in the
+verified device list, independently of project access. An agent server can
+read its own local activity. It cannot open another device's activity.
+
+To pause, turn off **Share this device’s activity** on the sending device or
+run `vaultos audit --sharing off` there. Resume with `--sharing on`.
+Entries recorded during the pause stay local. Owners see the pause and any
+resulting gap. This setting does not turn on automatic sync or background
+access. Ranges recorded before this device became an owner count as
+excluded. Removing or demoting a device cannot revoke earlier copies.
+Owners keep already received history with removed devices marked **removed**.
+
+Automatic rounds attach new activity to signed heartbeat commits, usually
+within 15 minutes while devices are online and polling. Idle activity
+adds no commits. A manual push or `sync now` can send waiting entries sooner.
+The Git tree keeps up to 384 segments per sender. That covers four days
+at one segment per 15 minutes. Frequent manual pushes or a busy device can
+shorten that period. Each segment holds at most 256 entries and at most
+128 KiB before encryption. One round sends at most eight segments.
+Git history can retain old ciphertext indefinitely. The repository
+reveals device ids, sequence ranges, sharing status, upload times and
+approximate sizes. Project names, key names and actions are encrypted.
+
+Order follows each device's sequence even if its clock runs backwards. The
+display uses recorded times to merge devices and flags large clock differences
+or delivery delays over 15 minutes. Times on different machines cannot prove
+the order of simultaneous events.
+
+If verification fails, expand the status or run `vaultos audit --verify`.
+Compare each affected device, sequence and trusted time with the sending
+device’s local log. Preserve a [backup](RECOVERY.md) before making changes.
+Verification lists failures first. An intentional pause and missed retention
+window appear as separate gaps. A gap cannot hide a later failure.
+
+A device that loses its log or restores an older copy signs a restart
+checkpoint. Activity shows the restart time and keeps the earlier receipts.
+New entries follow them in the device timeline even when the local file
+started again at entry one. When the numbers differ, each row also shows
+the entry number in the local log (`localSeq` in JSON).
+If the device cannot verify the local file yet,
+it can send a signed warning. The owner also sees a warning if a newer
+verified secret manifest arrives without a matching activity checkpoint,
+unless the device signed a pause. Secret records still sync and undergo their
+own checks. An idle group adds no activity commits.
+
+The owner's private receipts pin the device's certified audit key, ranges and
+accepted ciphertext. A compromised server can conceal events or lie about
+future entries, but it cannot replace received history on an intact owner.
+The owner cannot detect a withheld tail it never saw. Restoring or losing the
+owner's local receipts also loses their protection against replay. See the
+[signature and storage details](audit/CRYPTO.md#audit-log).
+
 ## Routine use
 
 | Command | What it does |

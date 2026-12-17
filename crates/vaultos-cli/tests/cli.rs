@@ -2322,3 +2322,5 @@ mod onboarding;
 
 #[path = "cli/remote.rs"]
 mod remote;
+#[path = "cli/activity.rs"]
+mod activity;

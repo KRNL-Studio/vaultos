@@ -259,6 +259,32 @@ desktop actions such as enrolling an agent, re-issuing a token or approving keys
 for Touch ID or the master password; only the human can answer. Touch ID guards the
 window, not agent tokens or the API.
 
+## Read activity as the human
+
+The human opens **Projects → Activity** or runs `vaultos audit`. This needs
+the master password and any Secret Key, even with a running owner. The agent
+CLI, Quick Access and MCP cannot read the log. Never request a raw log,
+password or Secret Key in chat. Local logs can include commands or errors.
+
+```sh
+vaultos audit --device Laptop --agent codex --project "Example App"
+vaultos audit --key STRIPE_KEY --action reveal --outcome success --json
+vaultos audit --since 2026-01-01 --until 2026-01-31
+vaultos audit --follow --limit 0
+vaultos audit --verify
+```
+
+An owner sees received activity across paired devices. A server sees its own.
+The sending device shares new activity with owners by default during normal
+sync. The human can pause with `vaultos audit --sharing off` and resume with
+`--sharing on`. Paused entries stay local. Use `--device local` for this
+machine. `--verify` checks all devices even when filtering. Exit 2 means
+an integrity problem, a restart or a device syncing secrets without updating
+activity. Exit 3 means coverage is incomplete because of a pause, retention
+or a pending report. Compare the listed times and sequences with a private
+backup. Never paste raw log lines into chat. They can contain commands, paths
+and diagnostics. An activity warning alone does not stop secret sync.
+
 ## Troubleshooting
 
 | Symptom | Action |
@@ -292,8 +318,8 @@ vaultos backup /absolute/new/dated-backup-directory
 ```
 
 Use the correct `VAULTOS_DATA_DIR` when nondefault. This copies `vault.enc`, the
-audit log and the sync index (the memory of which sync manifests were seen); the
-sync keys are inside the vault. No tokens are copied. Choose a new directory for
+audit log, the sync index and the encrypted archive of received activity.
+The sync keys are inside the vault. No tokens are copied. Choose a new directory for
 each snapshot. Keep backups private and on encrypted storage; do not upload them
 to the public source repository.
 
@@ -307,7 +333,7 @@ do not put real passwords into chat, tool arguments, or shell pipelines.
 
 With an unlocked headless owner, the human can use `projects`, `project`,
 `keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
-`approve`, `deny`, `pending` and `job` without stopping service.
+`approve`, `deny`, `pending`, `audit` and `job` without stopping service.
 With a paired agent server and automatic sync, the human reviews supported
 changes on an owner desktop or presses Enter to authorize locally. Only
 the human supplies the master password and any required Secret Key. Never use these commands to grant your own access or approve

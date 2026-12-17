@@ -341,7 +341,7 @@ Each `grant` prints the resulting `projectNames`, project IDs in `projects` and 
 
 `vaultos inject` replaces its target using human authority. The agent's `inject` merges by default. For human `inject` and `run --project`, use `--keys A,B` or repeat `--keys` to require individual approved keys. Missing keys and unresolved `vault://` references fail before output, file replacement or command startup.
 
-`rotate-password` takes the new password on the second line with `--password-stdin`. It refreshes [managed Linux auto-unlock](LINUX-SERVER.md#lock-rotate-or-remove) when configured for this vault. `vaultos backup` copies `vault.enc`, the audit log and the sync index, never tokens or other credentials. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
+`rotate-password` takes the new password on the second line with `--password-stdin`. It refreshes [managed Linux auto-unlock](LINUX-SERVER.md#lock-rotate-or-remove) when configured for this vault. `vaultos backup` copies `vault.enc`, the audit log, the sync index and the encrypted activity archive. It excludes tokens and machine credentials. Run `vaultos help COMMAND` for each command's options. Sync commands are in [the sync guide](SYNC.md).
 
 [Sync device scopes](SYNC.md#limit-a-server-to-one-project) control which
 machines can decrypt and update each project. Every new project defaults to
@@ -455,6 +455,65 @@ vaultos approve --all                         # check the displayed projects and
 `vaultos start` runs `vaultosd` in the background and sends its messages (never values) to `vaultosd.log` (mode 0600) in the data directory. `vaultos status`, `lock` and `stop` talk to it. `vaultosd --idle-lock-minutes N` locks after N minutes without a request.
 
 `vaultosd` (like the app) listens on `vaultosd.sock` in the data directory and writes `daemon.json` (mode 0600) with the socket's path, its process id and a random session token. When the data directory's path is too long for a socket, the socket goes in `$XDG_RUNTIME_DIR/vaultos`, else in `vaultos-UID` in the temporary folder; that folder must be a real directory owned by you with no group or other access, or the owner refuses to start. The socket accepts only peers running as your user. Browsers cannot reach a Unix socket, and requests with browser headers are refused anyway.
+
+### Read activity
+
+Open **Projects → Activity** in the unlocked desktop app. Select a device
+or outcome, open **More filters** for names and dates, then choose **Apply
+filters**. Expand the verification summary for the status of each device.
+**Refresh** includes new entries already received. **Load older entries**
+continues from the last displayed sequence on each device.
+
+The human CLI requires the master password and any Secret Key, even with an
+unlocked owner. Agent tokens, MCP and Quick Access cannot read activity.
+
+```sh
+vaultos audit
+vaultos audit --agent codex --project "Example App" --key STRIPE_KEY
+vaultos audit --device local --action reveal --outcome success --json
+vaultos audit --since 2026-01-01 --until 2026-01-31 --limit 100
+vaultos audit --since 2026-01-01T12:00:00Z --device Laptop
+vaultos audit --follow --limit 0 --json
+vaultos audit --verify
+vaultos audit --sharing off
+vaultos audit --sharing on
+```
+
+The default is the newest 50 matches. Names are exact, ignoring ASCII
+case. Use an agent name or id, a device label or id, or `local` for this
+device. Bounds include both ends. The CLI accepts UTC dates and RFC 3339
+timestamps with an offset. The desktop takes local times. Outcomes are
+`success`, `denied`, `failed`, `pending` and `recorded`. The last means
+the entry has no final result. Audit records can precede a save or a program
+exit. An entry alone does not prove the operation completed.
+
+`--json` includes verification, per-device status and matching entries.
+`--follow` prints the initial matches oldest first and then new arrivals
+until interrupted, one JSON object per entry with `--json`. Use `--limit 0`
+to start with new arrivals. The follower keeps the password and any Secret
+Key in memory for the command and authenticates each read. Stop it with
+Ctrl+C when finished. Reading does not pull from Git. `--verify`
+checks the entire log and all received device histories even when filtering.
+It lists failures for each device, with the first affected entry and a trusted
+time when available. It never repairs a log.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Verified, with no known gaps in the history available to this owner |
+| 2 | Integrity problem, log restart or activity stopped while secrets kept syncing |
+| 3 | No integrity failure, but some activity was paused, expired or has yet to arrive |
+
+In JSON, inspect each device’s `problems` and `gaps`. The available entries
+can be `verified` even when coverage is incomplete (`complete` is false).
+Entries outside this device’s time as an owner count as `excluded`.
+See [activity across devices](SYNC.md#activity-across-devices) for coverage
+and timing limits.
+
+Activity shows names, action codes and outcomes. It leaves out values, paths,
+commands, diagnostics and free-form explanations. Older entries may lack a
+key or project. Store sensitive data only in secret fields. Keep raw logs
+private. They retain local command lines, reference fields, injection paths
+and diagnostics, which can contain sensitive text.
 
 ## Approval relay
 

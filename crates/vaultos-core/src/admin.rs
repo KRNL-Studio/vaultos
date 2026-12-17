@@ -164,6 +164,10 @@ pub enum Admin {
         approve: bool,
     },
     Job(JobQuery),
+    Activity(Box<crate::activity::Query>),
+    ShareActivity {
+        enabled: bool,
+    },
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -289,6 +293,7 @@ impl Admin {
                 | Self::AccessRequests
                 | Self::Job(_)
                 | Self::Reviews
+                | Self::Activity(_)
                 | Self::Pending
         )
     }
@@ -416,6 +421,13 @@ impl Admin {
                 json!({ "approved": approve, "requests": reviews })
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
+            Self::Activity(_) => {
+                return Err(Error::invalid("Activity needs the owner’s sync reader"))
+            }
+            Self::ShareActivity { enabled } => {
+                store.set_activity_sharing(enabled)?;
+                json!({ "sharing": store.shares_activity()? })
+            }
             Self::Enroll(ref request) => {
                 if desktop {
                     return Err(Error::forbidden(
