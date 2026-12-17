@@ -184,7 +184,7 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| Error::Format(e.to_string()))
 }
 
-fn decode(segment: &str) -> Result<String> {
+pub(crate) fn decode(segment: &str) -> Result<String> {
     percent_encoding::percent_decode_str(segment)
         .decode_utf8()
         .map(|s| s.into_owned())
@@ -260,6 +260,12 @@ pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<
     let token = req.agent_token.as_deref().unwrap_or("");
     match store.authenticate_agent(token) {
         Ok(Some(a)) => {
+            if a.one_use() && req.target == "/jobs/start" {
+                return Err(Reply::error(403, "Use run for a one-use enrollment. A background job needs an active credential for supervision."));
+            }
+            if req.method != "GET" || req.target.split('?').next() != Some("/whoami") {
+                store.claim_enrollment(&a)?;
+            }
             store.note_agent_seen(&a.id);
             Ok(a)
         }
@@ -272,11 +278,24 @@ pub(crate) fn agent_of(store: &mut Store, req: &Request) -> std::result::Result<
 }
 
 pub fn handle(store: &mut Store, req: &Request) -> Reply {
+    handle_with(store, req, |_, _, _| {})
+}
+
+/// Let the owning daemon queue a value-free key review for the actual
+/// authenticated caller, even if its single-use token has now been spent.
+pub(crate) fn handle_with(
+    store: &mut Store,
+    req: &Request,
+    applied: impl FnOnce(&mut Store, &Agent, &mut Reply),
+) -> Reply {
     if let Err(r) = ready(store) {
         return r;
     }
     let relay = req.method == "POST" && req.target == "/pending/decide";
     let agent = if relay {
+        if req.agent_token.is_some() {
+            return Reply::error(403, "Agents cannot approve pending keys");
+        }
         None
     } else {
         match agent_of(store, req) {
@@ -293,7 +312,13 @@ pub fn handle(store: &mut Store, req: &Request) -> Reply {
         Some(a) => route(store, a, req, &body, &req.grants),
     };
     match result {
-        Ok(v) => Reply::ok(v),
+        Ok(v) => {
+            let mut reply = Reply::ok(v);
+            if let Some(agent) = &agent {
+                applied(store, agent, &mut reply);
+            }
+            reply
+        }
         Err(e) => Reply::from_error(&e),
     }
 }
@@ -331,6 +356,7 @@ impl Ctx<'_> {
     /// The agent has `name` somewhere: enrolled with it, or granted it on some project.
     fn scope(&self, name: &str) -> Result<()> {
         if self.agent.has_scope(name)
+            || self.agent.scoped(None, Some(name))
             || self
                 .grants
                 .iter()
@@ -345,7 +371,8 @@ impl Ctx<'_> {
     fn can(&self, id: &str, scope: &str) -> bool {
         (self.agent.has_scope(scope)
             && (self.agent.allowed_project(id) || self.created.borrow().iter().any(|c| c == id)))
-            || self.grants.iter().any(|g| g.allows(id, scope))
+            || self.agent.scoped(Some(id), Some(scope))
+            || self.grants.iter().any(|g| g.use_for(id, scope))
     }
 
     /// The agent has `name` on this project.
@@ -372,6 +399,7 @@ impl Ctx<'_> {
         match found {
             Some((id, name))
                 if self.agent.allowed_project(&id)
+                    || self.agent.scoped(Some(&id), None)
                     || self.grants.iter().any(|g| g.project_id == id) =>
             {
                 Ok((id, name))
@@ -442,7 +470,7 @@ fn route(
     let cx = Ctx {
         agent,
         actor: agent_ref(&agent.id),
-        grants: grants.iter().filter(|g| g.agent_id == agent.id).collect(),
+        grants: grants.iter().filter(|g| g.belongs_to(agent)).collect(),
         created: std::cell::RefCell::default(),
     };
     let (path, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
@@ -459,6 +487,9 @@ fn route(
                 "anyRoot": agent.any_root,
                 "runCommands": agent.run_commands,
                 "grants": cx.grants,
+                "projectAccess": agent.project_access(store),
+                "credentialExpiresAt": agent.credential_expiry(),
+                "oneUse": agent.one_use(),
             }))
         }
         ("GET", "/projects") => {
@@ -494,6 +525,9 @@ fn route(
             cx.scope("read")?;
             let mut out = Vec::new();
             for p in store.pending_approvals_as(&cx.actor)? {
+                if p.owner != cx.actor {
+                    continue;
+                }
                 let id = store.find_project(&p.project)?.map(|(id, _)| id);
                 if cx.allowed(id.as_deref(), "read") {
                     out.push(p);
@@ -591,6 +625,7 @@ pub(crate) struct RunGrant {
     pub agent_id: String,
     pub agent_name: String,
     token_hash: SecretString,
+    pub(crate) once_until: Option<std::time::Instant>,
     project_id: String,
     cwd: PathBuf,
     entry: String,
@@ -601,13 +636,17 @@ impl RunGrant {
     pub(crate) fn valid(&self, store: &Store, agent: &Agent, grants: &[Grant]) -> bool {
         agent.id == self.agent_id
             && agent.revoked_at.is_none()
-            && agent.token_hash == self.token_hash.expose()
+            && agent.credential_hash() == Some(self.token_hash.expose())
             && agent.run_commands.contains(&self.entry)
             && (agent.any_root || agent.roots.iter().any(|r| self.cwd.starts_with(r)))
             && ((agent.has_scope("run") && agent.allowed_project(&self.project_id))
+                || agent.scoped(Some(&self.project_id), Some("run"))
+                || self
+                    .once_until
+                    .is_some_and(|end| end > std::time::Instant::now())
                 || grants
                     .iter()
-                    .any(|g| g.agent_id == agent.id && g.allows(&self.project_id, "run")))
+                    .any(|g| !g.once && g.belongs_to(agent) && g.allows(&self.project_id, "run")))
             && store.run_keys_approved(&self.project_id, &self.keys)
     }
 }
@@ -662,11 +701,7 @@ fn authorized_plan<T>(
     let cx = Ctx {
         agent: &agent,
         actor: agent_ref(&agent.id),
-        grants: req
-            .grants
-            .iter()
-            .filter(|g| g.agent_id == agent.id)
-            .collect(),
+        grants: req.grants.iter().filter(|g| g.belongs_to(&agent)).collect(),
         created: std::cell::RefCell::default(),
     };
     build(store, &cx, &body)
@@ -738,7 +773,12 @@ fn plan(
         grant: RunGrant {
             agent_id: cx.agent.id.clone(),
             agent_name: cx.agent.name.clone(),
-            token_hash: SecretString::new(cx.agent.token_hash.clone()),
+            token_hash: SecretString::new(
+                cx.agent
+                    .credential_hash()
+                    .ok_or_else(|| deny("Enrollment expired"))?,
+            ),
+            once_until: cx.grants.iter().find_map(|g| g.claimed_until()),
             project_id: id,
             cwd: cwd.clone(),
             entry: entry.to_owned(),

@@ -11,11 +11,13 @@ use crate::server::{Confirm, Confirming, Shared};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use vaultos_core::agents::ALL_SCOPES;
+use vaultos_core::admin::{Admin, ProjectChange};
+use vaultos_core::agents::{Agent, ALL_SCOPES};
 use vaultos_core::model::{agent_ref, HUMAN};
+use vaultos_core::SecretString;
 
 pub const DEFAULT_MINUTES: u64 = 15;
 pub const MAX_MINUTES: u64 = 60;
@@ -32,6 +34,12 @@ pub struct Grant {
     pub project: String,
     pub scopes: Vec<String>,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+    #[serde(skip)]
+    consumed: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    credential: Option<SecretString>,
     #[serde(skip)]
     until: Instant,
     #[serde(skip)]
@@ -43,8 +51,79 @@ impl Grant {
         self.project_id == project_id && self.scopes.iter().any(|s| s == scope)
     }
 
+    pub(crate) fn belongs_to(&self, agent: &Agent) -> bool {
+        self.agent_id == agent.id
+            && self
+                .credential
+                .as_ref()
+                .is_none_or(|h| Some(h.expose()) == agent.credential_hash())
+    }
+
+    /// A single request can check several keys or scopes. All checks and
+    /// the next live() snapshot are serialized by the owner's store lock.
+    pub(crate) fn use_for(&self, project: &str, scope: &str) -> bool {
+        if self.until <= Instant::now() || !self.allows(project, scope) {
+            return false;
+        }
+        if let Some(used) = &self.consumed {
+            used.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub(crate) fn claimed_until(&self) -> Option<Instant> {
+        self.consumed
+            .as_ref()
+            .filter(|v| v.load(Ordering::Acquire))
+            .map(|_| self.until)
+    }
+
     pub(crate) fn expires_in(&self) -> Duration {
         self.until.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Resolve names under the same store lock as a grant edit. Only discard
+/// in-memory access once the matching encrypted change has committed.
+pub(crate) enum Revocations {
+    All,
+    Projects(Vec<String>),
+}
+
+impl Revocations {
+    pub(crate) fn for_command(
+        command: &Admin,
+        store: &vaultos_core::Store,
+    ) -> vaultos_core::Result<Self> {
+        Ok(match command {
+            Admin::Enroll(_)
+            | Admin::Revoke { .. }
+            | Admin::Grant {
+                scopes: Some(_), ..
+            }
+            | Admin::Grant {
+                projects: Some(ProjectChange::Replace(_)),
+                ..
+            } => Self::All,
+            Admin::Grant {
+                projects: Some(ProjectChange::Edit { remove, .. }),
+                ..
+            } => Self::Projects(store.grant_project_ids(remove)?),
+            _ => Self::Projects(Vec::new()),
+        })
+    }
+
+    pub(crate) fn apply(self, access: &Access, agent_id: &str) {
+        match self {
+            Self::All => {
+                access.end(agent_id, None);
+            }
+            Self::Projects(ids) => {
+                for id in ids {
+                    access.end(agent_id, Some(&id));
+                }
+            }
+        }
     }
 }
 
@@ -69,8 +148,39 @@ impl Access {
     /// The grants still in force while the vault's lock count is `locks`.
     pub(crate) fn live(&self, locks: u64) -> Vec<Grant> {
         let mut g = lock(&self.grants);
-        g.retain(|g| g.locks == locks && g.until > Instant::now());
+        g.retain(|g| g.locks == locks && g.until > Instant::now() && g.claimed_until().is_none());
         g.clone()
+    }
+
+    /// One credit across the whole reviewed set, including multi-project
+    /// connection requests. It cannot outlive the session or a token change.
+    pub(crate) fn once(
+        &self,
+        agent: &Agent,
+        projects: &[(String, String)],
+        scopes: &[String],
+        locks: u64,
+        ttl: Duration,
+    ) {
+        let Some(hash) = agent.credential_hash() else {
+            return;
+        };
+        let consumed = Arc::new(AtomicBool::new(false));
+        let until = Instant::now() + ttl;
+        let expires_at = vaultos_core::model::iso_after(ttl);
+        lock(&self.grants).extend(projects.iter().map(|(id, name)| Grant {
+            agent_id: agent.id.clone(),
+            agent: agent.name.clone(),
+            project_id: id.clone(),
+            project: name.clone(),
+            scopes: scopes.to_vec(),
+            expires_at: expires_at.clone(),
+            once: true,
+            consumed: Some(consumed.clone()),
+            credential: Some(SecretString::new(hash)),
+            until,
+            locks,
+        }));
     }
 
     pub(crate) fn set_confirm(&self, confirm: Option<Confirm>) {
@@ -86,11 +196,11 @@ impl Access {
     }
 }
 
-struct Ask {
-    project: String,
-    scopes: Vec<String>,
-    minutes: u64,
-    reason: String,
+pub(crate) struct Ask {
+    pub project: String,
+    pub scopes: Vec<String>,
+    pub minutes: u64,
+    pub reason: String,
 }
 
 fn parse(body: &[u8]) -> Result<Ask, Reply> {
@@ -183,11 +293,13 @@ pub(crate) async fn request(
             );
         }
     }
-    let Some(confirm) = lock(&shared.access.confirm).clone() else {
-        return Reply::error(
-            503,
-            "No one can confirm access requests here. Ask the human to grant access in the app or with `vaultos agents grant`",
-        );
+    let confirm = lock(&shared.access.confirm).clone();
+    let Some(confirm) = confirm else {
+        return tokio::task::spawn_blocking(move || {
+            crate::remote::access(&shared, agent, ask, pid)
+        })
+        .await
+        .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     };
     if shared.confirming.swap(true, Ordering::SeqCst) {
         return Reply::error(429, "Another request is waiting for confirmation");
@@ -248,6 +360,9 @@ pub(crate) async fn request(
                 project,
                 scopes,
                 expires_at: vaultos_core::model::iso_after(ttl),
+                once: false,
+                consumed: None,
+                credential: None,
                 until: Instant::now() + ttl,
                 locks,
             })

@@ -308,6 +308,11 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let error = receiver
+        .owner
+        .owner("POST", "/remote/available", None)
+        .expect_err("cannot request while halted");
+    assert_eq!(error.status, Some(503));
     assert_eq!(sa.git.head(), sb.git.head(), "no push after rejection");
     drop(receiver);
     let mut verified = Store::new(server.join("data")).expect("synthetic store");
@@ -318,3 +323,6 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         assert!(verified.find_item("Example", key).expect("find").is_some());
     }
 }
+
+#[path = "sync_nudge/remote.rs"]
+mod remote;

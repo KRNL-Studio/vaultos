@@ -11,6 +11,7 @@ pub mod browser;
 pub mod enrollment;
 pub mod human;
 mod jobs;
+mod remote;
 pub mod server;
 pub mod ssh_agent;
 pub mod unlock;
