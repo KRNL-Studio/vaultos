@@ -433,7 +433,9 @@ exit. An entry alone does not prove the operation completed.
 `--json` includes verification, per-device status and matching entries.
 `--follow` prints the initial matches oldest first and then new arrivals
 until interrupted, one JSON object per entry with `--json`. Use `--limit 0`
-to start with new arrivals. Reading does not pull from Git. `--verify`
+to start with new arrivals. The follower keeps the password and any Secret
+Key in memory for the command and authenticates each read. Stop it with
+Ctrl+C when finished. Reading does not pull from Git. `--verify`
 checks the entire log and all received device histories even when filtering,
 reports the first problem on each and exits 2 if verification is incomplete.
 It never repairs a log. See [activity across devices](SYNC.md#activity-across-devices)

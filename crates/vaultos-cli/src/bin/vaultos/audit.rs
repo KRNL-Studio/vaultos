@@ -39,7 +39,7 @@ pub(super) struct Args {
     json: bool,
     /// Keep reading new entries until interrupted
     #[arg(long, conflicts_with = "stop_backend")]
-    follow: bool,
+    pub(super) follow: bool,
     /// Check every signature, link and receipt, regardless of filters. Exit 2 on a problem
     #[arg(long)]
     verify: bool,

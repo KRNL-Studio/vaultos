@@ -537,6 +537,9 @@ struct Ctx {
     data_dir: PathBuf,
     password_stdin: bool,
     secret_key_file: Option<PathBuf>,
+    // Only a follower spans repeated owner connections. Keep its credentials
+    // in memory for this command, still authenticating each fresh read.
+    follow_key: Option<std::sync::OnceLock<Option<SecretKey>>>,
     stop_backend: bool,
 }
 
@@ -729,6 +732,17 @@ impl Ctx {
     }
 
     fn read_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
+        let Some(cache) = &self.follow_key else {
+            return self.load_secret_key(required);
+        };
+        if let Some(key) = cache.get() {
+            return Ok(key.clone());
+        }
+        let key = self.load_secret_key(required)?;
+        Ok(cache.get_or_init(|| key).clone())
+    }
+
+    fn load_secret_key(&self, required: bool) -> Result<Option<SecretKey>> {
         if let Some(file) = &self.secret_key_file {
             let bytes = zeroize::Zeroizing::new(fs_safe::read_regular(file, 256)?);
             let text = std::str::from_utf8(&bytes)
@@ -1610,6 +1624,8 @@ fn run(cli: Cli) -> Result<()> {
         data_dir,
         password_stdin: cli.password_stdin,
         secret_key_file: cli.secret_key_file,
+        follow_key: matches!(&cli.command, Command::Audit(args) if args.follow)
+            .then(std::sync::OnceLock::new),
         stop_backend: cli.stop_backend,
     };
     match cli.command {

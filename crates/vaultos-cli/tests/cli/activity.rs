@@ -163,10 +163,18 @@ fn activity_verify_reports_first_damage_even_outside_filters_and_never_repairs()
 #[test]
 fn activity_follow_releases_the_lock_streams_matches_and_stops_on_damage() {
     let env = Env::with_vault();
-    seed(&env);
+    let key = vaultos_core::SecretKey::generate();
+    let kit = env.path("one-time-key-file");
+    vaultos_core::fs_safe::atomic_write(Path::new(&kit), key.display().expose().as_bytes())
+        .unwrap();
+    seed(&env)
+        .set_secret_key(&SecretString::new(PW), None, Some(&key))
+        .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
         .args([
             "--password-stdin",
+            "--secret-key-file",
+            &kit,
             "audit",
             "--follow",
             "--verify",
@@ -194,9 +202,11 @@ fn activity_follow_releases_the_lock_streams_matches_and_stops_on_damage() {
     });
     let first = receive.recv_timeout(Duration::from_secs(10));
     // This separate owner must be able to open and append while following.
-    let off = env.admin(&["audit", "--sharing", "off"]);
+    let off = env.admin(&["--secret-key-file", &kit, "audit", "--sharing", "off"]);
+    // The follower must authenticate again without a second key prompt or read.
+    std::fs::remove_file(&kit).unwrap();
     let mut store = Store::new(&env.data).unwrap();
-    store.unlock(&SecretString::new(PW), None).unwrap();
+    store.unlock(&SecretString::new(PW), Some(&key)).unwrap();
     store
         .audit("reveal", "Example App/SECOND", "human")
         .unwrap();
