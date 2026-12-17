@@ -96,6 +96,10 @@ pub struct ProjectFile {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct VaultFile {
     pub v: u64,
+    /// Older v4 readers deny unknown envelope fields. Keep this authenticated reader
+    /// requirement once used, even if the last link survives only in encrypted history.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_project_values_v1: bool,
     pub vault_id: String,
     pub kdf: KdfHeader,
     pub secret_key: Option<SecretKeyHeader>,
@@ -115,6 +119,9 @@ pub struct VaultFile {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultMeta {
+    /// Local only. A stale copy of an excluded project cannot supply a linked value.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_link_projects: Vec<String>,
     #[serde(default)]
     pub settings: Map<String, Value>,
     #[serde(default)]
@@ -145,6 +152,8 @@ pub struct AuditHead {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_catalog: Option<crate::environments::Catalog>,
     pub name: String,
     pub owner: String,
     pub created_at: String,

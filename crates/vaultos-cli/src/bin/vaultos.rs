@@ -6,6 +6,13 @@
 
 #[path = "vaultos/connect.rs"]
 mod connect;
+#[path = "vaultos/environments.rs"]
+mod environments;
+#[path = "vaultos/watch.rs"]
+mod watch;
+use vaultos_cli::project_values;
+use vaultos_core::admin::ProjectValues;
+use vaultos_core::environments::Lookup;
 #[path = "vaultos/health.rs"]
 mod health;
 #[path = "vaultos/pair.rs"]
@@ -55,6 +62,8 @@ change the vault directly need it to themselves: quit the desktop app, or pass -
 to stop vaultosd first."
 )]
 struct Cli {
+    #[command(flatten)]
+    values: project_values::Options,
     /// Read the master password from stdin (rotate-password: the new one on the next line)
     #[arg(long, global = true)]
     password_stdin: bool,
@@ -111,8 +120,30 @@ enum Command {
     /// Inspect or stop any agent's jobs through the unlocked owner (requires the password)
     #[command(subcommand)]
     Job(vaultos_cli::JobCommand),
+    /// List or stop live render watches through the unlocked owner
+    #[command(subcommand)]
+    Watch(watch::Command),
     /// List projects
     Projects,
+    /// Manage named environments and compare keys without showing values
+    #[command(subcommand, visible_alias = "environment")]
+    Env(environments::EnvironmentCommand),
+    /// Approve a link to one value in another project, including current matching environments
+    Link {
+        project: String,
+        key: String,
+        source_project: String,
+        source_key: String,
+        /// Replace or review an existing link. Never overwrites a stored value
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Rename a key in place, preserving links
+    Rename {
+        project: String,
+        key: String,
+        name: String,
+    },
     /// List a project's key names and metadata
     Keys { project: String },
     /// Show one item's metadata without revealing its value
@@ -126,7 +157,13 @@ enum Command {
     /// Replace an existing key's value, using the same input as add
     Edit(SetItem),
     /// Move a key to the Trash
-    Remove { project: String, key: String },
+    Remove {
+        project: String,
+        key: String,
+        /// Confirm after reviewing affected links. With --env remove just the override
+        #[arg(long)]
+        yes: bool,
+    },
     /// Import an absolute .env file. Shows new and overwritten key names, never values
     ///
     /// Confirm the listed changes on the terminal. With --password-stdin, saving
@@ -179,6 +216,8 @@ enum Command {
         template: PathBuf,
         #[arg(short, long, value_name = "PATH")]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        watch: watch::Options,
     },
     /// Look for the vault's values in files, in what is staged for the next commit, or in Git
     /// history, using a saved index of keyed hashes (no values are stored). Exits 1 when it
@@ -452,6 +491,9 @@ enum AgentsCommand {
         /// Remove one project by name or ID, keeping the others (repeatable)
         #[arg(long = "remove-project", value_name = "P", conflicts_with_all = ["projects", "all_projects", "no_projects"])]
         remove_projects: Vec<String>,
+        /// Replace the environments granted for one project (repeatable). Include normal to allow fallback
+        #[arg(long, value_name = "PROJECT=normal,dev")]
+        environments: Vec<String>,
         /// Remove every project grant
         #[arg(long, conflicts_with = "projects")]
         no_projects: bool,
@@ -519,6 +561,7 @@ enum SecretKeyCommand {
 }
 
 struct Ctx {
+    lookup: Lookup,
     data_dir: PathBuf,
     password_stdin: bool,
     secret_key_file: Option<PathBuf>,
@@ -909,6 +952,8 @@ impl Ctx {
         #[serde(rename_all = "camelCase")]
         struct Review {
             project: String,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            environment: Option<String>,
             created_project: bool,
             new_keys: Vec<String>,
             overwritten_keys: Vec<String>,
@@ -922,6 +967,7 @@ impl Ctx {
         let contents = vaultos_core::env::read_import(file)?;
         let result = self.with_admin(self.admin_owner()?, None, |send| {
             let preview = send(Admin::ImportEnv {
+                environment: self.lookup.environment.clone(),
                 project: project.clone(),
                 contents: contents.clone(),
                 expect: None,
@@ -956,6 +1002,7 @@ impl Ctx {
             // Never reopen the path after review. The owner rechecks this
             // snapshot against the current project under its store lock.
             send(Admin::ImportEnv {
+                environment: self.lookup.environment.clone(),
                 project,
                 contents,
                 expect: Some(review.digest),
@@ -987,6 +1034,7 @@ impl Ctx {
                 return Err(Fail::usage("No value was received"));
             }
             Ok(Admin::Set {
+                environment: self.lookup.environment.clone(),
                 project,
                 key,
                 value,
@@ -1289,6 +1337,7 @@ fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
             access,
             add_projects,
             remove_projects,
+            environments,
             no_projects,
             no_roots,
             run_commands,
@@ -1316,13 +1365,20 @@ fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
                 "Use either --any-root or --roots/--no-roots",
             )?;
             let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
-            if projects.is_none() && roots.is_none() && scopes.is_none() && commands.is_none() {
+            let environments = environments::grants(&environments)?;
+            if projects.is_none()
+                && roots.is_none()
+                && scopes.is_none()
+                && commands.is_none()
+                && environments.is_empty()
+            {
                 return Err(Fail::usage(
-                    "Specify --scopes, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
+                    "Specify --scopes, --environments, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
                 ));
             }
             ctx.admin(Admin::Grant {
                 name,
+                environments,
                 scopes,
                 projects,
                 roots,
@@ -1556,6 +1612,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let data_dir = vaultos_core::paths::default_data_dir()?;
     let ctx = Ctx {
+        lookup: environments::options(cli.values, &cli.command)?,
         data_dir,
         password_stdin: cli.password_stdin,
         secret_key_file: cli.secret_key_file,
@@ -1580,6 +1637,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),
         Command::Stop => ctx.stop(),
+        Command::Watch(command) => watch::admin(&ctx, command),
         Command::Job(command) => {
             if ctx.stop_backend {
                 return Err(Fail::usage(
@@ -1604,11 +1662,44 @@ fn run(cli: Cli) -> Result<()> {
                 confirmed: yes,
             },
         }),
-        Command::Keys { project } => ctx.admin(Admin::Keys { project }),
-        Command::Show { project, key } => ctx.admin(Admin::Show { project, key }),
+        Command::Env(command) => ctx.admin(command.admin()),
+        Command::Link {
+            project,
+            key,
+            source_project,
+            source_key,
+            replace,
+        } => ctx.admin(Admin::ProjectValues(ProjectValues::Link {
+            project,
+            key,
+            source: source_project,
+            source_key,
+            replace,
+        })),
+        Command::Rename { project, key, name } => {
+            ctx.admin(Admin::ProjectValues(ProjectValues::Rename {
+                project,
+                key,
+                name,
+            }))
+        }
+        Command::Keys { project } => ctx.admin(Admin::Keys {
+            project,
+            lookup: ctx.lookup.clone(),
+        }),
+        Command::Show { project, key } => ctx.admin(Admin::Show {
+            project,
+            key,
+            lookup: ctx.lookup.clone(),
+        }),
         Command::Add(item) => ctx.set_item(item, false),
         Command::Edit(item) => ctx.set_item(item, true),
-        Command::Remove { project, key } => ctx.admin(Admin::Remove { project, key }),
+        Command::Remove { project, key, yes } => ctx.admin(Admin::Remove {
+            project,
+            key,
+            environment: ctx.lookup.environment.clone(),
+            confirmed: yes,
+        }),
         Command::Import {
             project,
             file,
@@ -1628,11 +1719,17 @@ fn run(cli: Cli) -> Result<()> {
             let format = vaultos_core::env::Format::parse(&format)?;
             let mut open = ctx.open()?;
             let keys = keys.as_deref().map(list);
-            emit(
-                &open
-                    .store
-                    .inject(&project, &file, format, false, keys.as_deref(), HUMAN)?,
-            )
+            emit(&open.store.inject_in(
+                &project,
+                &file,
+                vaultos_core::store::InjectOptions {
+                    format,
+                    merge: false,
+                    keys: keys.as_deref(),
+                    lookup: &ctx.lookup,
+                },
+                HUMAN,
+            )?)
         }
         Command::ImportItems { project, file } => {
             if !file.is_absolute() {
@@ -1684,7 +1781,11 @@ fn run(cli: Cli) -> Result<()> {
                 .and_then(|()| out.flush())
                 .map_err(|_| Fail::new("cannot write to stdout"))
         }
-        Command::Render { template, output } => ctx.render(&template, output.as_deref()),
+        Command::Render {
+            template,
+            output,
+            watch,
+        } => ctx.render(&template, output.as_deref(), watch),
         Command::Scan {
             paths,
             staged,
@@ -1982,17 +2083,29 @@ impl Ctx {
         env: Option<(&str, Option<&[String]>)>,
         purpose: &str,
     ) -> Result<Got> {
+        let mut refs = refs.to_vec();
+        for r in &mut refs {
+            r.apply_lookup(&self.lookup)?;
+        }
+        if env.is_some() {
+            self.lookup.validate()?;
+        }
         let client = self.owner_client();
         if client.live(Duration::from_millis(1500)).is_none() {
             let mut open = self.open()?;
             let values = if refs.is_empty() {
                 Vec::new()
             } else {
-                open.store.resolve_refs(refs, purpose, HUMAN)?
+                let found = open.store.resolve_with_origins(&refs, purpose, HUMAN)?;
+                project_values::report(&found.origins);
+                found.values
             };
             let (env, held) = match env {
                 Some((project, keys)) => {
-                    let e = open.store.env_values(project, keys, purpose, HUMAN)?;
+                    let e =
+                        open.store
+                            .env_values_in(project, keys, &self.lookup, purpose, HUMAN)?;
+                    project_values::report(&e.origins);
                     (e.pairs, e.held_for_approval)
                 }
                 None => (Vec::new(), Vec::new()),
@@ -2007,13 +2120,19 @@ impl Ctx {
             "refs": refs.iter().map(SecretRef::to_uri).collect::<Vec<_>>(),
             "purpose": purpose,
         });
+        if refs.iter().any(|r| !r.lookup.is_normal()) {
+            body["requireProjectValues"] = json!(true);
+        }
         if let Some((project, keys)) = env {
+            project_values::add_selection(&mut body, &self.lookup);
             body["env"] = json!({ "project": project });
             if let Some(k) = keys {
                 body["env"]["keys"] = json!(k);
             }
         }
         let reply = self.ask_owner(&client, body)?;
+        project_values::report_reply(&reply)?;
+        project_values::report_reply(&reply["env"])?;
         let text = |v: &Value| Zeroizing::new(v.as_str().unwrap_or_default().to_owned());
         let values = reply["values"]
             .as_array()
@@ -2173,7 +2292,7 @@ impl Ctx {
         }
     }
 
-    fn render(&self, template: &Path, output: Option<&Path>) -> Result<()> {
+    fn render(&self, template: &Path, output: Option<&Path>, watch: watch::Options) -> Result<()> {
         let template =
             std::path::absolute(template).map_err(|_| Fail::usage("Invalid template path"))?;
         let bytes = Zeroizing::new(fs_safe::read_regular(&template, MAX_TEMPLATE)?);
@@ -2181,6 +2300,11 @@ impl Ctx {
             std::str::from_utf8(&bytes).map_err(|_| Fail::new("The template is not UTF-8 text"))?;
         let found = refs::placeholders(text)?;
         let wanted: Vec<SecretRef> = found.iter().map(|p| p.reference.clone()).collect();
+        if watch.watch {
+            let output = output.ok_or_else(|| Fail::usage("--watch needs an output file"))?;
+            let output = self.render_target(output)?;
+            return watch.run(self, &template, text, &found, output);
+        }
         let values = if wanted.is_empty() {
             Vec::new()
         } else {
@@ -2198,6 +2322,12 @@ impl Ctx {
                 .and_then(|()| out.flush())
                 .map_err(|_| Fail::new("cannot write to stdout"));
         };
+        let output = self.render_target(output)?;
+        fs_safe::atomic_write(&output, rendered.as_bytes())?;
+        emit(&json!({ "output": output, "references": found.len() }))
+    }
+
+    fn render_target(&self, output: &Path) -> Result<PathBuf> {
         let output = std::path::absolute(output).map_err(|_| Fail::usage("Invalid output path"))?;
         let (Some(folder), Some(name)) = (output.parent(), output.file_name()) else {
             return Err(Fail::usage("Invalid output path"));
@@ -2214,9 +2344,7 @@ impl Ctx {
         {
             return Err(Fail::usage("Cannot write over vault data"));
         }
-        let output = folder.join(name);
-        fs_safe::atomic_write(&output, rendered.as_bytes())?;
-        emit(&json!({ "output": output, "references": found.len() }))
+        Ok(folder.join(name))
     }
 
     /// `vaultos run`: references in env files and in this environment, and a project's

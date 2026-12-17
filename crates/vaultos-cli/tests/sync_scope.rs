@@ -8,6 +8,9 @@ use vaultos_core::crypto::{b64, sign_ed25519, unb64_array};
 use vaultos_core::secret::Key32;
 use vaultos_core::{KdfParams, SecretString, Store};
 
+#[path = "sync_scope/project_values.rs"]
+mod project_values;
+
 const PASSWORD: &str = "synthetic-scope-vault";
 
 struct Device {
@@ -83,9 +86,9 @@ impl Device {
         d
     }
 
-    fn run(&self, args: &[&str], value: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_vaultos"))
-            .arg("--password-stdin")
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vaultos"));
+        cmd.arg("--password-stdin")
             .args(args)
             .env("VAULTOS_DATA_DIR", &self.data)
             .env("VAULTOS_SYNC_REPO", &self.repo)
@@ -101,10 +104,22 @@ impl Device {
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start CLI");
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, args: &[&str], value: &str) -> Output {
+        let mut child = self.command(args).spawn().expect("start CLI");
         writeln!(child.stdin.take().expect("stdin"), "{PASSWORD}\n{value}").expect("send input");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait().expect("poll CLI").is_none() {
+            if std::time::Instant::now() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Timed out waiting for CLI");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         child.wait_with_output().expect("finish CLI")
     }
 

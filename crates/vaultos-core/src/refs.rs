@@ -2,6 +2,7 @@
 //! it holds `/`, `%` or spaces. They stand in for values in environment variables (`vaultos
 //! run`) and in templates as `{{ vault://… }}` (`vaultos render`).
 
+use crate::environments::Lookup;
 use crate::error::{Error, Result};
 
 pub const SCHEME: &str = "vault://";
@@ -20,6 +21,7 @@ pub struct SecretRef {
     /// `value` (the default), `password`, `username`, `email`, `url`, `note`, `otp`, or a
     /// custom field's label or id.
     pub field: String,
+    pub lookup: Lookup,
 }
 
 impl SecretRef {
@@ -32,6 +34,25 @@ impl SecretRef {
         let rest = text.trim().strip_prefix(SCHEME).ok_or_else(bad)?;
         // The limit is on each decoded part, which `to_uri` may write three times as long, so
         // anything VaultOS writes it reads back.
+        let mut lookup = Lookup::default();
+        let rest = match rest.rsplit_once('?') {
+            // Keep older references containing a literal question mark in a
+            // project, key or field. A trailing query reserves the env syntax.
+            Some((path, query)) if query.contains('=') && !query.contains('/') => {
+                for part in query.split('&') {
+                    match part.split_once('=') {
+                        Some(("env", name)) if lookup.environment.is_none() => {
+                            lookup.environment = Some(name.to_owned());
+                        }
+                        Some(("strict", "true")) if !lookup.strict => lookup.strict = true,
+                        _ => return Err(Error::invalid("Use ?env=NAME and optional &strict=true in a vault reference. Encode literal ? as %3F.")),
+                    }
+                }
+                lookup.validate()?;
+                path
+            }
+            _ => rest,
+        };
         if rest.len() > 3 * (3 * MAX_PART) + 2 {
             return Err(bad());
         }
@@ -48,11 +69,13 @@ impl SecretRef {
         };
         match parts.as_slice() {
             [p, i] => Ok(SecretRef {
+                lookup,
                 project: decode(p)?,
                 item: decode(i)?,
                 field: "value".into(),
             }),
             [p, i, f] => Ok(SecretRef {
+                lookup,
                 project: decode(p)?,
                 item: decode(i)?,
                 field: decode(f)?,
@@ -61,21 +84,44 @@ impl SecretRef {
         }
     }
 
+    /// Command-line options may tighten a reference. Conflicting environments fail closed.
+    pub fn apply_lookup(&mut self, lookup: &Lookup) -> Result<()> {
+        if let Some(name) = &lookup.environment {
+            if self.lookup.environment.as_ref().is_some_and(|n| n != name) {
+                return Err(Error::invalid(
+                    "Reference and command select different environments",
+                ));
+            }
+            self.lookup.environment = Some(name.clone());
+        }
+        self.lookup.strict |= lookup.strict;
+        self.lookup.validate()
+    }
+
     /// The reference as text, encoding what would not survive parsing.
     pub fn to_uri(&self) -> String {
         const PART: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
             .add(b' ')
             .add(b'/')
             .add(b'%')
+            .add(b'?')
             .add(b'{')
             .add(b'}');
         let enc = |s: &str| percent_encoding::utf8_percent_encode(s, PART).to_string();
-        format!(
+        let mut uri = format!(
             "{SCHEME}{}/{}/{}",
             enc(&self.project),
             enc(&self.item),
             enc(&self.field)
-        )
+        );
+        if let Some(name) = &self.lookup.environment {
+            uri.push_str("?env=");
+            uri.push_str(name);
+            if self.lookup.strict {
+                uri.push_str("&strict=true");
+            }
+        }
+        uri
     }
 }
 
@@ -175,6 +221,7 @@ mod tests {
             project: long.clone(),
             item: long.clone(),
             field: long,
+            lookup: Lookup::default(),
         };
         assert_eq!(SecretRef::parse(&r.to_uri()).unwrap(), r);
     }

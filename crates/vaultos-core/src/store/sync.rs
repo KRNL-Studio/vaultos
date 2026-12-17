@@ -4,6 +4,102 @@
 
 use super::*;
 use crate::canon::canonical_json;
+use crate::environments::{check_name, Catalog, MAX_ENVIRONMENTS};
+
+/// Stable within a project, so two writers creating the first environment conflict
+/// normally. Native item ids are random hex. A legacy id collision blocks creation.
+pub(super) const CATALOG_ID: &str = "vaultos-environments-v1";
+
+fn catalog_record(c: &Catalog) -> Record {
+    let mut r = Record::default();
+    r.id = CATALOG_ID.to_owned();
+    r.key = "Project environments".to_owned();
+    r.owner = HUMAN.to_owned();
+    r.created_by = HUMAN.to_owned();
+    r.modified_by = HUMAN.to_owned();
+    r.updated_at.clone_from(&c.updated_at);
+    r.rev = c.rev;
+    r.environment_catalog = Some(c.clone());
+    r
+}
+
+fn check_extensions(r: &Record) -> Result<()> {
+    let invalid = || Error::invalid("Invalid project value metadata");
+    // This field is derived when splitting a record for local storage. Letting it
+    // arrive through flattened extras could replace the authenticated selection.
+    if r.extra.contains_key("overrideIds") {
+        return Err(invalid());
+    }
+    if let Some(c) = &r.environment_catalog {
+        if c.environments.is_empty()
+            || c.environments.len() > MAX_ENVIRONMENTS
+            || crate::model::parse_iso(&c.updated_at).is_none()
+            || c.rev == 0
+            || *r != catalog_record(c)
+        {
+            return Err(invalid());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for e in &c.environments {
+            check_name(&e.name)?;
+            check_id(&e.id)?;
+            if !ids.insert(&e.id) || !names.insert(&e.name) {
+                return Err(invalid());
+            }
+        }
+    }
+    if r.overrides.len() > MAX_ENVIRONMENTS || r.shares.len() > super::links::MAX_SHARES {
+        return Err(invalid());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for v in &r.overrides {
+        check_id(&v.id)?;
+        validate::text(&v.value, "override", 65536, true)?;
+        if v.value.is_empty() || !ids.insert(&v.id) {
+            return Err(invalid());
+        }
+    }
+    let check_pointer = |pid: &str, iid: &str, approval: &str| -> Result<()> {
+        check_id(pid)?;
+        check_id(iid)?;
+        if approval.len() != 32 || !approval.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        Ok(())
+    };
+    if let Some(l) = &r.link {
+        check_pointer(&l.project_id, &l.item_id, &l.approval)?;
+        if r.owner != HUMAN
+            || !r.editable_by.is_empty()
+            || !r.shares.is_empty()
+            || !r.value.is_empty()
+            || !r.password.is_empty()
+            || !r.fields.is_empty()
+            || !r.overrides.is_empty()
+            || !r.kind.is_empty()
+        {
+            return Err(invalid());
+        }
+    }
+    let mut approvals = std::collections::HashSet::new();
+    for s in &r.shares {
+        check_pointer(&s.project_id, &s.item_id, &s.approval)?;
+        if !approvals.insert(&s.approval) || s.environments.len() > MAX_ENVIRONMENTS {
+            return Err(invalid());
+        }
+        let mut names = std::collections::HashSet::new();
+        for m in &s.environments {
+            check_name(&m.name)?;
+            check_id(&m.source)?;
+            check_id(&m.destination)?;
+            if !names.insert(&m.name) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// A record as sync carries it: with its project, and the hash peers compare.
 #[derive(Clone, Debug)]
@@ -23,11 +119,14 @@ pub struct SyncChanges {
     pub delete: Vec<(String, String)>,
     /// Projects deleted elsewhere; each is removed here once it holds no records.
     pub delete_projects: Vec<String>,
+    /// Verified local policy, never supplied by a record from the repository.
+    pub excluded_link_projects: Option<Vec<String>>,
 }
 
 /// The rules a record from a peer must meet, as for one typed here.
 pub fn check_record(r: &Record) -> Result<()> {
     check_id(&r.id)?;
+    check_extensions(r)?;
     let opt = |s: &str| Some(s.to_owned());
     validate::fields(&Fields {
         key: r.key.clone(),
@@ -111,6 +210,15 @@ impl Store {
         let keys = &self.open()?.keys;
         let mut out = Vec::new();
         for p in &self.state()?.projects {
+            if let Some(catalog) = &p.meta.environment_catalog {
+                let record = catalog_record(catalog);
+                out.push(SyncRecord {
+                    project_id: p.id.clone(),
+                    project_name: p.meta.name.clone(),
+                    hash: record_hash(&record),
+                    record,
+                });
+            }
             for i in &p.items {
                 let record = keys.record(p, i)?;
                 out.push(SyncRecord {
@@ -122,6 +230,10 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub fn excluded_link_projects(&self) -> Result<&[String]> {
+        Ok(&self.state()?.meta.excluded_link_projects)
     }
 
     /// One hash over every record, equal on two devices holding the same records.
@@ -198,6 +310,9 @@ impl Store {
         }
         self.mutate(|k, st| {
             let now = now_iso();
+            if let Some(excluded) = &changes.excluded_link_projects {
+                st.meta.excluded_link_projects.clone_from(excluded);
+            }
             for inc in &changes.upsert {
                 let pi = match st.projects.iter().position(|p| p.id == inc.project_id) {
                     Some(i) => i,
@@ -218,6 +333,7 @@ impl Store {
                             pk,
                             wrapped_pk,
                             meta: ProjectMeta {
+                                environment_catalog: None,
                                 name: inc.project_name.clone(),
                                 owner: HUMAN.to_owned(),
                                 created_at: now.clone(),
@@ -230,15 +346,26 @@ impl Store {
                         st.projects.len() - 1
                     }
                 };
-                let item = k.item_from_record(&st.projects[pi], &inc.record)?;
+                if let Some(c) = &inc.record.environment_catalog {
+                    let p = &mut st.projects[pi];
+                    if p.items.iter().any(|i| i.id == CATALOG_ID) {
+                        return Err(Error::Conflict("Environment catalog id collision".into()));
+                    }
+                    p.meta.environment_catalog = Some(c.clone());
+                    p.meta.updated_at.clone_from(&now);
+                    p.sealed_meta = None;
+                    continue;
+                }
+                let existing = &st.projects[pi];
+                if (inc.record.id == CATALOG_ID && existing.meta.environment_catalog.is_some())
+                    || existing.items.iter().any(|i| i.id != inc.record.id && i.meta.key == inc.record.key)
+                {
+                    return Err(Error::Conflict("Secret name or id collision; resolve it before merging".into()));
+                }
+                let item = k.item_from_record(existing, &inc.record)?;
                 let p = &mut st.projects[pi];
                 match p.items.iter().position(|i| i.id == inc.record.id) {
                     Some(ii) => p.items[ii] = item,
-                    None if p.items.iter().any(|i| i.meta.key == inc.record.key) => {
-                        return Err(Error::Conflict(
-                            "Secret name collision; resolve it before merging".into(),
-                        ));
-                    }
                     None => p.items.push(item),
                 }
                 p.meta.updated_at = now.clone();
@@ -248,14 +375,19 @@ impl Store {
             for (reference, by) in &changes.delete {
                 if let Some((pid, rid)) = reference.split_once(':') {
                     if let Some(p) = st.projects.iter_mut().find(|p| p.id == pid) {
+                        let catalog = rid == CATALOG_ID && p.meta.environment_catalog.take().is_some();
                         let before = p.items.len();
-                        p.items.retain(|i| i.id != rid);
-                        if p.items.len() != before {
+                        if !catalog {
+                            p.items.retain(|i| i.id != rid);
+                            deleted.push(rid.to_owned());
+                        }
+                        if catalog || p.items.len() != before {
                             p.meta.updated_at = now.clone();
                             p.sealed_meta = None;
                         }
+                    } else if rid != CATALOG_ID {
+                        deleted.push(rid.to_owned());
                     }
-                    deleted.push(rid.to_owned());
                 }
                 st.tombstone(reference.clone(), by, label(&[("via", "pull")]));
             }
@@ -268,12 +400,20 @@ impl Store {
                     .any(|p| p.items.iter().any(|i| i.id == *id))
             });
             super::items::forget_history(k, st, &deleted, &[]);
+            // Validate after all records have arrived, independent of sort order.
+            // An orphaned override must not become an unnoticed normal fallback.
+            for p in &st.projects {
+                if p.items.iter().flat_map(|i| &i.meta.override_ids)
+                    .any(|id| !p.environments().iter().any(|e| e.id == *id)) {
+                    return Err(Error::Conflict("An override has no matching project environment. Resolve the environment changes first.".into()));
+                }
+            }
             let mut removed = Vec::new();
             for pid in &changes.delete_projects {
                 let Some(i) = st
                     .projects
                     .iter()
-                    .position(|p| p.id == *pid && p.items.is_empty())
+                    .position(|p| p.id == *pid && p.items.is_empty() && p.meta.environment_catalog.is_none())
                 else {
                     continue;
                 };

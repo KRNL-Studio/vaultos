@@ -487,13 +487,15 @@ impl Client {
         if status.get("locked") != Some(&Value::Bool(false)) {
             return Err(ClientError::new(Code::Locked, messages::LOCKED));
         }
+        check_project_values(&status, body)?;
         send(&session, method, route, body, Some(token), timeout)
     }
 
     /// An owner request (unlock, lock, stop, admin): the session token alone. Works on a
     /// locked daemon.
     pub fn owner(&self, method: &str, route: &str, body: Option<&Value>) -> Result<Value> {
-        let (session, _) = self.ensure_up()?;
+        let (session, status) = self.ensure_up()?;
+        check_project_values(&status, body)?;
         send(&session, method, route, body, None, REQUEST_TIMEOUT)
     }
 
@@ -553,6 +555,45 @@ impl Client {
         }
         send_with(&session, method, route, body, &extra, timeout)
     }
+}
+
+// Older owners ignore unknown fields on value and agent requests. Check the
+// capability on the very session we will use before sending anything to it.
+/// Continue only against the originally authorized owner. No daemon discovery,
+/// interactive prompt, auto-unlock or retry on another session during a watch.
+pub fn watch_request(
+    session: &Session,
+    id: &str,
+    token: &SecretString,
+    action: &str,
+) -> Result<Value> {
+    let mut body = serde_json::json!({"id":id, "token":token.expose(), "action":action});
+    let result = send(
+        session,
+        "POST",
+        "/human/watch",
+        Some(&body),
+        None,
+        Duration::from_secs(3),
+    );
+    vaultos_core::secret::scrub_json(&mut body);
+    result
+}
+
+fn check_project_values(status: &Value, body: Option<&Value>) -> Result<()> {
+    if body.is_some_and(|b| {
+        b.get("environment").is_some()
+            || b.get("strict").is_some()
+            || b.get("requireProjectValues").is_some()
+            || b.get("watchSeconds").is_some()
+    }) && status["projectValues"] != true
+    {
+        return Err(ClientError::new(
+            Code::Refused,
+            "Update the running VaultOS owner to use environments or render watches",
+        ));
+    }
+    Ok(())
 }
 
 fn send(
@@ -619,6 +660,22 @@ fn send_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_owners_cannot_misinterpret_named_or_repeated_lookups() {
+        let old = serde_json::json!({});
+        let new = serde_json::json!({"projectValues":true});
+        for body in [
+            serde_json::json!({"environment":"dev"}),
+            serde_json::json!({"strict":true}),
+            serde_json::json!({"requireProjectValues":true}),
+            serde_json::json!({"watchSeconds":600}),
+        ] {
+            assert!(check_project_values(&old, Some(&body)).is_err());
+            assert!(check_project_values(&new, Some(&body)).is_ok());
+        }
+        assert!(check_project_values(&old, Some(&serde_json::json!({"project":"App"}))).is_ok());
+    }
 
     #[test]
     fn encodes_like_encode_uri_component() {

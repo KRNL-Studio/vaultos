@@ -1,7 +1,8 @@
 //! `POST /human/values`: values for the human's own commands (`vaultos read`, `render` and
 //! `run`) while the app or `vaultosd` owns the vault. The session token is not enough, since
 //! any process of the user can read it: each request is confirmed with Touch ID by the app,
-//! or carries the master password (and Secret Key). Nothing is remembered between requests.
+//! or carries the master password (and Secret Key). Only a time-limited render watch can reuse a confirmation,
+//! for its fixed references and requesting process.
 //! `vaultos scan` uses it too, to rebuild the leak index and to name the items it found.
 
 use crate::api::Reply;
@@ -13,6 +14,8 @@ use vaultos_core::{Error, SecretKey, SecretString, Store};
 
 /// A parsed request. The password and Secret Key are taken out before the values are read.
 pub struct Ask {
+    pub watch_seconds: Option<u64>,
+    pub lookup: vaultos_core::environments::Lookup,
     pub refs: Vec<SecretRef>,
     pub env: Option<(String, Option<Vec<String>>)>,
     /// Rebuild and save the leak index.
@@ -98,7 +101,24 @@ impl Ask {
         if refs.is_empty() && env.is_none() && !leak_index && names.is_empty() {
             return Err(bad("Nothing was asked for"));
         }
+        let watch_seconds = b
+            .get("watchSeconds")
+            .map(|v| {
+                v.as_u64()
+                    .filter(|n| (1..=86_400).contains(n))
+                    .ok_or_else(|| bad("A watch must last between 1 and 86400 seconds"))
+            })
+            .transpose()?;
+        if watch_seconds.is_some()
+            && (refs.is_empty() || env.is_some() || leak_index || !names.is_empty())
+        {
+            return Err(bad("Only a fixed list of references can be watched"));
+        }
         let purpose = clean(b.get("purpose").and_then(Value::as_str).unwrap_or(""));
+        let lookup = crate::api::lookup(&b).map_err(|e| bad(&e.to_string()))?;
+        if !lookup.is_normal() && env.is_none() {
+            return Err(bad("Select environments inside each reference"));
+        }
         let mut take = |k: &str| -> Option<SecretString> {
             match b.remove(k) {
                 Some(Value::String(s)) => Some(SecretString::new(s)),
@@ -112,6 +132,8 @@ impl Ask {
             .transpose()
             .map_err(|e| bad(&e.to_string()))?;
         Ok(Ask {
+            watch_seconds,
+            lookup,
             refs,
             env,
             leak_index,
@@ -139,8 +161,21 @@ impl Ask {
                 (n, None) => format!("{n} secrets"),
                 (n, Some(_)) => format!("{n} secrets and a project's values"),
             };
+            let mut environments = self
+                .refs
+                .iter()
+                .filter_map(|r| r.lookup.environment.as_deref())
+                .chain(self.lookup.environment.as_deref())
+                .collect::<Vec<_>>();
+            environments.sort_unstable();
+            environments.dedup();
+            let selection = if environments.is_empty() {
+                String::new()
+            } else {
+                format!(" (environments: {})", clean(&environments.join(", ")))
+            };
             parts.push(format!(
-                "give {what} from {} to {}",
+                "give {what} from {}{selection} to {}",
                 clean(&projects.join(", ")),
                 who.shown()
             ));
@@ -154,6 +189,9 @@ impl Ask {
             n => parts.push(format!("name the items behind {n} leak findings")),
         }
         let mut r = parts.join(", and ");
+        if let Some(seconds) = self.watch_seconds {
+            r = format!("watch for {seconds} seconds and repeatedly {r}");
+        }
         if self.refs.is_empty() && self.env.is_none() {
             r.push_str(&format!(", for {}", who.shown()));
         }
@@ -249,7 +287,11 @@ pub fn values(store: &mut Store, ask: &Ask, who: &Peer) -> Reply {
     let mut body = Map::new();
     let result = (|| -> Result<(), Error> {
         if !ask.refs.is_empty() {
-            let values = store.resolve_refs(&ask.refs, &purpose, HUMAN)?;
+            let resolved = store.resolve_with_origins(&ask.refs, &purpose, HUMAN)?;
+            if !resolved.origins.is_empty() {
+                body.insert("origins".into(), json!(resolved.origins));
+            }
+            let values = resolved.values;
             body.insert(
                 "values".into(),
                 values.iter().map(|v| json!(v.as_str())).collect(),
@@ -268,15 +310,17 @@ pub fn values(store: &mut Store, ask: &Ask, who: &Peer) -> Reply {
             );
         }
         if let Some((project, keys)) = &ask.env {
-            let env = store.env_values(project, keys.as_deref(), &purpose, HUMAN)?;
-            body.insert(
-                "env".into(),
-                json!({
-                    "project": env.project,
-                    "values": env.pairs.iter().map(|(k, v)| json!({ "key": k, "value": v.as_str() })).collect::<Vec<_>>(),
-                    "heldForApproval": env.held_for_approval,
-                }),
-            );
+            let env =
+                store.env_values_in(project, keys.as_deref(), &ask.lookup, &purpose, HUMAN)?;
+            let mut values = json!({
+                "project": env.project,
+                "values": env.pairs.iter().map(|(k, v)| json!({ "key": k, "value": v.as_str() })).collect::<Vec<_>>(),
+                "heldForApproval": env.held_for_approval,
+            });
+            if !env.origins.is_empty() {
+                values["origins"] = json!(env.origins);
+            }
+            body.insert("env".into(), values);
         }
         Ok(())
     })();

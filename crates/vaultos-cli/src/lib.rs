@@ -12,6 +12,7 @@ use vaultos_core::{fs_safe, SecretString};
 use zeroize::Zeroizing;
 
 pub mod exec;
+pub mod project_values;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum JobCommand {

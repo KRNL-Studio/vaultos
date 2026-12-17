@@ -366,7 +366,12 @@ pub struct PendingImport {
     preview: ImportPreview,
 }
 
-pub async fn preview_env(app: &Arc<App>, handle: &AppHandle, project: String) -> Reply {
+pub async fn preview_env(
+    app: &Arc<App>,
+    handle: &AppHandle,
+    project: String,
+    environment: Option<String>,
+) -> Reply {
     let generation = app.generation();
     // The native picker can stay open while the CLI changes projects. Bind
     // the review to the project the human actually opened in the window.
@@ -394,7 +399,7 @@ pub async fn preview_env(app: &Arc<App>, handle: &AppHandle, project: String) ->
         if s.find_project(&target.0)?.as_ref() != Some(&target) {
             return Err(Error::Conflict("Project changed. Open it again.".into()));
         }
-        let preview = import.preview(s, &target.0)?;
+        let preview = import.preview_in(s, &target.0, environment.as_deref())?;
         Ok((import, preview))
     })
     .await?;

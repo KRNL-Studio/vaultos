@@ -73,11 +73,11 @@ function renderList() {
         name.textContent = item.key;
         const sub = document.createElement("div");
         sub.className = "sub";
-        sub.textContent = [ item.project, item.username || item.email, item.host ].filter(Boolean).join(" · ");
+        sub.textContent = [ item.project, item.linked && "Linked", item.username || item.email, item.host ].filter(Boolean).join(" · ");
         mid.append(name, sub);
         const flag = document.createElement("span");
         flag.className = "flag";
-        flag.textContent = item.hasValue ? item.injectApproved ? item.hasOtp ? "One-time code" : "" : "Held from .env" : item.hasOtp ? "One-time code" : "No value";
+        flag.textContent = item.linked && !item.hasValue ? "Unavailable" : item.hasValue ? item.injectApproved ? item.hasOtp ? "One-time code" : "" : "Held from .env" : item.hasOtp ? "One-time code" : "No value";
         li.append(tile, mid, flag);
         li.addEventListener("mousemove", () => {
             if (selected !== i) select(i);

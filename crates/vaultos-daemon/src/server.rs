@@ -5,6 +5,7 @@
 //! refused anyway.
 
 mod exec;
+mod watch;
 
 use crate::access::{self, Access, Grant};
 use crate::api::{self, Reply, Request, MAX_BODY};
@@ -98,6 +99,7 @@ pub(crate) struct Shared {
     pub(crate) runtime: tokio::runtime::Handle,
     runs: Arc<AtomicUsize>,
     pub(crate) jobs: Arc<Jobs>,
+    watches: Mutex<watch::Registry>,
     /// How the app asks the human to pair a browser extension; without one, it cannot.
     pub(crate) browser_confirm: Mutex<Option<Confirm>>,
     /// When the human last declined pairing a browser.
@@ -118,10 +120,21 @@ impl Shared {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut Store) -> R) -> R {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let before = store.change_count();
+        let locks = store.lock_count();
         let r = f(&mut store);
         self.unlocked.store(store.is_unlocked(), Ordering::SeqCst);
+        if store.lock_count() != locks {
+            self.watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         if before != store.change_count() {
             self.jobs.permissions_changed(&mut store, &self.access);
+            self.watches
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .permissions_changed(&store);
         }
         r
     }
@@ -188,6 +201,16 @@ pub struct Handle(Arc<Shared>);
 impl Handle {
     pub fn with_store<R>(&self, f: impl FnOnce(&mut Store) -> R) -> R {
         self.0.with_store(f)
+    }
+
+    /// A window-only lock keeps the owner open for enrolled agents. Human
+    /// authorizations still end, including a confirmation currently in progress.
+    pub fn end_watches(&self) {
+        self.0
+            .watches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -335,6 +358,7 @@ async fn serve(
         runtime: tokio::runtime::Handle::current(),
         runs: Arc::new(AtomicUsize::new(0)),
         jobs,
+        watches: Mutex::default(),
         browser_confirm: Mutex::new(None),
         browser_declined: Mutex::new(None),
     });
@@ -534,6 +558,11 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             .await
             .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     }
+    if matches!(target.as_str(), "/human/values" | "/human/watch")
+        && req.headers().contains_key("x-vault-agent-token")
+    {
+        return Reply::error(403, "Agents cannot use the human's own route");
+    }
     let agent_token = header(&req, "x-vault-agent-token");
     if method == "POST" && target == "/shutdown" {
         if agent_token.is_some() {
@@ -574,10 +603,13 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
         Ok(b) => b,
         Err(r) => return r,
     };
+    if method == "POST" && target == "/human/watch" {
+        let body = Zeroizing::new(body);
+        return tokio::task::spawn_blocking(move || watch::request(&shared, &body, pid))
+            .await
+            .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+    }
     if method == "POST" && target == "/human/values" {
-        if agent_token.is_some() {
-            return Reply::error(403, "Agents cannot use the human's own route");
-        }
         return human_values(shared, body, pid).await;
     }
     if target.starts_with("/browser/") {
@@ -737,6 +769,7 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         timeout,
         project,
         held_for_approval,
+        origins,
         too_short,
         ..
     } = plan;
@@ -769,7 +802,8 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         Ok(Ok(c)) if c.stopped => {
             Reply::error(500, "The command stopped because its watchdog exited")
         }
-        Ok(Ok(c)) => Reply::ok(serde_json::json!({
+        Ok(Ok(c)) => {
+            let mut body = serde_json::json!({
             "project": project,
             "exitCode": c.exit_code,
             "timedOut": c.timed_out,
@@ -778,7 +812,12 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
             "stderr": c.stderr,
             "heldForApproval": held_for_approval,
             "tooShortToMask": too_short,
-        })),
+            });
+            if !origins.is_empty() {
+                body["origins"] = serde_json::json!(origins);
+            }
+            Reply::ok(body)
+        }
         Ok(Err(e)) => Reply::error(400, format!("The command could not be started: {e}")),
         Err(_) => Reply::error(500, "Internal error"),
     }
@@ -845,6 +884,15 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if let Admin::Watch(query) = command {
+                let result = shared
+                    .watches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .query(store, query)?;
+                shared.touch();
+                return Ok(Reply::ok(result));
+            }
             if let Admin::Job(query) = command {
                 let result = shared
                     .jobs
@@ -874,6 +922,7 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
 /// `POST /human/values`: confirmed with the password, else by the app (Touch ID); see
 /// `human.rs`. The store is not held while the sheet is up.
 async fn human_values(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>) -> Reply {
+    let body = Zeroizing::new(body);
     let mut ask = match human::Ask::parse(&body) {
         Ok(a) => a,
         Err(r) => return r,
@@ -883,6 +932,14 @@ async fn human_values(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>) -> R
         return Reply::error(423, "Vault is locked. Unlock the app.");
     }
     let who = human::Peer::of(pid);
+    let review = if ask.watch_seconds.is_some() {
+        match watch::review(shared.clone(), ask.refs.clone()).await {
+            Ok(review) => Some(review),
+            Err(reply) => return reply,
+        }
+    } else {
+        None
+    };
     if let Some(password) = ask.password.take() {
         let secret_key = ask.secret_key.take();
         let s = shared.clone();
@@ -929,10 +986,21 @@ async fn human_values(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>) -> R
         }
     }
     let s = shared.clone();
-    let reply =
-        tokio::task::spawn_blocking(move || s.with_store(|store| human::values(store, &ask, &who)))
-            .await
-            .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+    let reply = tokio::task::spawn_blocking(move || {
+        s.with_store(|store| {
+            if let (Some(review), Some(seconds)) = (review, ask.watch_seconds) {
+                return s
+                    .watches
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .start(store, ask, &who, seconds, review)
+                    .unwrap_or_else(|r| r);
+            }
+            human::values(store, &ask, &who)
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     if reply.status == 200 {
         shared.touch();
     }

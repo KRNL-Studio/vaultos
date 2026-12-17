@@ -370,10 +370,26 @@ pub struct Running {
 
 impl Running {
     pub fn spawn(program: &Program, mode: RunMode) -> std::io::Result<Self> {
+        Self::start(program.command(true)?, mode, program.masker())
+    }
+
+    /// A human's post-render command inherits the same environment as vaultos run.
+    /// Do not inject file contents. Merge both streams before masking, as for jobs.
+    pub fn reload(argv: &[OsString], values: &[Zeroizing<String>]) -> std::io::Result<Self> {
+        let program = Program {
+            argv: argv.to_vec(),
+            cwd: None,
+            env: Vec::new(),
+            plain: Vec::new(),
+        };
+        let mask = Masker::new(values.iter().map(|v| v.as_str()));
+        Self::start(program.command(false)?, RunMode::Job, mask)
+    }
+
+    fn start(mut cmd: Command, mode: RunMode, masker: Masker) -> std::io::Result<Self> {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
         use std::os::unix::process::CommandExt;
-        let mut cmd = program.command(true)?;
         cmd.stdin(Stdio::null());
         let mut streams = Vec::new();
         match mode {
@@ -384,7 +400,7 @@ impl Running {
                 // Merge at the source so a single cursor preserves write order and even
                 // a value written partly to stderr and partly to stdout is masked once.
                 let (read, write) = UnixStream::pair()?;
-                streams.push(Stream::new(read.into(), program.masker())?);
+                streams.push(Stream::new(read.into(), masker.clone())?);
                 cmd.stdout(OwnedFd::from(write.try_clone()?))
                     .stderr(OwnedFd::from(write));
             }
@@ -411,7 +427,7 @@ impl Running {
         .into_iter()
         .flatten()
         {
-            running.streams.push(Stream::new(fd, program.masker())?);
+            running.streams.push(Stream::new(fd, masker.clone())?);
         }
         Ok(running)
     }

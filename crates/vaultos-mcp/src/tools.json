@@ -12,18 +12,31 @@
     "description": "List projects approved for this agent, with key counts and providers. Requires read scope. Returns metadata, never secret values.",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        }
+      }
     }
   },
   {
     "name": "list_secrets",
-    "description": "List the key names + metadata for a project: provider, note, permission level, and expiry (expiresAt, expiryStatus = active|expiring|expired, daysLeft). Returns NO values. Use this to see what is available before injecting, and to warn about tokens that are expired or about to expire.",
+    "description": "List the key names + metadata for a project: provider, note, permission level, and expiry (expiresAt, expiryStatus = active|expiring|expired, daysLeft). Returns NO values. Use this to see what is available before injecting, and to warn about tokens that are expired or about to expire. Linked keys show only the local alias. Check source for override, fallback, missing or unavailable.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "project": {
           "type": "string",
           "description": "Project name or id"
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
         }
       },
       "required": [
@@ -48,7 +61,7 @@
   },
   {
     "name": "set_secret",
-    "description": "Add or update a secret in an approved project. New keys require add scope; updates require edit:own or edit:delegated plus record delegation as applicable. Agent-created keys await human approval before injection. Provider is auto-detected if omitted. Values supplied here enter tool arguments; prefer human desktop entry or authorized import_env for existing real credentials.",
+    "description": "Add or update a secret in an approved project. New keys require add scope; updates require edit:own or edit:delegated plus record delegation as applicable. Agent-created keys await human approval before injection. Provider is auto-detected if omitted. Values supplied here enter tool arguments; prefer human desktop entry or authorized import_env for existing real credentials. For an environment, supply only project, key, environment and value. Links are read-only.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -112,6 +125,10 @@
             "type": "string"
           },
           "description": "Tags (optional, at most 32), replacing the item's tags. search matches them."
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
         }
       },
       "required": [
@@ -123,7 +140,7 @@
   },
   {
     "name": "delete_secret",
-    "description": "Move this agent's own secret in an approved project to the Trash, by key name. Agents no longer see it; the human can restore it from the Trash for 30 days. Requires delete:own scope; delegation does not allow deleting another owner's record.",
+    "description": "Move this agent's own secret in an approved project to the Trash, by key name. Agents no longer see it; the human can restore it from the Trash for 30 days. Requires delete:own scope; delegation does not allow deleting another owner's record. With environment, remove just that override. Only the owner can delete shared or multi-environment records.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -132,6 +149,10 @@
         },
         "key": {
           "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
         }
       },
       "required": [
@@ -172,6 +193,14 @@
         "merge": {
           "type": "boolean",
           "description": "Merge into existing file (default true)"
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
         }
       },
       "required": [
@@ -211,6 +240,14 @@
           "type": "integer",
           "minimum": 1,
           "description": "Stop the command after this many seconds. Defaults to the full ten minutes."
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
         }
       },
       "required": [
@@ -251,6 +288,14 @@
           "type": "integer",
           "minimum": 1,
           "description": "Maximum lifetime in seconds. Defaults to one hour, up to 24 hours."
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
         }
       },
       "required": [
@@ -324,7 +369,7 @@
   },
   {
     "name": "reveal_secret",
-    "description": "Return one raw secret value to the client/model from an approved project. Requires reveal scope, off by default. Prefer inject_secrets when the application needs a working file. Request human reveal access only when the user's task requires the raw value; do not escalate merely because injection was denied.",
+    "description": "Return one raw secret value to the client/model from an approved project. Requires reveal scope, off by default. Prefer inject_secrets when the application needs a working file. Request human reveal access only when the user's task requires the raw value; do not escalate merely because injection was denied. An environment or link returns only the selected value and local item metadata.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -333,6 +378,14 @@
         },
         "key": {
           "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
         }
       },
       "required": [
@@ -354,7 +407,16 @@
           "type": "array",
           "items": {
             "type": "string",
-            "enum": ["read", "add", "edit:own", "edit:delegated", "delete:own", "inject", "run", "reveal"]
+            "enum": [
+              "read",
+              "add",
+              "edit:own",
+              "edit:delegated",
+              "delete:own",
+              "inject",
+              "run",
+              "reveal"
+            ]
           }
         },
         "minutes": {
@@ -387,7 +449,16 @@
     "description": "Return hashes for approved projects only. Requires reveal scope because secret-derived hashes can assist guessing attacks; use the desktop sync status for routine checks.",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Require an override for each selected key. Never relaxes environment protection."
+        }
+      }
     }
   },
   {
@@ -395,7 +466,12 @@
     "description": "List agent-added keys that are waiting for human approval before they will be written into any .env by inject_secrets. A key you added appears here until the user approves it in the Vault OS app.",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
+        }
+      }
     }
   },
   {
@@ -406,6 +482,10 @@
       "properties": {
         "query": {
           "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
         }
       },
       "required": [
@@ -415,7 +495,7 @@
   },
   {
     "name": "import_env",
-    "description": "Import KEY=VALUE pairs from an absolute .env path inside an approved folder into an approved project. Requires add scope and applicable edit scopes/record delegation for updates. Set createProject:true to create the project when no project with that name exists (add scope; an existing unapproved project is still refused). The app reads values without returning them in the tool response. Inspect keys and refused for partial success; new records await human injection approval.",
+    "description": "Import KEY=VALUE pairs from an absolute .env path inside an approved folder into an approved project. Requires add scope and applicable edit scopes/record delegation for updates. Set createProject:true to create the project when no project with that name exists (add scope; an existing unapproved project is still refused). The app reads values without returning them in the tool response. Inspect keys and refused for partial success; new records await human injection approval. With environment, import overrides into an existing project.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -430,6 +510,10 @@
         "createProject": {
           "type": "boolean",
           "description": "Create the project if no project with this name exists (default false)."
+        },
+        "environment": {
+          "type": "string",
+          "description": "Explicitly granted environment name. Omit to use normal values. Protected environments and grants without normal access require overrides."
         }
       },
       "required": [

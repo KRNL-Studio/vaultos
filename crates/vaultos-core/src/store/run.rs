@@ -12,33 +12,109 @@ pub struct EnvValues {
     pub pairs: Vec<(String, Zeroizing<String>)>,
     /// Keys an agent created that still await the human's approval, left out.
     pub held_for_approval: Vec<String>,
+    pub origins: Vec<Origin>,
+}
+
+#[derive(Debug)]
+pub struct Resolved {
+    pub values: Vec<Zeroizing<String>>,
+    pub origins: Vec<Origin>,
 }
 
 impl Store {
+    /// Bind an ongoing human confirmation to identities, never just the names in a
+    /// template. A replacement key, field, link approval or environment needs a fresh
+    /// confirmation. The digest has no secret values and is never persisted.
+    pub fn watch_identity(&self, refs: &[SecretRef]) -> Result<[u8; 32]> {
+        if refs.is_empty() || refs.len() > MAX_REFS {
+            return Err(Error::invalid("A watch needs a fixed list of references"));
+        }
+        let st = self.state()?;
+        let mut ids = Vec::with_capacity(refs.len());
+        for r in refs {
+            let pi = st.project(&r.project)?;
+            let p = &st.projects[pi];
+            let i = &p.items[st.item(pi, &r.item)?];
+            if st.meta.excluded_link_projects.contains(&p.id)
+                || i.meta
+                    .link
+                    .as_ref()
+                    .is_some_and(|l| st.meta.excluded_link_projects.contains(&l.project_id))
+            {
+                return Err(Error::forbidden(
+                    "This device no longer has access to a watched project",
+                ));
+            }
+            let field = match r.field.as_str() {
+                "otp" => return Err(Error::invalid("One-time codes cannot be watched")),
+                "value" | "password" | "username" | "email" | "url" | "note" => None,
+                label => {
+                    let f = i
+                        .meta
+                        .fields
+                        .iter()
+                        .find(|f| f.id == label)
+                        .or_else(|| {
+                            i.meta
+                                .fields
+                                .iter()
+                                .find(|f| f.label.eq_ignore_ascii_case(label))
+                        })
+                        .ok_or_else(|| Error::not_found("The watched field is missing"))?;
+                    if f.kind == "otp" {
+                        return Err(Error::invalid("One-time codes cannot be watched"));
+                    }
+                    Some(&f.id)
+                }
+            };
+            let environment = p.lookup(&r.lookup)?.map(|e| &e.id);
+            ids.push((&p.id, &i.id, field, environment, &i.meta.link));
+        }
+        Ok(crate::crypto::sha256(
+            &serde_json::to_vec(&ids).map_err(|_| Error::Integrity)?,
+        ))
+    }
+
     /// Recheck a job's original project and key selection without opening any values.
     pub fn run_keys_approved(
         &self,
         project_id: &str,
         keys: &std::collections::HashSet<String>,
     ) -> bool {
-        let Ok(state) = self.state() else {
-            return false;
-        };
-        let Some(project) = state.projects.iter().find(|p| p.id == project_id) else {
-            return false;
-        };
-        project
-            .items
-            .iter()
-            .filter(|i| {
-                i.meta.has_value
-                    && i.meta.inject_approved
-                    && !i.meta.archived
-                    && i.meta.trashed_at.is_empty()
-                    && keys.contains(&i.meta.key)
-            })
-            .count()
-            == keys.len()
+        self.run_binding(project_id, keys, &Lookup::default())
+            .is_some()
+    }
+
+    /// The identities and source of each value already delivered to a supervised job.
+    /// A removed override, lost normal grant, repointed link or replaced item revokes
+    /// the job even when a different value is available under the same name.
+    pub fn run_binding(
+        &self,
+        project_id: &str,
+        keys: &std::collections::HashSet<String>,
+        lookup: &Lookup,
+    ) -> Option<[u8; 32]> {
+        let state = self.state().ok()?;
+        let project = state.projects.iter().find(|p| p.id == project_id)?;
+        let environment = project.lookup(lookup).ok()?.map(|e| &e.id);
+        let mut ids = Vec::with_capacity(keys.len());
+        for i in project.items.iter().filter(|i| keys.contains(&i.meta.key)) {
+            if !i.meta.inject_approved || i.meta.archived || !i.meta.trashed_at.is_empty() {
+                return None;
+            }
+            let selected = state.select(project, i, lookup).ok()?;
+            if !selected.available() {
+                return None;
+            }
+            ids.push((&i.meta.key, &i.id, &i.meta.link, selected.origin.source));
+        }
+        if ids.len() != keys.len() {
+            return None;
+        }
+        ids.sort_unstable_by_key(|v| v.0);
+        Some(crate::crypto::sha256(
+            &serde_json::to_vec(&(environment, ids)).ok()?,
+        ))
     }
 
     /// Resolves references in order, with one audit entry for all of them. Agents cannot
@@ -50,6 +126,15 @@ impl Store {
         purpose: &str,
         actor: &str,
     ) -> Result<Vec<Zeroizing<String>>> {
+        Ok(self.resolve_with_origins(refs, purpose, actor)?.values)
+    }
+
+    pub fn resolve_with_origins(
+        &mut self,
+        refs: &[SecretRef],
+        purpose: &str,
+        actor: &str,
+    ) -> Result<Resolved> {
         if refs.len() > MAX_REFS {
             return Err(Error::invalid(format!(
                 "At most {MAX_REFS} references at a time"
@@ -57,12 +142,16 @@ impl Store {
         }
         let mut out = Vec::with_capacity(refs.len());
         let mut named = Vec::with_capacity(refs.len());
+        let mut origins = Vec::new();
         let st = self.state()?;
         let k = &self.open()?.keys;
         let mut missing = Vec::new();
         for r in refs {
             match resolve_ref(st, k, r, actor) {
-                Ok((name, value)) => {
+                Ok((name, value, origin)) => {
+                    if origin.explicit() {
+                        origins.push(origin);
+                    }
                     named.push(name);
                     out.push(value);
                 }
@@ -90,7 +179,10 @@ impl Store {
             &format!("{purpose}: {}", named.join(", ")),
             actor,
         )?;
-        Ok(out)
+        Ok(Resolved {
+            values: out,
+            origins,
+        })
     }
 
     /// A project's approved values, chosen as [`Store::inject`] chooses them, for a
@@ -102,12 +194,26 @@ impl Store {
         purpose: &str,
         actor: &str,
     ) -> Result<EnvValues> {
-        let values = self.approved_values(project, keys)?;
+        self.env_values_in(project, keys, &Lookup::default(), purpose, actor)
+    }
+
+    pub fn env_values_in(
+        &mut self,
+        project: &str,
+        keys: Option<&[String]>,
+        lookup: &Lookup,
+        purpose: &str,
+        actor: &str,
+    ) -> Result<EnvValues> {
+        let values = self.approved_values(project, keys, lookup)?;
         self.audit(
             "run",
             &format!(
                 "{} ({} keys): {purpose}",
-                values.project,
+                lookup.environment.as_ref().map_or_else(
+                    || values.project.clone(),
+                    |name| format!("{}/{name}", values.project)
+                ),
                 values.pairs.len()
             ),
             actor,
@@ -121,20 +227,25 @@ impl Store {
         &self,
         project: &str,
         keys: Option<&[String]>,
+        lookup: &Lookup,
     ) -> Result<EnvValues> {
         use std::collections::BTreeSet;
         let st = self.state()?;
         let k = &self.open()?.keys;
         let p = &st.projects[st.project(project)?];
+        p.lookup(lookup)?;
+        let mut origins = Vec::new();
         let mut wanted =
             keys.map(|names| names.iter().map(String::as_str).collect::<BTreeSet<_>>());
         let mut pairs = Vec::new();
         let mut held_for_approval = Vec::new();
-        for i in p
-            .items
-            .iter()
-            .filter(|i| i.meta.has_value && !i.meta.archived && i.meta.trashed_at.is_empty())
-        {
+        for i in p.items.iter().filter(|i| {
+            (i.meta.has_value
+                || i.meta.link.is_some()
+                || (!lookup.is_normal() && !i.meta.override_ids.is_empty()))
+                && !i.meta.archived
+                && i.meta.trashed_at.is_empty()
+        }) {
             if !i.meta.inject_approved {
                 held_for_approval.push(i.meta.key.clone());
                 continue;
@@ -145,7 +256,14 @@ impl Store {
             {
                 continue;
             }
-            let secret = k.open_secret(p, i)?;
+            let selected = st.select(p, i, lookup)?;
+            let secret = selected.open(k)?;
+            if !selected.available() {
+                return Err(Error::invalid(format!("Missing value for {}", i.meta.key)));
+            }
+            if selected.origin.explicit() {
+                origins.push(selected.origin);
+            }
             pairs.push((i.meta.key.clone(), Zeroizing::new(secret.value.clone())));
         }
         if let Some(missing) = wanted.filter(|names| !names.is_empty()) {
@@ -161,6 +279,7 @@ impl Store {
             project: p.meta.name.clone(),
             pairs,
             held_for_approval,
+            origins,
         })
     }
 }
@@ -170,13 +289,19 @@ fn resolve_ref(
     k: &Keys,
     r: &SecretRef,
     actor: &str,
-) -> Result<(String, Zeroizing<String>)> {
+) -> Result<(String, Zeroizing<String>, Origin)> {
     let missing = || Error::not_found(r.to_uri());
     let pi = st.project(&r.project).map_err(|_| missing())?;
     let p = &st.projects[pi];
     let i = &p.items[st.item(pi, &r.item).map_err(|_| missing())?];
-    if is_agent(actor) && (i.meta.archived || !i.meta.trashed_at.is_empty()) {
+    if !i.meta.trashed_at.is_empty() || (is_agent(actor) && i.meta.archived) {
         return Err(missing());
+    }
+    let selected = st.select(p, i, &r.lookup)?;
+    if selected.origin.explicit() && r.field != "value" {
+        return Err(Error::invalid(
+            "Only the value field supports links and environments",
+        ));
     }
     let value = match r.field.as_str() {
         "username" => i.meta.username.clone(),
@@ -184,8 +309,14 @@ fn resolve_ref(
         "url" => i.meta.url.clone(),
         "note" => i.meta.note.clone(),
         "value" | "password" | "otp" => {
-            let s = k.open_secret(p, i)?;
+            let s = selected.open(k)?;
             match r.field.as_str() {
+                "value"
+                    if s.value.is_empty()
+                        && (i.meta.link.is_some() || !i.meta.override_ids.is_empty()) =>
+                {
+                    return Err(missing())
+                }
                 "value" if s.value.is_empty() => s.password.clone(),
                 "value" => s.value.clone(),
                 "password" => s.password.clone(),
@@ -231,6 +362,11 @@ fn resolve_ref(
             }
         }
     };
-    let name = format!("{}/{}/{}", p.meta.name, i.meta.key, r.field);
-    Ok((name, Zeroizing::new(value)))
+    let key = if selected.origin.explicit() {
+        selected.origin.description()
+    } else {
+        i.meta.key.clone()
+    };
+    let name = format!("{}/{}/{}", p.meta.name, key, r.field);
+    Ok((name, Zeroizing::new(value), selected.origin))
 }

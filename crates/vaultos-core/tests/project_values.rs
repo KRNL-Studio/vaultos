@@ -1,0 +1,567 @@
+//! Disposable vaults. Never log decrypted records or compare secrets with debug formatting.
+use vaultos_core::env::{EnvImport, Format};
+use vaultos_core::environments::{Lookup, Source};
+use vaultos_core::model::HUMAN;
+use vaultos_core::refs::SecretRef;
+use vaultos_core::store::{InjectOptions, SyncChanges, VAULT_FILE};
+use vaultos_core::{Fields, KdfParams, SecretString, Store};
+
+type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn setup() -> Result<(tempfile::TempDir, Store), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::new(dir.path().join("data"))?;
+    store.create(&password(), None, KdfParams::FLOOR)?;
+    for project in ["Consumer", "Provider"] {
+        store.create_project(project, HUMAN)?;
+    }
+    Ok((dir, store))
+}
+
+fn password() -> SecretString {
+    SecretString::new("synthetic-environment-test-only")
+}
+
+fn item(key: &str, value: &str) -> Fields {
+    Fields {
+        key: key.into(),
+        value: Some(SecretString::new(value)),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn normal_fallback_strict_and_protected_are_consistent() -> Test {
+    let (dir, mut s) = setup()?;
+    s.set_item("Consumer", &item("HOST", "normal-synthetic"), HUMAN)?;
+    let file = s.data_dir().join(VAULT_FILE);
+    let before = std::fs::read_to_string(&file)?;
+    assert!(!before.contains("requiresProjectValuesV1"));
+    assert!(
+        !s.configure_environment("Consumer", "dev", None, HUMAN)?
+            .protected
+    );
+    assert!(
+        s.configure_environment("Consumer", "prod", None, HUMAN)?
+            .protected
+    );
+    assert!(s
+        .configure_environment("Consumer", "bad/name", None, HUMAN)
+        .is_err());
+    assert!(s
+        .configure_environment("Consumer", "test", None, "agent:a")
+        .is_err());
+    let dev = Lookup::named("dev");
+    let prod = Lookup::named("prod");
+    let strict = Lookup {
+        strict: true,
+        ..dev.clone()
+    };
+    let listed = s.list_items_in("Consumer", &dev)?;
+    assert_eq!(listed[0].source, Some(Source::Fallback));
+    assert!(s.reveal_in("Consumer", "HOST", &dev, HUMAN)?.value.expose() == "normal-synthetic");
+    for lookup in [&strict, &prod, &Lookup::named("missing")] {
+        assert!(s.reveal_in("Consumer", "HOST", lookup, HUMAN).is_err());
+        assert!(s
+            .env_values_in("Consumer", None, lookup, "test", HUMAN)
+            .is_err());
+        assert!(s.export_project_in("Consumer", lookup, HUMAN).is_err());
+    }
+    let target = dir.path().join("out.env");
+    std::fs::write(&target, "unchanged")?;
+    let opts = || InjectOptions {
+        format: Format::Dotenv,
+        merge: false,
+        keys: None,
+        lookup: &prod,
+    };
+    assert!(s.inject_in("Consumer", &target, opts(), HUMAN).is_err());
+    assert!(std::fs::read_to_string(&target)? == "unchanged");
+    s.set_item_in(
+        "Consumer",
+        &item("HOST", "prod-synthetic"),
+        Some("prod"),
+        HUMAN,
+    )?;
+    s.set_item("Consumer", &item("HOST", "changed-synthetic"), HUMAN)?;
+    let result = s.inject_in("Consumer", &target, opts(), HUMAN)?;
+    assert_eq!(result.origins[0].source, Source::Override);
+    assert!(std::fs::read_to_string(&target)?.contains("prod-synthetic"));
+    let (name, items) = s.export_project_in("Consumer", &prod, HUMAN)?;
+    assert_eq!(name, "Consumer");
+    assert!(items[0].value.expose() == "prod-synthetic");
+    let diff = s.environment_diff("Consumer", &dev, &prod, HUMAN)?;
+    assert!(diff[0]["differs"] == true);
+    assert!(!serde_json::to_string(&diff)?.contains("synthetic"));
+    let encoded = std::fs::read_to_string(&file)?;
+    assert!(encoded.contains("requiresProjectValuesV1"));
+    for hidden in ["synthetic", "HOST", "prod", "Consumer"] {
+        assert!(!encoded.contains(&format!("\"{hidden}\"")));
+    }
+    s.lock();
+    s.unlock(&password(), None)?;
+    let uri = SecretRef::parse("vault://Consumer/HOST?env=prod&strict=true")?;
+    assert_eq!(uri, SecretRef::parse(&uri.to_uri())?);
+    let values = s.resolve_with_origins(std::slice::from_ref(&uri), "read", HUMAN)?;
+    assert!(values.values[0].as_str() == "prod-synthetic");
+    assert_eq!(values.origins[0].source, Source::Override);
+    s.clear_override("Consumer", "HOST", "prod", HUMAN)?;
+    assert!(s.resolve_refs(&[uri], "read", HUMAN).is_err());
+    assert!(s.reveal("Consumer", "HOST", HUMAN)?.value.expose() == "changed-synthetic");
+    for invalid in [
+        "?env=",
+        "?env=dev&env=prod",
+        "?strict=true",
+        "?env=prod&strict=false",
+    ] {
+        assert!(SecretRef::parse(&format!("vault://Consumer/HOST{invalid}")).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn reviewed_import_checks_override_revision_and_never_touches_normal() -> Test {
+    let (_dir, mut s) = setup()?;
+    s.configure_environment("Consumer", "prod", None, HUMAN)?;
+    s.set_item("Consumer", &item("HOST", "original-synthetic"), HUMAN)?;
+    let import = EnvImport::parse(&SecretString::new(
+        "HOST=synthetic-replacement\nEXTRA=synthetic-extra",
+    ))?;
+    let first = import.preview_in(&s, "Consumer", Some("prod"))?;
+    assert_eq!(first.new_keys, ["HOST", "EXTRA"]);
+    assert!(first.overwritten_keys.is_empty());
+    assert!(!serde_json::to_string(&first)?.contains("synthetic"));
+    import.apply(&mut s, &first)?;
+    assert!(import.apply(&mut s, &first).is_err());
+    let second = import.preview_in(&s, "Consumer", Some("prod"))?;
+    assert_eq!(second.overwritten_keys, ["HOST", "EXTRA"]);
+    let normal = s.env_values("Consumer", None, "test", HUMAN)?;
+    assert_eq!(normal.pairs.len(), 1);
+    assert!(normal.pairs[0].1.as_str() == "original-synthetic");
+    let prod = s.env_values_in("Consumer", None, &Lookup::named("prod"), "test", HUMAN)?;
+    assert_eq!(prod.pairs.len(), 2);
+    assert!(prod.pairs[0].1.as_str() == "synthetic-replacement");
+    assert!(import.preview_in(&s, "Consumer", Some("prdo")).is_err());
+    Ok(())
+}
+
+#[test]
+fn links_require_two_sides_and_survive_rename_trash_and_restore() -> Test {
+    let (_dir, mut s) = setup()?;
+    let mut f = item("SOURCE", "shared-synthetic");
+    f.username = Some("private-username".into());
+    f.password = Some(SecretString::new("private-synthetic-password"));
+    s.set_item("Provider", &f, HUMAN)?;
+    s.set_item("Provider", &item("UNRELATED", "unrelated-synthetic"), HUMAN)?;
+    for project in ["Consumer", "Provider"] {
+        s.configure_environment(project, "prod", None, HUMAN)?;
+        s.configure_environment(project, "dev", None, HUMAN)?;
+    }
+    let actor = "agent:limited";
+    assert!(s
+        .link_item("Consumer", "ALIAS", "Provider", "SOURCE", false, actor)
+        .is_err());
+    s.link_item("Consumer", "ALIAS", "Provider", "SOURCE", false, HUMAN)?;
+    assert!(s
+        .link_item("Provider", "SOURCE", "Consumer", "ALIAS", true, HUMAN)
+        .is_err());
+    assert!(s
+        .link_item("Provider", "CHAIN", "Consumer", "ALIAS", false, HUMAN)
+        .is_err());
+    assert!(s
+        .link_item("Consumer", "ALIAS", "Provider", "UNRELATED", true, actor)
+        .is_err());
+    assert!(s
+        .set_item("Consumer", &item("ALIAS", "synthetic-change"), actor)
+        .is_err());
+    assert!(s
+        .set_item("Consumer", &item("ALIAS", "synthetic-change"), HUMAN)
+        .is_err());
+    assert!(s.delegate("Consumer", "ALIAS", actor, true).is_err());
+    assert!(s.linked_from("Provider", Some("SOURCE"), actor).is_err());
+    assert!(s.link_source("Consumer", "ALIAS", actor).is_err());
+    let shown = s.reveal("Consumer", "ALIAS", actor)?;
+    assert!(shown.value.expose() == "shared-synthetic");
+    assert!(shown.password.is_empty() && shown.username.is_empty() && shown.fields.is_empty());
+    let alias = s
+        .sync_records()?
+        .into_iter()
+        .find(|r| r.record.key == "ALIAS")
+        .expect("alias");
+    let json = serde_json::to_string(&alias.record)?;
+    for hidden in [
+        "synthetic",
+        "Provider",
+        "SOURCE",
+        "private-username",
+        "UNRELATED",
+    ] {
+        assert!(!json.contains(hidden));
+    }
+    let dev = Lookup::named("dev");
+    let prod = Lookup::named("prod");
+    assert_eq!(
+        s.reveal_in("Consumer", "ALIAS", &dev, actor)?.origin.source,
+        Source::Fallback
+    );
+    assert!(s.reveal_in("Consumer", "ALIAS", &prod, actor).is_err());
+    s.set_item_in(
+        "Provider",
+        &item("SOURCE", "synthetic-production"),
+        Some("prod"),
+        HUMAN,
+    )?;
+    assert!(
+        s.reveal_in("Consumer", "ALIAS", &prod, actor)?
+            .value
+            .expose()
+            == "synthetic-production"
+    );
+    s.rename_project("Provider", "Renamed", HUMAN)?;
+    s.rename_item("Renamed", "SOURCE", "ROTATED", HUMAN)?;
+    let source = s
+        .link_source("Consumer", "ALIAS", HUMAN)?
+        .expect("live source");
+    assert_eq!(
+        (source.project.as_str(), source.key.as_str()),
+        ("Renamed", "ROTATED")
+    );
+    assert_eq!(
+        s.linked_from("Renamed", Some("ROTATED"), HUMAN)?,
+        ["Consumer/ALIAS"]
+    );
+    s.set_item("Renamed", &item("ROTATED", "updated-synthetic"), HUMAN)?;
+    assert!(s.reveal("Consumer", "ALIAS", actor)?.value.expose() == "updated-synthetic");
+    s.delete_item("Renamed", "ROTATED", HUMAN)?;
+    let error = s
+        .reveal("Consumer", "ALIAS", actor)
+        .expect_err("trashed")
+        .to_string();
+    assert!(error.contains("unavailable on this device"));
+    assert!(!error.contains("ROTATED") && !error.contains("Renamed"));
+    s.restore_item("Renamed", "ROTATED", HUMAN)?;
+    assert!(s.reveal("Consumer", "ALIAS", actor)?.value.expose() == "updated-synthetic");
+    s.delete_item("Renamed", "ROTATED", HUMAN)?;
+    s.purge_item("Renamed", "ROTATED", HUMAN)?;
+    s.set_item("Renamed", &item("ROTATED", "other-synthetic"), HUMAN)?;
+    assert!(s.reveal("Consumer", "ALIAS", actor).is_err());
+    s.link_item("Consumer", "ALIAS", "Renamed", "ROTATED", true, HUMAN)?;
+    assert!(s.reveal("Consumer", "ALIAS", actor)?.value.expose() == "other-synthetic");
+    Ok(())
+}
+
+#[test]
+fn alias_only_sync_and_forged_repoint_cannot_open_a_source() -> Test {
+    let (_dir, mut s) = setup()?;
+    s.set_item("Provider", &item("HOST", "first-synthetic"), HUMAN)?;
+    let other = s.set_item("Provider", &item("OTHER", "other-synthetic"), HUMAN)?;
+    s.link_item("Consumer", "ALIAS", "Provider", "HOST", false, HUMAN)?;
+    let dst = tempfile::tempdir()?;
+    let mut device = Store::new(dst.path())?;
+    device.create(&password(), None, KdfParams::FLOOR)?;
+    let (a, b): (Vec<_>, _) = s
+        .sync_records()?
+        .into_iter()
+        .partition(|r| r.project_name == "Consumer");
+    device.apply_sync(&SyncChanges {
+        upsert: a.clone(),
+        ..Default::default()
+    })?;
+    assert_eq!(
+        device.list_items("Consumer")?[0].source,
+        Some(Source::Unavailable)
+    );
+    assert!(device.env_values("Consumer", None, "run", HUMAN).is_err());
+    device.apply_sync(&SyncChanges {
+        upsert: b,
+        ..Default::default()
+    })?;
+    assert!(device.reveal("Consumer", "ALIAS", HUMAN)?.value.expose() == "first-synthetic");
+    let mut forged = a;
+    forged[0].record.link.as_mut().expect("link").item_id = other.id;
+    device.apply_sync(&SyncChanges {
+        upsert: forged,
+        ..Default::default()
+    })?;
+    assert!(device.reveal("Consumer", "ALIAS", HUMAN).is_err());
+    Ok(())
+}
+
+#[test]
+fn old_grants_never_expand_and_removed_project_forgets_environments() -> Test {
+    use vaultos_core::agents::{EnvironmentChange, Wildcards};
+    let (_dir, mut s) = setup()?;
+    let pid = s.find_project("Consumer")?.expect("consumer").0;
+    let issued = s.enrol_agent(
+        "old",
+        None,
+        &[],
+        &[],
+        Wildcards {
+            all_projects: true,
+            any_root: false,
+        },
+    )?;
+    let dev = Lookup::named("dev");
+    let prod = Lookup::named("prod");
+    s.configure_environment(&pid, "dev", None, HUMAN)?;
+    s.configure_environment(&pid, "prod", None, HUMAN)?;
+    let agent = s
+        .authenticate_agent(issued.token.expose())?
+        .expect("active");
+    assert!(agent.allows_lookup(&s, &pid, &Lookup::default()));
+    assert!(!agent.allows_lookup(&s, &pid, &dev));
+    assert!(!agent.allows_lookup(&s, &pid, &prod));
+    let change = EnvironmentChange {
+        project: pid.clone(),
+        names: vec!["dev".into()],
+    };
+    s.set_agent_environments(&issued.id, &change)?;
+    s.lock();
+    s.unlock(&password(), None)?;
+    let agent = s
+        .authenticate_agent(issued.token.expose())?
+        .expect("active");
+    assert!(agent.allows_lookup(&s, &pid, &dev));
+    assert!(agent.restrict_lookup(&pid, &dev).strict);
+    assert!(!agent.allows_lookup(&s, &pid, &prod));
+    assert!(!agent.allows_lookup(&s, &pid, &Lookup::default()));
+    s.set_agent_access(&issued.id, &[], &[], Wildcards::default())?;
+    s.set_agent_access(
+        &issued.id,
+        std::slice::from_ref(&pid),
+        &[],
+        Wildcards::default(),
+    )?;
+    assert!(!s
+        .authenticate_agent(issued.token.expose())?
+        .expect("active")
+        .allows_lookup(&s, &pid, &dev));
+    Ok(())
+}
+
+#[test]
+fn upgraded_fixture_keeps_its_normal_value_and_rejects_a_stripped_reader_requirement() -> Test {
+    let d = tempfile::tempdir()?;
+    let file = d.path().join(VAULT_FILE);
+    std::fs::write(&file, include_str!("fixtures/v3-vault.json").trim_end())?;
+    let password = SecretString::new("synthetic-fixture-password");
+    vaultos_core::upgrade::upgrade(d.path(), &password, None, KdfParams::FLOOR)?;
+    let old = std::fs::read(&file)?;
+    let mut store = Store::new(d.path())?;
+    store.unlock(&password, None)?;
+    let normal = store.reveal("Example App", "OPENAI_API_KEY", HUMAN)?.value;
+    assert!(std::fs::read(&file)? == old);
+    store.configure_environment("Example App", "prod", None, HUMAN)?;
+    store.set_item_in(
+        "Example App",
+        &item("OPENAI_API_KEY", "synthetic-override"),
+        Some("prod"),
+        HUMAN,
+    )?;
+    store.lock();
+    store.unlock(&password, None)?;
+    assert!(
+        store
+            .reveal("Example App", "OPENAI_API_KEY", HUMAN)?
+            .value
+            .expose()
+            == normal.expose()
+    );
+    store.lock();
+    let mut parsed: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    assert!(parsed
+        .as_object_mut()
+        .expect("object")
+        .remove("requiresProjectValuesV1")
+        .is_some());
+    std::fs::write(file, serde_json::to_vec(&parsed)?)?;
+    assert!(store.unlock(&password, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn aliases_require_a_new_review_when_matches_appear_and_keep_stricter_side() -> Test {
+    let (_dir, mut s) = setup()?;
+    s.set_item("Provider", &item("SECRET", "base-synthetic"), HUMAN)?;
+    s.configure_environment("Consumer", "dev", None, HUMAN)?;
+    s.link_item("Consumer", "ALIAS", "Provider", "SECRET", false, HUMAN)?;
+    let dev = Lookup::named("dev");
+    let value = |store: &mut Store| store.reveal_in("Consumer", "ALIAS", &dev, HUMAN);
+    assert_eq!(value(&mut s)?.origin.source, Source::Fallback);
+    s.configure_environment("Provider", "dev", Some(true), HUMAN)?;
+    assert!(value(&mut s).is_err());
+    s.link_item("Consumer", "ALIAS", "Provider", "SECRET", true, HUMAN)?;
+    assert!(value(&mut s).is_err());
+    s.set_item_in(
+        "Provider",
+        &item("SECRET", "private-synthetic"),
+        Some("dev"),
+        HUMAN,
+    )?;
+    assert!(value(&mut s)?.value.expose() == "private-synthetic");
+    let pid = s.find_project("Provider")?.expect("source").0;
+    s.apply_sync(&SyncChanges {
+        excluded_link_projects: Some(vec![pid]),
+        ..Default::default()
+    })?;
+    assert!(value(&mut s).is_err());
+    s.lock();
+    s.unlock(&password(), None)?;
+    assert!(value(&mut s).is_err());
+    s.apply_sync(&SyncChanges {
+        excluded_link_projects: Some(Vec::new()),
+        ..Default::default()
+    })?;
+    assert!(value(&mut s).is_ok());
+    s.delete_item("Consumer", "ALIAS", HUMAN)?;
+    s.restore_item("Consumer", "ALIAS", HUMAN)?;
+    assert!(value(&mut s).is_ok());
+    s.delete_item("Consumer", "ALIAS", HUMAN)?;
+    s.purge_item("Consumer", "ALIAS", HUMAN)?;
+    let records = s.sync_records()?;
+    assert!(records.iter().all(|r| r.record.shares.is_empty()));
+    Ok(())
+}
+
+#[test]
+fn project_undo_restores_catalog_overrides_and_approved_links_together() -> Test {
+    let (_dir, mut s) = setup()?;
+    for project in ["Consumer", "Provider"] {
+        s.configure_environment(project, "prod", None, HUMAN)?;
+    }
+    s.set_item("Provider", &item("SOURCE", "base-synthetic"), HUMAN)?;
+    s.set_item_in(
+        "Provider",
+        &item("SOURCE", "override-synthetic"),
+        Some("prod"),
+        HUMAN,
+    )?;
+    s.link_item("Consumer", "ALIAS", "Provider", "SOURCE", false, HUMAN)?;
+    let prod = Lookup::named("prod");
+    for project in ["Consumer", "Provider"] {
+        s.delete_project(project, HUMAN)?;
+        assert!(s.reveal_in("Consumer", "ALIAS", &prod, HUMAN).is_err());
+        let deleted = s
+            .list_history(10)?
+            .into_iter()
+            .find(|h| h.action == "delete_project" && !h.reverted)
+            .expect("delete");
+        s.revert(&deleted.id, HUMAN)?;
+        assert!(
+            s.reveal_in("Consumer", "ALIAS", &prod, HUMAN)?
+                .value
+                .expose()
+                == "override-synthetic"
+        );
+        assert!(s.sync_records()?.iter().any(|r| r.project_name == project
+            && r.record.environment_catalog.is_some()
+            && r.record.rev > 1));
+    }
+    Ok(())
+}
+
+#[test]
+fn sync_validates_the_catalog_even_when_it_arrives_last() -> Test {
+    let (_dir, mut s) = setup()?;
+    s.configure_environment("Provider", "dev", None, HUMAN)?;
+    s.set_item_in(
+        "Provider",
+        &item("VALUE", "override-synthetic"),
+        Some("dev"),
+        HUMAN,
+    )?;
+    let mut records = s.sync_records()?;
+    records.sort_by_key(|r| r.record.environment_catalog.is_some());
+    let dir = tempfile::tempdir()?;
+    let mut other = Store::new(dir.path())?;
+    other.create(&password(), None, KdfParams::FLOOR)?;
+    assert!(other
+        .apply_sync(&SyncChanges {
+            upsert: vec![records[0].clone()],
+            ..Default::default()
+        })
+        .is_err());
+    assert!(other.list_projects()?.is_empty());
+    let mut duplicate = records[0].clone();
+    duplicate
+        .record
+        .extra
+        .insert("overrideIds".into(), serde_json::json!([]));
+    assert!(vaultos_core::store::check_record(&duplicate.record).is_err());
+    other.apply_sync(&SyncChanges {
+        upsert: records.clone(),
+        ..Default::default()
+    })?;
+    assert!(
+        other
+            .reveal_in("Provider", "VALUE", &Lookup::named("dev"), HUMAN)?
+            .value
+            .expose()
+            == "override-synthetic"
+    );
+    let delete: Vec<_> = records
+        .iter()
+        .map(|r| (format!("{}:{}", r.project_id, r.record.id), "sync".into()))
+        .collect();
+    other.apply_sync(&SyncChanges {
+        delete: delete.clone(),
+        ..Default::default()
+    })?;
+    let tombs = other.tombstones()?;
+    assert!(delete
+        .iter()
+        .all(|(id, _)| tombs.iter().any(|t| t.reference == *id)));
+    Ok(())
+}
+
+#[test]
+fn old_question_marks_and_explicit_queries_round_trip() -> Test {
+    let r = SecretRef::parse("vault://Which?/KEY/question?")?;
+    assert_eq!(r.project, "Which?");
+    assert_eq!(r.field, "question?");
+    assert_eq!(r, SecretRef::parse(&r.to_uri())?);
+    let r = SecretRef::parse("vault://Which%3F/KEY%3F?env=dev")?;
+    assert_eq!(r.item, "KEY?");
+    assert_eq!(r.lookup, Lookup::named("dev"));
+    Ok(())
+}
+
+#[test]
+fn source_only_device_warns_without_foreign_names_and_agents_cannot_delete_shared_values() -> Test {
+    let (_dir, mut s) = setup()?;
+    let actor = "agent:builder";
+    for project in ["Consumer", "Provider"] {
+        s.configure_environment(project, "dev", None, HUMAN)?;
+    }
+    s.set_item("Provider", &item("SOURCE", "synthetic-original"), actor)?;
+    s.set_item_in(
+        "Provider",
+        &item("SOURCE", "synthetic-override"),
+        Some("dev"),
+        actor,
+    )?;
+    s.approve_inject("Provider", "SOURCE", true)?;
+    s.link_item("Consumer", "ALIAS", "Provider", "SOURCE", false, HUMAN)?;
+    assert!(s.delete_item("Provider", "SOURCE", actor).is_err());
+    assert!(s
+        .clear_override("Provider", "SOURCE", "dev", actor)
+        .is_err());
+    let from = s
+        .sync_records()?
+        .into_iter()
+        .filter(|r| r.project_name == "Provider")
+        .collect();
+    let dir = tempfile::tempdir()?;
+    let mut only = Store::new(dir.path().join("data"))?;
+    only.create(&password(), None, KdfParams::FLOOR)?;
+    only.apply_sync(&SyncChanges {
+        upsert: from,
+        ..Default::default()
+    })?;
+    let warnings = only.linked_from("Provider", Some("SOURCE"), HUMAN)?;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("without a matching alias"));
+    assert!(!warnings[0].contains("Consumer") && !warnings[0].contains("ALIAS"));
+    Ok(())
+}

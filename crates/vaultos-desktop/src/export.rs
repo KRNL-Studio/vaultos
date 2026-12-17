@@ -330,7 +330,18 @@ fn layout(project: &str, items: &[Exported], generated: &str) -> Vec<Zeroizing<V
             l.new_page();
         }
         l.text(&[(Font::Bold, 13.0, DARK, &e.meta.key)]);
-        l.text(&[(Font::Bold, 8.0, ORANGE, &provider)]);
+        let source = match e.meta.source {
+            Some(vaultos_core::environments::Source::Fallback) => " · Normal value (fallback)",
+            Some(vaultos_core::environments::Source::Override) => " · Override",
+            _ => "",
+        };
+        let linked = if e.meta.linked { " · Linked" } else { "" };
+        l.text(&[(
+            Font::Bold,
+            8.0,
+            ORANGE,
+            &format!("{provider}{linked}{source}"),
+        )]);
         l.space(3.0);
         l.field(
             if password_type { "Password" } else { "Value" },
@@ -584,6 +595,7 @@ pub async fn export_project(
     app: &Arc<App>,
     handle: &AppHandle,
     project: String,
+    lookup: vaultos_core::environments::Lookup,
 ) -> Result<Value, String> {
     let password = app
         .with_store(|s| Ok(settings::export_password(s.settings()?).map(str::to_owned)))?
@@ -608,7 +620,10 @@ pub async fn export_project(
     }
     let me = app.clone();
     blocking(move || -> Result<(), String> {
-        let (name, items) = me.with_store(|s| s.export_project(&project, HUMAN))?;
+        let (mut name, items) = me.with_store(|s| s.export_project_in(&project, &lookup, HUMAN))?;
+        if let Some(env) = lookup.environment {
+            name.push_str(&format!(" · {env}"));
+        }
         let generated = vaultos_core::model::now_iso();
         let bytes = pdf(&name, &items, &password, &generated);
         if !me.human_unlocked() {
@@ -648,6 +663,8 @@ mod tests {
 
     fn test_meta() -> vaultos_core::store::ItemSummary {
         vaultos_core::store::ItemSummary {
+            linked: false,
+            source: None,
             id: "i".into(),
             key: "API_KEY".into(),
             provider: "custom".into(),

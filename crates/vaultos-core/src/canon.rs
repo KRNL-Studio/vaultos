@@ -5,7 +5,7 @@ use crate::crypto::sha256_hex;
 use crate::model::Record;
 use serde_json::{Map, Value};
 
-const RECORD_FIELDS: [&str; 27] = [
+const RECORD_FIELDS: [&str; 31] = [
     "id",
     "key",
     "value",
@@ -35,6 +35,10 @@ const RECORD_FIELDS: [&str; 27] = [
     "fields",
     "attachments",
     "secretChangedAt",
+    "overrides",
+    "link",
+    "shares",
+    "environmentCatalog",
 ];
 
 /// A line-for-line port: null becomes "", arrays keep every element, and an object drops

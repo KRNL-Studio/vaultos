@@ -476,7 +476,7 @@ async function renderTrash() {
     for (const {project: project, item: item} of items) {
         const card = el(`<div class="secret card"><div class="head"><span class="key mono"></span><span class="pname"></span></div><div class="note"></div><div class="actions"></div></div>`);
         card.querySelector(".key").textContent = item.key;
-        card.querySelector(".pname").textContent = project;
+        card.querySelector(".pname").textContent = project + (item.linked ? " · Linked" : "");
         card.querySelector(".note").textContent = `Moved to the Trash ${String(item.trashedAt).slice(0, 10)}`;
         const restore = el(`<button class="iconbtn">Restore</button>`);
         restore.onclick = async () => {
@@ -500,6 +500,7 @@ async function renderTrash() {
                 return;
             }
             try {
+                if (!await projectValues.reviewDelete(project, item.key, "Delete for good")) return;
                 await human("purgeSecret", project, item.key);
                 render();
             } catch (e) {

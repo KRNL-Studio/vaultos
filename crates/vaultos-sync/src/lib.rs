@@ -39,6 +39,10 @@ const APP: &str = "VaultOS-Preview";
 const MARKER: &str = "vaultos-sync.json";
 const MARKER_VERSION: u64 = 4;
 const FORMAT: u64 = 4;
+// A signed minor version, still using format 4's marker, authority, signature domain,
+// file bindings and counters. An unpatched client rejects this *before* a push, even if
+// all the extended records are opaque to it. The requirement follows future snapshots.
+const PROJECT_VALUES_VERSION: &str = "4.1";
 const DIRS: [&str; 6] = [
     "records",
     "tombstones",
@@ -446,6 +450,7 @@ impl Entry {
 /// it had accepted when it was made, and its files.
 #[derive(Debug)]
 struct Accepted {
+    project_values: bool,
     version: u64,
     authority: Option<String>,
     scopes: Scopes,
@@ -476,7 +481,12 @@ impl Accepted {
         let version = match m.get("syncVersion") {
             None => 2,
             Some(n) if n.as_u64() == Some(3) => 3,
-            Some(n) if n.as_u64() == Some(MARKER_VERSION) => MARKER_VERSION,
+            Some(n)
+                if n.as_u64() == Some(MARKER_VERSION)
+                    || n.as_str() == Some(PROJECT_VALUES_VERSION) =>
+            {
+                MARKER_VERSION
+            }
             _ => return Err("Unsupported sync manifest version"),
         };
         let legacy = version == 2;
@@ -492,6 +502,7 @@ impl Accepted {
             None
         };
         let mut a = Accepted {
+            project_values: m["syncVersion"] == PROJECT_VALUES_VERSION,
             version,
             authority,
             scopes: if legacy {
@@ -568,6 +579,7 @@ impl Accepted {
 /// and each device's newest accepted counter.
 #[derive(Debug, Default)]
 struct Checked {
+    project_values: bool,
     authority: Option<Authority>,
     scopes: Scopes,
     frozen: BTreeMap<String, String>,
@@ -613,7 +625,7 @@ impl Checked {
         let mut frozen = self.frozen.clone();
         frozen.remove(&keys.machine_id);
         let manifest = json!({
-            "syncVersion": MARKER_VERSION,
+            "syncVersion": if self.project_values { json!(PROJECT_VALUES_VERSION) } else { json!(MARKER_VERSION) },
             "authority": self.authority.as_ref().map(Authority::head),
             "scopes": self.scopes,
             "frozen": frozen,
@@ -1600,6 +1612,7 @@ impl Sync {
             })
             .map(|a| a.counter);
         Ok(Checked {
+            project_values: accepted.iter().any(|a| a.project_values),
             authority,
             current_snapshot,
             problems,
@@ -1662,6 +1675,13 @@ impl Sync {
         let allowed = |tag: &str| scopes.allows(tag, &keys.machine_id);
         let mut local = store.sync_records()?;
         local.retain(|r| allowed(&project_tag(&r.project_id)));
+        checked.project_values |= local.iter().any(|r| {
+            let record = &r.record;
+            record.environment_catalog.is_some()
+                || record.link.is_some()
+                || !record.shares.is_empty()
+                || !record.overrides.is_empty()
+        });
         let auth = checked
             .authority
             .as_ref()
@@ -2422,7 +2442,15 @@ impl Sync {
             plan.deleted_projects = doomed;
             return Ok(plan);
         }
-        if plan.added.is_empty()
+        let mut excluded: Vec<_> = store
+            .list_projects()?
+            .into_iter()
+            .filter(|p| !checked.scopes.allows(&project_tag(&p.id), &keys.machine_id))
+            .map(|p| p.id)
+            .collect();
+        excluded.sort();
+        if excluded == store.excluded_link_projects()?
+            && plan.added.is_empty()
             && plan.updated.is_empty()
             && plan.deleted.is_empty()
             && doomed.is_empty()
@@ -2456,6 +2484,7 @@ impl Sync {
                 })
                 .collect(),
             delete_projects: project_tombs,
+            excluded_link_projects: Some(excluded),
         };
         plan.deleted_projects = store.apply_sync(&changes)?;
         self.mark_merged(store, &keys, &remote, &plan)?;

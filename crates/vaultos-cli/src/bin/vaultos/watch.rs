@@ -1,0 +1,290 @@
+//! Foreground render watch. Freeze the template at confirmation time. Poll only
+//! for changes, then fetch once after a quiet period and check again before rename.
+#[path = "watch/output.rs"]
+mod output;
+
+use super::{Admin, AdminOwner, Ctx, Path, PathBuf};
+use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use vaultos_cli::{emit, project_values, Fail, Result};
+use vaultos_client::run::{End, Running};
+use vaultos_core::admin::WatchQuery;
+use vaultos_core::refs::{self, Placeholder};
+use vaultos_core::secret::scrub_json;
+use vaultos_core::session::Session;
+use vaultos_core::SecretString;
+use zeroize::Zeroizing;
+
+const POLL: Duration = Duration::from_millis(150);
+
+#[derive(Debug, clap::Subcommand)]
+pub(super) enum Command {
+    /// Show watch IDs, process IDs and time remaining
+    List,
+    /// Revoke a watch immediately
+    Stop { id: String },
+}
+
+pub(super) fn admin(ctx: &Ctx, command: Command) -> Result<()> {
+    if ctx.stop_backend {
+        return Err(Fail::usage(
+            "Watches require the running owner. Omit --stop-backend",
+        ));
+    }
+    let owner = ctx.admin_owner()?;
+    if matches!(owner, AdminOwner::Direct(_)) {
+        return Err(Fail::new("Watches require a running VaultOS owner"));
+    }
+    let query = match command {
+        Command::List => WatchQuery::List,
+        Command::Stop { id } => WatchQuery::Stop { id },
+    };
+    emit(&ctx.execute(owner, None, || Ok(Admin::Watch(query)))?)
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct Options {
+    /// Follow changes from the unlocked owner until lock, revocation or expiry
+    #[arg(long, requires = "output")]
+    pub watch: bool,
+    /// Seconds to authorize this watch, up to 86400 (default 3600)
+    #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(1..=86_400))]
+    ttl_seconds: Option<u64>,
+    /// Wait for this many milliseconds without changes before rendering (default 250)
+    #[arg(long, requires = "watch", value_parser = clap::value_parser!(u64).range(50..=5000))]
+    debounce_ms: Option<u64>,
+    /// After each changed write, including the first, run -- COMMAND [ARGS...]
+    #[arg(last = true, requires = "watch", value_name = "COMMAND")]
+    reload: Vec<OsString>,
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn stop(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn stopping() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+struct Watch {
+    session: Session,
+    token: SecretString,
+    id: String,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.request("cancel");
+    }
+}
+
+impl Watch {
+    fn request(&self, action: &str) -> Result<Value> {
+        Ok(vaultos_client::watch_request(
+            &self.session,
+            &self.id,
+            &self.token,
+            action,
+        )?)
+    }
+
+    fn poll(&self) -> Result<u64> {
+        revision(&self.request("poll")?)
+    }
+
+    fn reload(&self, argv: &[OsString], values: &[Zeroizing<String>]) -> Result<()> {
+        if argv.is_empty() || stopping() {
+            return Ok(());
+        }
+        self.poll()?;
+        let next = Cell::new(Instant::now() + POLL);
+        let failure = RefCell::new(None);
+        let stop = || {
+            if stopping() {
+                return true;
+            }
+            if Instant::now() >= next.get() {
+                if let Err(e) = self.poll() {
+                    failure.replace(Some(e));
+                    return true;
+                }
+                next.set(Instant::now() + POLL);
+            }
+            false
+        };
+        let result = Running::reload(argv, values).and_then(|command| {
+            command.wait(Duration::from_secs(60), stop, |_, bytes| {
+                let _ = std::io::stderr().lock().write_all(bytes);
+            })
+        });
+        if let Some(e) = failure.into_inner() {
+            return Err(e);
+        }
+        match result {
+            Ok(End::Exited(0) | End::Stopped) => {}
+            Ok(End::Exited(code)) => eprintln!("vaultos: reload exited with code {code}"),
+            Ok(End::TimedOut) => eprintln!("vaultos: reload timed out"),
+            Err(e) => eprintln!("vaultos: could not run reload ({e})"),
+        }
+        Ok(())
+    }
+}
+
+fn revision(body: &Value) -> Result<u64> {
+    body["revision"]
+        .as_u64()
+        .ok_or_else(|| Fail::new("Invalid watch response"))
+}
+
+struct Template<'a> {
+    text: &'a str,
+    found: &'a [Placeholder],
+    target: output::Output,
+    reload: &'a [OsString],
+}
+
+impl Template<'_> {
+    /// Returns true only for a file error worth retrying even without a new revision.
+    fn update(&self, watch: &Watch, mut body: Value, rev: u64) -> Result<bool> {
+        if let Some(reason) = body["failed"].as_str() {
+            eprintln!("vaultos: keeping the last good file ({reason})");
+            return Ok(false);
+        }
+        project_values::report_reply(&body)?;
+        let values = body["values"]
+            .as_array_mut()
+            .filter(|v| v.len() == self.found.len())
+            .ok_or_else(|| Fail::new("Unexpected watch response"))?
+            .iter_mut()
+            .map(|v| match v.take() {
+                Value::String(s) => Ok(Zeroizing::new(s)),
+                _ => Err(Fail::new("Invalid watch value")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        scrub_json(&mut body);
+        let rendered = Zeroizing::new(refs::render(self.text, self.found, &values));
+        let error = |e| {
+            eprintln!("vaultos: keeping the last good file ({e}). Retrying in 5 seconds.");
+            Ok(true)
+        };
+        let stage = match self.target.stage(rendered.as_bytes()) {
+            Ok(None) => return Ok(false),
+            Ok(Some(stage)) => stage,
+            Err(e) => return error(e),
+        };
+        if stopping() || watch.poll()? != rev || stopping() {
+            return Ok(false);
+        }
+        if let Err(e) = stage.commit() {
+            return error(e);
+        }
+        eprintln!("vaultos: rendered {} references", self.found.len());
+        watch.reload(self.reload, &values)?;
+        Ok(false)
+    }
+}
+
+impl Options {
+    pub(super) fn run(
+        &self,
+        ctx: &Ctx,
+        template: &Path,
+        text: &str,
+        found: &[Placeholder],
+        path: PathBuf,
+    ) -> Result<()> {
+        if found.is_empty() || ctx.stop_backend {
+            return Err(Fail::usage(
+                "A watch needs at least one reference and a running owner. Omit --stop-backend.",
+            ));
+        }
+        let target = output::Output::open(&path, template)
+            .map_err(|e| Fail::new(format!("Cannot watch this output file ({e})")))?;
+        let refs = found
+            .iter()
+            .map(|p| {
+                let mut r = p.reference.clone();
+                r.apply_lookup(&ctx.lookup)?;
+                Ok(r.to_uri())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let client = ctx.owner_client();
+        let (session, _) = client.live(Duration::from_millis(1500)).ok_or_else(|| {
+            Fail::new("Start and unlock VaultOS or vaultosd before using --watch")
+        })?;
+        let seconds = self.ttl_seconds.unwrap_or(3600);
+        let delay = Duration::from_millis(self.debounce_ms.unwrap_or(250));
+        let mut first = ctx.ask_owner(
+            &client,
+            json!({
+                "refs":refs, "watchSeconds":seconds, "purpose":"render --watch"
+            }),
+        )?;
+        let Value::String(token) = first["watchToken"].take() else {
+            scrub_json(&mut first);
+            return Err(Fail::new("The running owner does not support watches"));
+        };
+        let watch = Watch {
+            token: SecretString::new(token),
+            session,
+            id: first["watchId"]
+                .as_str()
+                .ok_or_else(|| Fail::new("Missing watch ID"))?
+                .to_owned(),
+        };
+        let action = SigAction::new(
+            SigHandler::Handler(stop),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
+            // SAFETY: the foreground command owns these handlers until exit. They only
+            // set a lock-free atomic flag. The normal return path cleans up and revokes.
+            unsafe { sigaction(signal, &action) }
+                .map_err(|_| Fail::new("Cannot handle watch termination"))?;
+        }
+        eprintln!(
+            "vaultos: watch {} authorized for {seconds} seconds",
+            watch.id
+        );
+        let config = Template {
+            text,
+            found,
+            target,
+            reload: &self.reload,
+        };
+        let mut seen = revision(&first)?;
+        let mut due = config
+            .update(&watch, first, seen)?
+            .then(|| Instant::now() + Duration::from_secs(5));
+        while !stopping() {
+            std::thread::sleep(POLL);
+            let revision_now = watch.poll()?;
+            if revision_now != seen {
+                seen = revision_now;
+                due = Some(Instant::now() + delay);
+            }
+            if !stopping() && due.is_some_and(|when| Instant::now() >= when) {
+                let mut reply = watch.request("fetch")?;
+                let latest = revision(&reply)?;
+                if latest != seen {
+                    scrub_json(&mut reply);
+                    seen = latest;
+                    due = Some(Instant::now() + delay);
+                    continue;
+                }
+                due = config
+                    .update(&watch, reply, seen)?
+                    .then(|| Instant::now() + Duration::from_secs(5));
+            }
+        }
+        Ok(())
+    }
+}

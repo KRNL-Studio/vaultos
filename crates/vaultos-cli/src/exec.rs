@@ -39,6 +39,7 @@ pub fn run(
     keys: Option<&str>,
     files: &[String],
     command: Vec<String>,
+    lookup: &vaultos_core::environments::Lookup,
 ) -> Result<()> {
     let files = files
         .iter()
@@ -52,7 +53,8 @@ pub fn run(
             }
         }
     }
-    let body = json!({ "project": project, "keys": keys, "files": !files.is_empty() });
+    let mut body = json!({ "project": project, "keys": keys, "files": !files.is_empty() });
+    crate::project_values::add_selection(&mut body, lookup);
     let r = client
         .request("POST", "/inject/exec", Some(&body))
         .map_err(|e| match e.status {
@@ -73,6 +75,7 @@ pub fn run(
         )?)
     };
     let (mut pairs, connection) = read_values(client, &r)?;
+    crate::project_values::report_reply(&r)?;
     if let Some(held) = r["heldForApproval"].as_array().filter(|h| !h.is_empty()) {
         let names: Vec<&str> = held.iter().filter_map(Value::as_str).collect();
         eprintln!(

@@ -279,12 +279,16 @@ impl Store {
         }
         let n = self.mutate(|k, st| {
             let mut gone: Vec<(String, String, String, String)> = Vec::new();
+            let mut retired = Vec::new();
             for p in &mut st.projects {
                 let (pid, pname) = (p.id.clone(), p.meta.name.clone());
                 let before = p.items.len();
                 p.items.retain(|i| {
                     let purge = pick(&pid, i);
                     if purge {
+                        if let Some(link) = &i.meta.link {
+                            retired.push((pid.clone(), i.id.clone(), link.clone()));
+                        }
                         gone.push((pid.clone(), pname.clone(), i.id.clone(), i.meta.key.clone()));
                     }
                     !purge
@@ -293,6 +297,10 @@ impl Store {
                     p.meta.updated_at = now_iso();
                     p.sealed_meta = None;
                 }
+            }
+            let now = now_iso();
+            for (project, alias, link) in retired {
+                st.retire_link(&project, &alias, &link, &now)?;
             }
             // The values went with the item; so does every earlier version of it.
             let ids: Vec<String> = gone.iter().map(|g| g.2.clone()).collect();
@@ -567,6 +575,9 @@ impl Store {
                     next.editable_by.clone_from(&cur.editable_by);
                     next.inject_approved = cur.inject_approved;
                     next.attachments.clone_from(&cur.attachments);
+                    // Restoring values cannot grant, revoke or repoint a share.
+                    next.shares.clone_from(&cur.shares);
+                    next.link.clone_from(&cur.link);
                     next.secret_changed_at = if secret_changed(&cur, &next) {
                         now.clone()
                     } else {

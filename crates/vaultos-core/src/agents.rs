@@ -12,7 +12,10 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 mod connection;
+mod environments;
 pub use connection::{AccessReview, Connection};
+pub use environments::{EnvironmentChange, EnvironmentGrant};
+use std::collections::BTreeMap;
 
 pub const ALL_SCOPES: [&str; 8] = [
     "read",
@@ -56,6 +59,8 @@ pub struct Agent {
     /// and optionally its first arguments ("npm test").
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_grants: BTreeMap<String, EnvironmentGrant>,
     /// Local, encrypted requests. These are deliberately separate from projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_access: Option<connection::PendingAccess>,
@@ -108,6 +113,8 @@ pub struct Summary {
     pub all_projects: bool,
     pub any_root: bool,
     pub run_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub environment_grants: BTreeMap<String, EnvironmentGrant>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_enrollment: bool,
 }
@@ -257,6 +264,7 @@ impl Store {
                 all_projects: a.all_projects,
                 any_root: a.any_root,
                 run_commands: a.run_commands,
+                environment_grants: a.environment_grants,
             })
             .collect())
     }
@@ -476,6 +484,7 @@ impl Store {
             last_seen_at: None,
             revoked_at: None,
             run_commands: Vec::new(),
+            environment_grants: BTreeMap::new(),
             pending_access: None,
             extra: Map::new(),
         };
@@ -515,6 +524,9 @@ impl Store {
     ) -> Result<()> {
         let (projects, roots) = self.validate_access(projects, roots)?;
         self.change_agent(id, |a| {
+            if !wildcards.all_projects {
+                a.environment_grants.retain(|pid, _| projects.contains(pid));
+            }
             a.projects = projects;
             a.roots = roots;
             a.all_projects = wildcards.all_projects;
