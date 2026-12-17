@@ -35,7 +35,7 @@ const TRANSIENT: [&str; 5] = [
     "VAULT_BUSY",
 ];
 /// A failed local commit is retried too, since the next round first commits what it left.
-/// One that fails this many rounds running (a stale index.lock, no Git identity) halts.
+/// One that fails this many rounds running (for example, no Git identity) halts.
 const COMMIT_ATTEMPTS: u32 = 3;
 const IDLE: [&str; 5] = [
     "STOPPED",

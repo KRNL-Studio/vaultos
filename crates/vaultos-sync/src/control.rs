@@ -1230,20 +1230,20 @@ impl Sync {
 
     pub(super) fn remove_stage(&self, dir: &Path) -> Result<()> {
         let checkout = self.check_stage_dir(dir)?;
-        if std::fs::symlink_metadata(dir).is_ok() {
+        let present = std::fs::symlink_metadata(dir).is_ok();
+        if present {
             vaultos_core::fs_safe::private_dir(dir)?;
-            if std::fs::symlink_metadata(checkout.join(".git"))
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            {
-                let _ = self.git.remove_detached(&checkout);
-            }
-            std::fs::remove_dir_all(dir)
-                .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))?;
         }
+        // Check for a surviving Git writer before deleting either side of
+        // this private worktree, including on retry after a killed CLI.
         if self.git.is_repo() {
             self.git
                 .unregister_detached(&checkout)
                 .map_err(SyncError::plain)?;
+        }
+        if present {
+            std::fs::remove_dir_all(dir)
+                .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))?;
         }
         Ok(())
     }

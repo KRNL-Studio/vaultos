@@ -125,6 +125,15 @@ impl Sync {
     /// existing signed bytes alone or installs a complete, signed original.
     /// Keep the journal and all saved ciphertexts until full verification.
     pub(super) fn recover_push(&self, store: &Store) -> Result<()> {
+        // Git runs after the signed snapshot and journal are complete.
+        // Check even a clean checkout: a killed commit can leave HEAD.lock
+        // after moving the branch. A surviving writer must finish before a
+        // new push rewrites any of its files or a pull rebases the branch.
+        if self.dir(MARKER).is_file() {
+            self.git
+                .recover_commit()
+                .map_err(|e| SyncError::new("COMMIT_FAILED", e))?;
+        }
         if !self.journal_path().exists() {
             return Ok(());
         }
