@@ -12,6 +12,7 @@ use vaultos_core::{fs_safe, SecretString};
 use zeroize::Zeroizing;
 
 pub mod exec;
+pub mod terminal_output;
 
 #[derive(Debug, clap::Subcommand)]
 pub enum JobCommand {
@@ -98,7 +99,7 @@ pub type Result<T> = std::result::Result<T, Fail>;
 pub fn emit(value: &impl serde::Serialize) -> Result<()> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|_| Fail::new("The result could not be encoded"))?;
-    say(&text)
+    say(&terminal_output::json(&text))
 }
 
 /// Prints one line on stdout.

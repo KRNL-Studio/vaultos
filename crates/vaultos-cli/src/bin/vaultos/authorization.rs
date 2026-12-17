@@ -62,7 +62,11 @@ impl Ctx {
                 let mut open = self.unlock_owned(self.store()?, lock, password)?;
                 // Admin operations never need to rewrap the vault key.
                 open.password = SecretString::default();
-                open.secret_key = None;
+                // A multiplexer requires the password again for an access
+                // change. A keyed vault needs its second factor to check it.
+                if self.password_stdin || !confirmation::multiplexed() {
+                    open.secret_key = None;
+                }
                 Ok(Authorized::Direct {
                     open: Box::new(open),
                     first: true,
@@ -112,18 +116,32 @@ impl Authorized {
         matches!(self, Self::Running { .. })
     }
 
+    pub(super) fn password_matches(&self, answer: &SecretString) -> bool {
+        match self {
+            Self::Direct { open, .. } => open
+                .store
+                .verify_password(answer, open.secret_key.as_ref())
+                .is_ok(),
+            Self::Running { credentials, .. } => {
+                let opened = credentials.open();
+                opened["password"].as_str().is_some_and(|password| {
+                    vaultos_core::crypto::ct_eq(password.as_bytes(), answer.expose().as_bytes())
+                })
+            }
+        }
+    }
+
     /// Authenticate before displaying the first prompt, even for an empty
     /// session. Older owners still support one-shot commands.
-    pub(super) fn begin_session(&mut self) -> Result<()> {
+    pub(super) fn begin_session(&mut self) -> Result<Value> {
         if let Self::Running { live, .. } = self {
             if live.generation.is_none() {
                 return Err(Fail::new(
                     "Update the running VaultOS owner before starting an admin session",
                 ));
             }
-            self.send(Admin::Projects)?;
         }
-        Ok(())
+        self.preview(Admin::Projects)
     }
 
     /// This GET neither submits credentials nor resets the owner's idle lock.

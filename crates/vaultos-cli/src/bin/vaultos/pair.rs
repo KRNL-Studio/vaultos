@@ -3,6 +3,7 @@
 //! project choices. Each chosen restriction must arrive before admission.
 
 use super::*;
+use confirmation::Confirm;
 use std::io::{BufRead, Read};
 use vaultos_sync::Sync;
 
@@ -64,6 +65,9 @@ pub(super) fn password_line() -> Result<SecretString> {
 }
 
 pub(super) fn ask(prompt: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        return session::choice(&format!("{prompt} "));
+    }
     eprint!("{prompt} ");
     std::io::stderr()
         .flush()
@@ -108,7 +112,12 @@ fn choose_device(args: &Pair, waiting: &Value) -> Result<String> {
         ));
     }
     for (n, p) in candidates.iter().enumerate() {
-        eprintln!("  {}. {} ({})", n + 1, p["label"], p["id"]);
+        eprintln!(
+            "  {}. {} ({})",
+            n + 1,
+            visible::json(&p["label"].to_string()),
+            visible::json(&p["id"].to_string())
+        );
     }
     let i = number(
         &ask("Choose the number of the other device")?,
@@ -126,7 +135,14 @@ fn number(text: &str, len: usize) -> Result<usize> {
         .ok_or_else(|| Fail::usage("Choose a number from the list"))
 }
 
-fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> Result<Value> {
+fn review(
+    sync: &Sync,
+    store: &mut Store,
+    args: &Pair,
+    id: &str,
+    code: &str,
+    password: Option<&SecretString>,
+) -> Result<Value> {
     // Fetch and merge first, so a project created on another device is
     // included in the review. Conflicts and verification failures stop here.
     sync.pull_remote(store, false)?;
@@ -153,7 +169,11 @@ fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> 
             } else {
                 ""
             };
-            eprintln!("  {}. {label:?}{suggestion}", i + 1);
+            eprintln!(
+                "  {}. {}{suggestion}",
+                i + 1,
+                visible::json(&json!(label).to_string())
+            );
         }
         if open.is_empty() {
             eprintln!("  No current projects.");
@@ -187,11 +207,34 @@ fn review(sync: &Sync, store: &mut Store, args: &Pair, id: &str, code: &str) -> 
         .iter()
         .filter_map(|p| p["tag"].as_str().map(str::to_owned))
         .collect();
+    if let Some(password) = password {
+        let shared: Vec<_> = open
+            .iter()
+            .filter(|p| !selected.contains(&p["tag"]))
+            .collect();
+        Confirm::Password(password).change(&json!({
+            "addDevice": id, "role": Role::AgentServer, "sharedProjects": shared,
+            "futureProjects": "Shared unless restricted by an owner",
+        }))?;
+    }
     Ok(sync.pair_server(store, id, code, &reviewed, &tags)?)
 }
 
-pub(super) fn run(sync: &Sync, store: &mut Store, args: Pair) -> Result<Value> {
-    run_inner(sync, store, args, false)
+pub(super) fn run(
+    sync: &Sync,
+    store: &mut Store,
+    args: Pair,
+    password: Option<&SecretString>,
+) -> Result<Value> {
+    run_inner(sync, store, args, PairMode::Standard(password))
+}
+
+enum PairMode<'a> {
+    Standard(Option<&'a SecretString>),
+    #[cfg(target_os = "linux")]
+    Server {
+        guided: bool,
+    },
 }
 
 /// Join only. Role and project review belong to the existing owner.
@@ -201,7 +244,7 @@ pub(super) fn server(
     store: &mut Store,
     id: Option<String>,
     code: Option<String>,
-    interactive: bool,
+    guided: bool,
 ) -> Result<Value> {
     if store.sync_keys()?.is_none() {
         return Err(Fail::new("Join an existing sync group before pairing"));
@@ -214,12 +257,17 @@ pub(super) fn server(
         role: None,
         restrict: Vec::new(),
         skip_restrictions: false,
-        non_interactive: !interactive,
+        non_interactive: true,
     };
-    run_inner(sync, store, args, true)
+    run_inner(sync, store, args, PairMode::Server { guided })
 }
 
-fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Result<Value> {
+fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, mode: PairMode<'_>) -> Result<Value> {
+    let (server, guided, password) = match mode {
+        PairMode::Standard(password) => (false, false, password),
+        #[cfg(target_os = "linux")]
+        PairMode::Server { guided } => (true, guided, None),
+    };
     let interactive = !args.non_interactive;
     if store.sync_keys()?.is_none() {
         if args.role.is_some() || !args.restrict.is_empty() || args.skip_restrictions {
@@ -266,6 +314,11 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Re
             return Ok(json!({"identity": sync.identity(store)?}));
         }
         sync.resume_request(store)?;
+        if guided && args.id.is_none() && waiting["joining"] == true {
+            if let Some(code) = args.code.as_deref() {
+                args.id = Sync::sponsor_for_code(&waiting, code);
+            }
+        }
     }
     if waiting["awaitingApproval"] == true {
         let mut out = sync.push_remote(store, None)?;
@@ -280,7 +333,8 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Re
     if interactive {
         eprintln!(
             "This device is {}. Its pairing code is {}.",
-            me["label"], me["code"]
+            visible::json(&me["label"].to_string()),
+            visible::json(&me["code"].to_string())
         );
     }
     let id = choose_device(&args, &waiting)?;
@@ -292,8 +346,9 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Re
             .find(|p| p["id"] == id)
             .ok_or_else(|| Fail::new("Device no longer waiting"))?;
         eprintln!(
-            "Verify {} ({id}) directly on the other device.",
-            peer["label"]
+            "Verify {} ({}) directly on the other device.",
+            visible::json(&peer["label"].to_string()),
+            visible::text(&id)
         );
     }
     let grant = if joining {
@@ -321,15 +376,22 @@ fn run_inner(sync: &Sync, store: &mut Store, mut args: Pair, server: bool) -> Re
         "--code",
     )?;
     let approval = if joining {
+        if let Some(password) = password {
+            Confirm::Password(password)
+                .change(&json!({"trustOwner": id, "joinGroup": me["group"]}))?;
+        }
         sync.approve_role(store, &id, &code, grant)?
     } else {
         sync.verify_request(store, &id, &code)?;
         if grant == Role::AgentServer {
-            review(sync, store, &args, &id, &code)?
+            review(sync, store, &args, &id, &code, password)?
         } else if !args.restrict.is_empty() || args.skip_restrictions {
             return Err(Fail::usage("Project review is for a new agent server"));
         } else {
             sync.pull_remote(store, false)?;
+            if let Some(password) = password {
+                Confirm::Password(password).change(&json!({"addDevice": id, "role": grant}))?;
+            }
             sync.approve_role(store, &id, &code, grant)?
         }
     };

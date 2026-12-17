@@ -109,6 +109,7 @@ impl Mode {
         if let Self::Prompt(timeout) = self {
             let text = serde_json::to_string_pretty(details)
                 .map_err(|_| Fail::new("Cannot encode the review"))?;
+            let text = visible::json(&text);
             let answer =
                 session::input(auth, timeout, &format!("{text}\n{question} [y/N] "), false)?;
             if !matches!(
@@ -130,6 +131,7 @@ pub(super) enum Plan {
     Import {
         project: String,
         contents: SecretString,
+        keys: std::collections::BTreeSet<String>,
         dry_run: bool,
         overwrite: Vec<String>,
         expect: Option<String>,
@@ -151,6 +153,18 @@ pub(super) enum Task {
 const IMPORT_REVIEW: &str = "Nothing imported. With --password-stdin, use --expect DIGEST from a dry run or --overwrite KEY,... for the exact replacements.";
 
 impl Plan {
+    /// A preflight summary contains only public fields. It is also included
+    /// in the batch digest so a changed enrollment or config target is visible.
+    pub(super) fn access_change(&self) -> Option<Value> {
+        match self {
+            Self::Ready(task) => task.access_change(),
+            Self::Decide {
+                ids, approve: true, ..
+            } => Some(json!({"approve": ids})),
+            _ => None,
+        }
+    }
+
     pub(super) fn prepare(ctx: &Ctx, command: Command, mode: Mode) -> Result<Self> {
         let batch = matches!(mode, Mode::Batch);
         let command = match command {
@@ -189,13 +203,19 @@ impl Plan {
                     return Err(Fail::usage("Specify an absolute file path"));
                 }
                 let contents = vaultos_core::env::read_import(&file)?;
-                if batch {
+                let keys = if batch {
                     validate::text(&project, "project name", 256, false)?;
-                    vaultos_core::env::EnvImport::parse(&contents)?;
-                }
+                    vaultos_core::env::EnvImport::parse(&contents)?
+                        .keys()
+                        .map(str::to_owned)
+                        .collect()
+                } else {
+                    Default::default()
+                };
                 return Ok(Self::Import {
                     project,
                     contents,
+                    keys,
                     dry_run,
                     overwrite,
                     expect,
@@ -335,10 +355,8 @@ impl Plan {
             Self::Set(item, edit) => {
                 let value = match (value, mode) {
                     (Some(v), _) => v,
-                    (None, Mode::Prompt(timeout)) => {
-                        session::input(auth, timeout, "Value: ", true)?
-                    }
-                    (None, Mode::Once) => prompt("Value: ")?,
+                    (None, Mode::Prompt(timeout)) => session::value(Some((auth, timeout)))?,
+                    (None, Mode::Once) => session::value(None)?,
                     (None, Mode::Batch) => return Err(Fail::usage("Missing --value-stdin line")),
                 };
                 if value.is_empty() {
@@ -389,13 +407,17 @@ impl Plan {
                         json!({"requests": [], "message": "No pending access requests."}),
                     ));
                 }
-                let action = if approve { "Approve" } else { "Deny" };
-                mode.confirm(
-                    ctx,
-                    auth,
-                    &reviews,
-                    &format!("{action} these {} access request(s)?", reviews.len()),
-                )?;
+                // Interactive approvals get a fresh challenge over this
+                // exact snapshot in Task::confirm, instead of a yes/no.
+                if !approve || ctx.password_stdin {
+                    let action = if approve { "Approve" } else { "Deny" };
+                    mode.confirm(
+                        ctx,
+                        auth,
+                        &reviews,
+                        &format!("{action} these {} access request(s)?", reviews.len()),
+                    )?;
+                }
                 Admin::DecideAccess { reviews, approve }
             }
             Self::Import {
@@ -404,6 +426,7 @@ impl Plan {
                 dry_run,
                 mut overwrite,
                 expect,
+                ..
             } => {
                 #[derive(serde::Deserialize, serde::Serialize)]
                 #[serde(rename_all = "camelCase")]
@@ -457,6 +480,39 @@ impl Plan {
 }
 
 impl Task {
+    fn access_change(&self) -> Option<Value> {
+        match self {
+            Self::Send(command @ Admin::Grant { .. }) => Some(json!(command)),
+            Self::Send(Admin::Approve { project, key }) => Some(json!({
+                "approveForInjection": { "project": project, "key": key },
+            })),
+            Self::Send(Admin::ApproveAll { project }) => Some(json!({
+                "approveAllForInjection": "Every key pending when this command runs, including new arrivals.",
+                "inProject": project.as_deref().unwrap_or("(all projects)"),
+            })),
+            Self::Send(Admin::DecideAccess {
+                reviews,
+                approve: true,
+            }) => Some(json!({
+                "action": format!("Approve these {} access request(s)", reviews.len()),
+                "requests": reviews,
+            })),
+            Self::Enroll(request, file) => Some(json!({
+                "enrollOrReissue": request, "tokenFile": file,
+                "defaults": "New agents default to read,inject and no projects or folders. Reissuing preserves omitted grants."
+            })),
+            Self::Connect(plan) => plan.access_change(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn confirm(&self, auth: &Authorized, idle: Option<Duration>) -> Result<()> {
+        if let Some(change) = self.access_change() {
+            confirmation::Confirm::Admin(auth, idle).change(&change)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn run(self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
         match self {
             Self::Send(command) => auth.send(command),
@@ -502,5 +558,8 @@ pub(super) fn once(ctx: &Ctx, command: Command) -> Result<()> {
     }
     let mut auth = ctx.authorize(owner, password)?;
     let task = plan.review(ctx, &mut auth, Mode::Once, value)?;
+    if !ctx.password_stdin {
+        task.confirm(&auth, None)?;
+    }
     emit(&task.run(ctx, &mut auth)?)
 }

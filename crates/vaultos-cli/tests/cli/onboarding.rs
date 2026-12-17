@@ -3,12 +3,9 @@
 use super::{actions, mode, Env, Out, PW, VALUE};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use vaultos_client::read_token_file;
@@ -94,82 +91,21 @@ fn config(path: &Path) -> Value {
 /// Give the CLI its own controlling terminal, with all three standard streams
 /// redirected. A piped "y" must never answer the terminal question.
 fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)) -> Out {
-    fn until(tty: &mut fs::File, prompt: &str) -> String {
-        let mut bytes = Vec::new();
-        while !bytes.ends_with(prompt.as_bytes()) {
-            let mut fd = libc::pollfd {
-                fd: tty.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: fd points to one initialized poll descriptor.
-            assert_eq!(
-                unsafe { libc::poll(&mut fd, 1, 15_000) },
-                1,
-                "waiting for {prompt}"
-            );
-            let mut buf = [0; 1024];
-            let n = tty.read(&mut buf).unwrap();
-            assert!(n > 0, "terminal closed before {prompt}");
-            bytes.extend_from_slice(&buf[..n]);
-        }
-        String::from_utf8(bytes).unwrap()
+    let mut command = super::terminal::command(env);
+    command.args(args);
+    let mut tty = super::terminal::Pty::redirected(command, b"y\n");
+    tty.until("Master password: ");
+    tty.line(PW);
+    let approves = args.first() == Some(&"approve");
+    tty.until(if approves { " to confirm: " } else { "[y/N] " });
+    review(tty.output());
+    if approves && answer == "yes" {
+        let code = super::terminal::confirmation_code(tty.output()).to_owned();
+        tty.line(&code);
+    } else {
+        tty.line(answer);
     }
-
-    let (mut master, mut slave) = (-1, -1);
-    // SAFETY: openpty writes two fresh descriptors. No name or settings requested.
-    let (mut tty, terminal) = unsafe {
-        use std::ptr::null_mut;
-        assert_eq!(
-            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
-            0
-        );
-        for fd in [master, slave] {
-            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        }
-        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
-    };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
-    command
-        .env_clear()
-        .env("HOME", &env.root)
-        .env("VAULTOS_DATA_DIR", &env.data)
-        .current_dir(&env.work)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // SAFETY: the child only performs system calls on its own descriptors
-    // before exec. The parent keeps its terminal and session unchanged.
-    unsafe {
-        command.pre_exec(move || {
-            // Darwin's TIOCSCTTY is u32, but ioctl takes c_ulong there and c_int on musl.
-            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
-    until(&mut tty, "Master password: ");
-    writeln!(tty, "{PW}").unwrap();
-    let details = until(&mut tty, "[y/N] ");
-    review(&details);
-    writeln!(tty, "{answer}").unwrap();
-    // macOS blocks the session leader's exit until its terminal output is read.
-    let drain = std::thread::spawn(move || {
-        let mut buf = [0; 1024];
-        while matches!(tty.read(&mut buf), Ok(n) if n > 0) {}
-    });
-    let out = child.wait_with_output().unwrap();
-    drop(terminal);
-    drain.join().unwrap();
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8(out.stdout).unwrap(),
-        stderr: String::from_utf8(out.stderr).unwrap(),
-    }
+    tty.finish_redirected()
 }
 
 #[test]

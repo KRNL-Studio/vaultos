@@ -168,6 +168,11 @@ impl EnvImport {
         Ok(Self(fields))
     }
 
+    /// Names only, for checking dependencies between reviewed operations.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|field| field.key.as_str())
+    }
+
     pub fn preview(&self, store: &Store, project: &str) -> Result<ImportPreview> {
         crate::validate::text(project, "project name", 256, false)?;
         let found = store.find_project(project.trim())?;

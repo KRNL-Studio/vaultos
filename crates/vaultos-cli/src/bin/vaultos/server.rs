@@ -1,11 +1,13 @@
 //! Linux user-unit configuration and guided setup.
+#[path = "service_command.rs"]
+mod service_command;
 #[path = "setup.rs"]
 mod setup;
-use super::{prompt, say, Ctx, Fail, Process, Result, Stdio};
+use super::{prompt, say, Ctx, Fail, Result};
 use clap::Subcommand;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::fs;
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use vaultos_core::{fs_safe, session, SecretString};
@@ -51,26 +53,14 @@ fn config_home() -> Result<PathBuf> {
 }
 
 fn encrypt(password: &SecretString) -> Result<Vec<u8>> {
-    let failed = || {
-        Fail::new("Cannot encrypt a systemd user credential. Check systemd-creds --user support and the host credential service")
-    };
-    let mut child = Process::new("systemd-creds")
-        .args(["encrypt", "--user", "--name=vaultos-password", "-", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| failed())?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(failed)?
-        .write_all(password.expose().as_bytes());
-    let out = child.wait_with_output().map_err(|_| failed())?;
-    if written.is_err() || !out.status.success() || out.stdout.is_empty() {
-        return Err(failed());
-    }
-    Ok(out.stdout)
+    service_command::output(
+        "systemd-creds",
+        &["encrypt", "--user", "--name=vaultos-password", "-", "-"],
+        Some(password),
+        std::time::Duration::from_secs(30),
+    )
+    .filter(|out| !out.is_empty())
+    .ok_or_else(|| Fail::new("Cannot encrypt a systemd user credential. Check systemd-creds --user support and the host credential service"))
 }
 
 fn verified_password(ctx: &Ctx) -> Result<SecretString> {
@@ -129,11 +119,34 @@ fn remove(path: &Path) -> Result<()> {
 pub(super) struct DeferredSignals(Option<SigSet>);
 
 impl DeferredSignals {
+    fn signals() -> SigSet {
+        SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
+    }
+
+    /// During a service restart, stop doing optional work as soon as the
+    /// current step returns. The caller restores the service before exiting.
+    fn check_interrupted() -> Result<()> {
+        use nix::sys::signalfd::{SfdFlags, SignalFd};
+        let pending = SignalFd::with_flags(
+            &Self::signals(),
+            SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC,
+        )
+        .and_then(|fd| fd.read_signal())
+        .map_err(|_| Fail::new("Cannot check for a setup interruption."))?;
+        if let Some(info) = pending {
+            return Err(Fail {
+                code: 128 + info.ssi_signo as u8,
+                message: "Setup interrupted.".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn block(&mut self) -> Result<()> {
         if self.0.is_some() {
             return Ok(());
         }
-        let signals = SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]);
+        let signals = Self::signals();
         let previous = signals
             .thread_swap_mask(SigmaskHow::SIG_BLOCK)
             .map_err(|_| Fail::new("Cannot defer signals while updating auto-unlock"))?;
@@ -435,6 +448,12 @@ pub(super) fn run(ctx: &Ctx, command: Command) -> Result<()> {
         } else {
             (Method::Systemd, PLAINTEXT)
         };
+        if std::io::stdin().is_terminal() {
+            crate::confirmation::Confirm::Password(&password).change(&serde_json::json!({
+                "enableUnattendedUnlock": method.file(),
+                "risk": "The service account and host administrators can recover this password."
+            }))?;
+        }
         config.install(method, &start, &password, &mut signals)?;
         drop(password);
         remove(&config.secrets.join(obsolete))?;

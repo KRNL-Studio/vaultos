@@ -1,7 +1,7 @@
 //! The server can only join. Re-read authenticated progress on every run,
 //! including after the owner publishes its decision.
 use super::{confirm, Fail, Result};
-use crate::{pair, say, set_auto_sync, Ctx, Store, HUMAN};
+use crate::{pair, say, set_auto_sync, visible, Ctx, Store, HUMAN};
 use serde_json::Value;
 use vaultos_sync::Sync;
 
@@ -92,12 +92,20 @@ impl Pairing {
                 self.no_sync = true;
                 return Ok(false);
             }
-            if !interactive && (self.repo.is_none() || self.label.is_none() || self.code.is_none())
-            {
-                return Err(Fail::usage(
-                    "Supply --repo, --label and the owner's --code to pair, or use --no-sync",
-                ));
-            }
+            let repo = pair::required(
+                self.repo.take(),
+                interactive,
+                "Existing private Git repository address",
+                "--repo",
+            )?;
+            vaultos_sync::validate_url(&repo).map_err(Fail::usage)?;
+            self.repo = Some(repo);
+            self.label = Some(pair::required(
+                self.label.take(),
+                interactive,
+                "Public name of this server",
+                "--label",
+            )?);
         } else {
             if !sync.git.is_repo() {
                 return Err(Fail::new("This vault has a sync identity but its Git checkout is missing. Restore it before pairing."));
@@ -115,6 +123,20 @@ impl Pairing {
                 return Err(Fail::new("This vault is already a sync owner. Setup will not change its role. Use --no-sync to leave it alone."));
             }
         }
+        if id.is_null() || info["needsSponsor"] == true {
+            let code = pair::required(
+                self.code.take(),
+                interactive,
+                "Enter the pairing code displayed on that device (the existing owner)",
+                "--code",
+            )?;
+            if code.trim().is_empty() {
+                return Err(Fail::usage(
+                    "Enter the code from vaultos sync identity on the owner",
+                ));
+            }
+            self.code = Some(code);
+        }
         if info["autoSync"] == true {
             self.auto_sync = false;
         } else if interactive && !self.auto_sync {
@@ -130,41 +152,34 @@ impl Pairing {
         Ok(!complete || self.auto_sync)
     }
 
-    /// A pending server remains usable locally. On the next run fetch the
-    /// owner's signed decision before allowing the first pull or auto-sync.
+    /// Resolve all human input in needed(). Neither this function nor
+    /// pair::server may ask questions while the service is stopped.
     pub(super) fn finish(
-        &mut self,
+        &self,
         sync: &Sync,
         store: &mut Store,
-        interactive: bool,
-    ) -> Result<bool> {
-        if self.no_sync {
-            return Ok(false);
-        }
+        guided: bool,
+    ) -> Result<Option<String>> {
         let info = sync.server_info(store)?;
         if info["identity"].is_null() {
-            let url = pair::required(
-                self.repo.take(),
-                interactive,
-                "Existing private Git repository address",
-                "--repo",
-            )?;
-            let label = pair::required(
-                self.label.take(),
-                interactive,
-                "Public name of this server",
-                "--label",
-            )?;
-            sync.join_server(store, &url, &label)?;
-            store.audit("sync_init", &label, HUMAN)?;
+            let url = self
+                .repo
+                .as_deref()
+                .ok_or_else(|| Fail::usage("Supply --repo"))?;
+            let label = self
+                .label
+                .as_deref()
+                .ok_or_else(|| Fail::usage("Supply --label"))?;
+            sync.join_server(store, url, label)?;
+            store.audit("sync_init", label, HUMAN)?;
         }
         if info["identity"]["role"] != "agent-server" || info["synced"] != true {
             let joined = pair::server(
                 sync,
                 store,
-                self.owner_id.take(),
-                self.code.take(),
-                interactive,
+                self.owner_id.clone(),
+                self.code.clone(),
+                guided,
             )?;
             if joined["pending"] == true {
                 if joined["delivered"] != true {
@@ -172,25 +187,16 @@ impl Pairing {
                         "The pairing request has not reached the owner. Check Git and retry setup.",
                     ));
                 }
-                say(&format!(
+                return Ok(Some(format!(
                     "Server pairing code {} (device {}).\nOn the owner, run vaultos sync pair. Compare the code, choose agent-server and restrict any private projects before approving.",
-                    joined["identity"]["code"].as_str().unwrap_or_default(),
-                    joined["identity"]["id"].as_str().unwrap_or_default()
-                ))?;
-                if !interactive
-                    || !confirm(
-                        "Has the owner approved this server and pushed the decision?",
-                        false,
-                    )?
-                {
-                    return Ok(true);
-                }
-                sync.fetch()?;
+                    visible::text(joined["identity"]["code"].as_str().unwrap_or_default()),
+                    visible::text(joined["identity"]["id"].as_str().unwrap_or_default()),
+                )));
             }
             match sync.identity(store)?["role"].as_str() {
                 Some("agent-server") => {}
                 Some(_) => return Err(Fail::new("The owner granted a different role. Setup stopped before pulling. Review the device list on the owner.")),
-                None => return Ok(true),
+                None => return Err(Fail::new("Cannot verify the server role. Review the device list on the owner.")),
             }
             sync.reload_and_pull(store, false)?;
             say("Verified the agent-server role and pulled the permitted projects.")?;
@@ -199,6 +205,19 @@ impl Pairing {
             set_auto_sync(store, true, None)?;
             say("Automatic sync enabled.")?;
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    pub(super) fn review(&self, info: &Value) -> Option<Value> {
+        if self.no_sync || info["identity"]["role"] == "agent-server" {
+            return None;
+        }
+        Some(serde_json::json!({
+            "joinAs": "agent-server",
+            "repository": self.repo,
+            "label": self.label.as_deref().or_else(|| info["identity"]["label"].as_str()),
+            "sponsor": self.owner_id,
+            "autoSyncAfterApproval": self.auto_sync,
+        }))
     }
 }

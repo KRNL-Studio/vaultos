@@ -8,10 +8,12 @@ mod system;
 use super::{check_line, Config, DeferredSignals, Method, DROP_IN, ENCRYPTED, PLAINTEXT};
 use crate::{
     authorization::{Authorized, Live},
+    confirmation::Confirm,
     connect::{Plan, Tool},
-    health, pair, say, Admin, Ctx, Fail, Result, VAULT_FILE,
+    health, pair, say, visible, Admin, Ctx, Fail, Result, VAULT_FILE,
 };
 use pairing::Pairing;
+use serde_json::{json, Value};
 use std::io::IsTerminal;
 use std::time::{Duration, Instant};
 use system::{systemctl, Checks, Service};
@@ -98,15 +100,21 @@ impl Options {
             let mut change = false;
             for edit in edits.as_array().into_iter().flatten() {
                 let action = edit["action"].as_str().unwrap_or_default();
-                eprintln!("{name} config {} ({action})", edit["file"]);
+                eprintln!(
+                    "{name} config {} ({action})",
+                    visible::json(&edit["file"].to_string())
+                );
                 if let Some(keys) = edit["set"].as_object().filter(|keys| !keys.is_empty()) {
                     eprintln!(
                         "Set {}",
-                        keys.keys().cloned().collect::<Vec<_>>().join(", ")
+                        visible::text(&keys.keys().cloned().collect::<Vec<_>>().join(", "))
                     );
                 }
                 if edit["action"] == "update" {
-                    eprintln!("Backup will be saved at {}", edit["backup"]);
+                    eprintln!(
+                        "Backup will be saved at {}",
+                        visible::json(&edit["backup"].to_string())
+                    );
                     update = true;
                 }
                 change |= edit["action"] != "unchanged";
@@ -175,6 +183,12 @@ impl Credentials {
     }
 }
 
+struct Active {
+    session: Session,
+    auth: Authorized,
+    pending: Option<String>,
+}
+
 struct Setup {
     config: Config,
     start: String,
@@ -183,6 +197,7 @@ struct Setup {
     install_credential: bool,
     linger: bool,
     options: Options,
+    connections: Vec<(Tool, Plan)>,
     sync: Sync,
 }
 
@@ -299,7 +314,9 @@ impl Setup {
         if !options.pairing.no_sync {
             eprintln!("Setup will check or join the private Git group as an agent server. Only the owner can approve access.");
         }
+        let connections = options.connections(ctx, checks)?;
         Ok(Self {
+            connections,
             config,
             start,
             service,
@@ -343,57 +360,94 @@ impl Setup {
         say("Installed the encrypted systemd user credential.")
     }
 
+    // This is the only place after authentication that asks about access.
+    // If the service is already running, it stays up throughout this review.
+    fn review(&mut self, credentials: &Credentials, info: &Value) -> Result<bool> {
+        let interactive = self.options.interactive();
+        let needed = self.options.pairing.needed(&self.sync, info, interactive)?;
+        if interactive {
+            let connections: Vec<_> = self
+                .connections
+                .iter()
+                .filter_map(|(_, p)| p.access_change())
+                .collect();
+            let pairing = self.options.pairing.review(info);
+            if self.install_credential || !connections.is_empty() || pairing.is_some() {
+                Confirm::Password(&credentials.password).change(&json!({
+                    "enableUnattendedUnlock": self.install_credential,
+                    "replaceOrphanCredential": self.install_credential && self.options.replace_credential,
+                    "pairing": pairing, "connect": connections,
+                }))?;
+            }
+        }
+        Ok(needed)
+    }
+
     fn offline(
         &mut self,
         ctx: &Ctx,
         credentials: &Credentials,
         reviewed: Option<bool>,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         fs_safe::private_dir(&ctx.data_dir)?;
         let _owner = fs_safe::claim(&ctx.data_dir, "owner.lock")
             .map_err(|_| Fail::new("Cannot take exclusive ownership. Close any other VaultOS owner or admin session first."))?;
         let mut store = Store::new(&ctx.data_dir)?;
         if self.new {
             store.create(&credentials.password, None, KdfParams::DEFAULT)?;
+            self.new = false;
             say("Created the new server vault.")?;
         } else {
             store.unlock(&credentials.password, credentials.key.as_ref())?;
         }
-        let result = self
-            .verify_unit(ctx)
-            .and_then(|()| self.configure(&mut store, credentials, reviewed));
+        let result = self.configure(ctx, &mut store, credentials, reviewed);
         store.lock();
         result
     }
 
     fn configure(
         &mut self,
+        ctx: &Ctx,
         store: &mut Store,
         credentials: &Credentials,
         reviewed: Option<bool>,
-    ) -> Result<bool> {
-        let interactive = self.options.interactive();
+    ) -> Result<Option<String>> {
         let needed = match reviewed {
-            _ if self.options.pairing.no_sync => false,
             Some(needed) => needed,
-            None => self.options.pairing.needed(
-                &self.sync,
-                &self.sync.server_info(store)?,
-                interactive,
-            )?,
+            None => {
+                let info = if self.options.pairing.no_sync {
+                    Value::Null
+                } else {
+                    self.sync.server_info(store)?
+                };
+                self.review(credentials, &info)?
+            }
         };
+        self.verify_unit(ctx)?;
+        // Verify the sponsor's code and publish the signed request before
+        // accepting any new unattended credential. Never wait for the owner here.
+        let pending = if needed {
+            self.options
+                .pairing
+                .finish(&self.sync, store, self.options.interactive())?
+        } else {
+            None
+        };
+        if reviewed.is_some() {
+            DeferredSignals::check_interrupted()?;
+        }
         if self.install_credential {
+            self.verify_unit(ctx)?;
             self.install(credentials)?;
+            self.install_credential = false;
+            self.service.reload = true;
         }
-        if needed {
-            return self.options.pairing.finish(&self.sync, store, interactive);
-        }
-        Ok(false)
+        Ok(pending)
     }
 
     fn start(&mut self, ctx: &Ctx) -> Result<()> {
         self.verify_unit(ctx)?;
-        if self.service.reload || self.install_credential {
+        if self.service.reload {
             systemctl("daemon-reload")?;
         }
         if !self.service.enabled {
@@ -409,73 +463,125 @@ impl Setup {
         Ok(())
     }
 
-    fn activate(
+    fn configure_and_start(
         &mut self,
         ctx: &Ctx,
         credentials: &Credentials,
-    ) -> Result<(Session, Authorized, bool)> {
-        let interactive = self.options.interactive();
-        let mut reviewed = None;
-        let restart = self.service.active;
-        if restart {
-            let mut original = None;
-            if !self.new {
-                let (session, mut auth) = credentials.authorize(ctx, &self.service)?;
-                let needed = if self.options.pairing.no_sync {
-                    auth.begin_session()?;
-                    false
-                } else {
-                    self.options.pairing.needed(
-                        &self.sync,
-                        &auth.send(Admin::ServerInfo)?,
-                        interactive,
-                    )?
-                };
-                if !needed && !self.install_credential {
-                    self.start(ctx)?;
-                    return Ok((session, auth, false));
-                }
-                reviewed = Some(needed);
-                original = Some(auth);
-            }
-            eprintln!(
-                "Finishing setup needs exclusive access. Stopping vaultosd ends supervised jobs."
-            );
-            if !ctx.stop_backend
-                && (!interactive || !confirm("Stop and restart the user service now?", false)?)
-            {
-                return Err(Fail::usage(
-                    "Service left running. Rerun with --stop-backend when ready.",
-                ));
-            }
-            self.verify_unit(ctx)?;
-            let current = Service::read(&self.config)?;
-            if current.pid != self.service.pid {
-                return Err(Fail::new("The running service changed. Retry setup."));
-            }
-            if let Some(auth) = original {
-                auth.check(Duration::from_secs(3))?;
-            }
-            systemctl("stop")?;
-            self.service.active = false;
-        }
-        let pending = match self.offline(ctx, credentials, reviewed) {
-            Ok(pending) => pending,
-            Err(error) => {
-                if restart
-                    && self
-                        .verify_unit(ctx)
-                        .and_then(|()| systemctl("start"))
-                        .is_err()
-                {
-                    eprintln!("The service could not restart. Check systemctl --user status vaultosd.service.");
-                }
-                return Err(error);
-            }
-        };
+        reviewed: Option<bool>,
+    ) -> Result<Active> {
+        let pending = self.offline(ctx, credentials, reviewed)?;
         self.start(ctx)?;
         let (session, auth) = credentials.authorize(ctx, &self.service)?;
-        Ok((session, auth, pending))
+        Ok(Active {
+            session,
+            auth,
+            pending,
+        })
+    }
+
+    /// Restore a previously running service even if a configuration step,
+    /// daemon-reload, startup, or the first unlock failed. Never follow a
+    /// changed unit. Report what the service is actually doing afterwards.
+    fn recover(&self, ctx: &Ctx, credentials: &Credentials) -> String {
+        if self.verify_unit(ctx).is_err() {
+            return "The managed service changed. Check vaultosd.service before restarting it."
+                .into();
+        }
+        let reloaded = systemctl("daemon-reload").is_ok();
+        let _ = systemctl("start");
+        let state = match Service::read(&self.config) {
+            Ok(service) if service.active => {
+                if credentials.authorize(ctx, &service).is_ok() {
+                    "vaultosd is running and unlocked."
+                } else if ctx.owner_client().live(Duration::from_secs(2)).is_some_and(|(owner, status)|
+                    Some(owner.pid) == service.pid && status["locked"] == true)
+                {
+                    "vaultosd is running but locked. Run vaultos unlock."
+                } else {
+                    "vaultosd is running. Could not verify unlock. Check vaultos status --json."
+                }
+            }
+            Ok(_) => "vaultosd is stopped. Check systemctl --user status vaultosd.service and restart it.",
+            Err(_) => "Could not verify vaultosd. Check systemctl --user status vaultosd.service.",
+        };
+        if reloaded {
+            state.into()
+        } else {
+            format!("The user manager could not reload its configuration. {state}")
+        }
+    }
+
+    /// All input is complete before entering this section. Keep termination
+    /// signals deferred from the first stop through restart and unlock.
+    fn restart(
+        &mut self,
+        ctx: &Ctx,
+        credentials: &Credentials,
+        original: Option<Authorized>,
+        needed: bool,
+    ) -> Result<Active> {
+        self.verify_unit(ctx)?;
+        let current = Service::read(&self.config)?;
+        if current.pid != self.service.pid || !current.active {
+            return Err(Fail::new("The running service changed. Retry setup."));
+        }
+        if let Some(auth) = original {
+            auth.check(Duration::from_secs(3))?;
+        }
+        let mut signals = DeferredSignals::default();
+        signals.block()?;
+        let result = (|| {
+            systemctl("stop")?;
+            self.service.active = false;
+            DeferredSignals::check_interrupted()?;
+            self.configure_and_start(ctx, credentials, Some(needed))
+        })();
+        result.map_err(|mut error| {
+            let state = self.recover(ctx, credentials);
+            error.message = format!("{} {state}", error.message);
+            error
+        })
+    }
+
+    fn activate(&mut self, ctx: &Ctx, credentials: &Credentials) -> Result<Active> {
+        if !self.service.active {
+            return self.configure_and_start(ctx, credentials, None);
+        }
+        let (original, needed) = if self.new {
+            let info = json!({"repo": self.sync.repo()});
+            (None, self.review(credentials, &info)?)
+        } else {
+            let (session, mut auth) = credentials.authorize(ctx, &self.service)?;
+            let info = if self.options.pairing.no_sync {
+                auth.begin_session()?;
+                Value::Null
+            } else {
+                auth.send(Admin::ServerInfo)?
+            };
+            let needed = self.review(credentials, &info)?;
+            if !needed && !self.install_credential {
+                auth.check(Duration::from_secs(3))?;
+                self.start(ctx)?;
+                return Ok(Active {
+                    session,
+                    auth,
+                    pending: None,
+                });
+            }
+            (Some(auth), needed)
+        };
+        eprintln!(
+            "Finishing setup needs exclusive access. Stopping vaultosd ends supervised jobs."
+        );
+        if !ctx.stop_backend
+            && (!self.options.interactive()
+                || !confirm("Stop and restart the user service now?", false)?)
+        {
+            return Err(Fail::usage(
+                "Service left running. Rerun with --stop-backend when ready.",
+            ));
+        }
+        self.restart(ctx, credentials, original, needed)
     }
 }
 
@@ -488,7 +594,6 @@ pub(super) fn run(ctx: &Ctx, options: Options) -> Result<()> {
     }
     let checks = Checks::probe()?;
     let mut setup = Setup::plan(ctx, options, &checks)?;
-    let connections = setup.options.connections(ctx, &checks)?;
     if setup.options.dry_run {
         return say("Dry run complete. No password read or changes made. Setup finishes with a service health check.");
     }
@@ -499,12 +604,31 @@ pub(super) fn run(ctx: &Ctx, options: Options) -> Result<()> {
         }
         check_line(&credentials.password)?;
     }
-    let (session, mut auth, pending) = setup.activate(ctx, &credentials)?;
+    let mut active = setup.activate(ctx, &credentials)?;
+    if let Some(message) = &active.pending {
+        // The service is back up and unlocked before any owner wait. A
+        // closed terminal here simply leaves a resumable published request.
+        say(message)?;
+        if setup.options.interactive() && confirm(
+            "Has the owner approved this server and pushed the decision? Finishing now restarts vaultosd and ends supervised jobs.",
+            false,
+        )? {
+            active = setup.restart(ctx, &credentials, Some(active.auth), true)?;
+            if let Some(message) = &active.pending {
+                say(message)?;
+            }
+        }
+    }
     drop(credentials);
+    let Active {
+        session,
+        mut auth,
+        pending,
+    } = active;
     if setup.linger {
         system::enable_linger(setup.options.interactive())?;
     }
-    for (tool, plan) in connections {
+    for (tool, plan) in setup.connections {
         plan.run(ctx, &mut auth)?;
         say(&format!(
             "Connected {}. Restart it and verify with whoami.",
@@ -521,7 +645,7 @@ pub(super) fn run(ctx: &Ctx, options: Options) -> Result<()> {
         Duration::from_secs(5),
     )?;
     health::server(&owner)?;
-    if pending {
+    if pending.is_some() {
         say("Waiting for owner approval. After delivery, rerun vaultos server setup with the same choices. Non-interactive pairing needs --stop-backend to finish.")?;
         return Err(Fail::quiet(2));
     }

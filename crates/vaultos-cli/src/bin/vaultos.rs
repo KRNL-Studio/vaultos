@@ -8,6 +8,8 @@
 mod admin;
 #[path = "vaultos/authorization.rs"]
 mod authorization;
+#[path = "vaultos/confirmation.rs"]
+mod confirmation;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/health.rs"]
@@ -27,6 +29,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
+use vaultos_cli::terminal_output as visible;
 use vaultos_cli::{
     emit, list, prepare_private_file, read_stdin, say, unsaved_token, write_token, Access, Enroll,
     Fail, Result,
@@ -798,7 +801,7 @@ impl Ctx {
     fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
         let details = serde_json::to_string_pretty(details)
             .map_err(|_| Fail::new("Cannot encode the review"))?;
-        self.confirm_summary(&details, question)
+        self.confirm_summary(&visible::json(&details), question)
     }
 
     fn confirm_summary(&self, details: &str, question: &str) -> Result<()> {
@@ -1210,6 +1213,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
     } else {
         ctx.open()?
     };
+    let password = (!ctx.password_stdin).then_some(&open.password);
     let store = &mut open.store;
     let engine = vaultos_sync::Sync::new(&ctx.data_dir, &repo);
     match cmd {
@@ -1229,16 +1233,24 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&engine.pending(store)?)
         }
         SyncCommand::Pair(args) => {
-            let out = pair::run(&engine, store, args)?;
+            let out = pair::run(&engine, store, args, password)?;
             emit(&out)?;
             exit(out["delivered"] == true)
         }
         SyncCommand::Role { id, role } => {
+            if let (Some(password), Role::Owner) = (password, role) {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"promoteDevice": id, "role": role}))?;
+            }
             let out = engine.set_role(store, &id, role)?;
             emit(&out)?;
             exit(out["delivered"] == true)
         }
         SyncCommand::Approve { id, code, role } => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"approveDevice": id, "role": role}))?;
+            }
             let approval = engine.approve_role(store, &id, &code, role)?;
             emit(&approval)?;
             exit(approval["delivered"] == true)
@@ -1247,6 +1259,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             let bytes = fs_safe::read_regular(&file, 16 * 1024)?;
             let identity: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Fail::new("The identity file is not JSON"))?;
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"trustDevice": identity["id"], "role": role}))?;
+            }
             let approval = engine.trust(store, &identity, &code, role)?;
             emit(&approval)?;
             exit(approval["delivered"] == true)
@@ -1256,6 +1272,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&engine.scope_show(store, &project)?)
         }
         SyncCommand::Scope(ScopeCommand::Set { project, devices }) => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"shareProject": project, "devices": devices}))?;
+            }
             let pushed = engine.scope_set(store, &project, &devices)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
@@ -2032,11 +2052,29 @@ impl Ctx {
 
 fn main() -> ExitCode {
     vaultos_core::hardening::harden_process();
-    match run(Cli::parse()) {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Clap diagnostics can quote an untrusted option or argument. Use
+        // its usual help and layout unless an argument needs escaping.
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().any(|arg| {
+                    matches!(
+                        visible::text(&arg.to_string_lossy()),
+                        std::borrow::Cow::Owned(_)
+                    )
+                }) =>
+        {
+            eprintln!("{}", visible::text(&error.to_string()));
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
             if !f.message.is_empty() {
-                eprintln!("vaultos: {}", f.message);
+                eprintln!("vaultos: {}", visible::text(&f.message));
             }
             ExitCode::from(f.code)
         }

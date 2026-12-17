@@ -13,8 +13,8 @@ workspace = true
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-# Poll and restore the controlling terminal while an admin prompt is active.
-nix = { version = "0.32", features = ["signal", "term", "poll"] }
+# Terminal readiness, suspend-aware clocks and signal handling.
+nix = { version = "0.32", features = ["fs", "signal", "term", "poll", "time"] }
 # Quote-aware splitting only. Never execute a session line in a shell.
 shlex = "2"
 serde = "1"

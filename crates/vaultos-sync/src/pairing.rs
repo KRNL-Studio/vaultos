@@ -175,11 +175,10 @@ impl Sync {
             "autoSync": store.settings()?.get("autoSync").is_some_and(|a| a["enabled"] == true),
         });
         if store.sync_keys()?.is_some() {
+            let keys = self.keys(store)?;
             info["identity"] = self.identity(store)?;
-            info["synced"] = json!(self
-                .read_index(&self.keys(store)?)?
-                .recipients_hash
-                .is_some());
+            info["needsSponsor"] = json!(keys.anchor.is_none());
+            info["synced"] = json!(self.read_index(&keys)?.recipients_hash.is_some());
         }
         Ok(info)
     }
@@ -281,6 +280,18 @@ impl Sync {
         }
         Ok(json!({ "pending": out, "joining": joining,
             "awaitingApproval": !joining && !auth.devices.contains_key(&keys.machine_id) }))
+    }
+
+    /// A guided server setup collects the code before stopping the service.
+    /// Use it to select a unique sponsor without prompting while stopped.
+    /// approve_role verifies the code against the current signed record again.
+    pub fn sponsor_for_code(waiting: &Value, confirmed: &str) -> Option<String> {
+        let mut matches = waiting["pending"].as_array()?.iter().filter_map(|device| {
+            compare(device["code"].as_str()?, confirmed).ok()?;
+            device["id"].as_str()
+        });
+        let id = matches.next()?;
+        matches.next().is_none().then(|| id.to_owned())
     }
 
     /// Check the request before offering any scope changes. Admission

@@ -65,6 +65,10 @@ case "${0##*/} $1" in
         while [ -e running ]; do
             n=$((n+1)); [ "$n" -lt 1000 ] || exit 1
             /bin/sleep 0.01
+        done
+        # Only the test CLI, which launched this fake systemctl.
+        for sig in INT TERM HUP; do
+            if [ -e "during-stop-$sig" ]; then kill -s "$sig" "$PPID"; fi
         done ;;
     enable) : > enabled ;;
     *) exit 1 ;;
@@ -588,7 +592,11 @@ fn guided_pairing_in_one_session_respects_the_owners_project_review() {
     tty.line(PW);
     tty.until("Enter the pairing code displayed on that device");
     tty.line(&code);
+    tty.confirm_change();
+    assert!(tty.output().contains("enableUnattendedUnlock"));
+    assert!(tty.output().contains("agent-server"));
     tty.until("Has the owner approved");
+    assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
     let (server_code, server_id) = pairing_code(tty.output());
     let approval = human(
         &owner,
@@ -725,4 +733,193 @@ fn an_existing_owner_or_missing_pairing_choices_fail_before_installing_a_credent
     assert!(!s.path(CREDENTIAL).exists());
     assert!(s.actions().is_empty());
     assert_eq!(human(&s.env, &["sync", "identity"])["role"], "owner");
+}
+
+#[test]
+fn interrupted_restarts_restore_the_original_service_before_exit() {
+    let s = Server::new(Env::with_vault());
+    s.succeeds(&["--no-sync"]);
+    for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+        let marker = format!("during-stop-{signal}");
+        s.mark(&marker);
+        let out = s.run(&["--no-sync", "--auto-unlock", "--stop-backend"]);
+        assert_eq!(out.code, code, "{signal} {}", out.stderr);
+        assert!(out.stderr.contains("interrupted"));
+        assert!(out.stderr.contains("running and unlocked"));
+        assert!(s.actions().ends_with("stop\ndaemon-reload\nstart\n"));
+        assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+        assert!(!s.path(CREDENTIAL).exists() && !s.path(DROP_IN).exists());
+        fs::remove_file(s.path(&marker)).unwrap();
+    }
+    s.succeeds(&["--no-sync", "--auto-unlock", "--stop-backend"]);
+    assert!(s.path(CREDENTIAL).exists());
+}
+
+#[test]
+fn the_service_stays_unlocked_at_both_pairing_prompts_and_on_terminal_interrupts() {
+    use nix::sys::signal::Signal;
+    let s = Server::new(Env::with_vault());
+    s.succeeds(&["--no-sync"]);
+    let owner = Env::with_vault();
+    let (remote, code) = group(&owner);
+    let prompt = || {
+        let mut cmd = s.command();
+        cmd.args([
+            "--repo",
+            &remote,
+            "--label",
+            "Server",
+            "--stop-backend",
+            "--auto-sync",
+            "--auto-unlock",
+            "--enable-linger",
+            "--connect",
+            "codex",
+            "--connect",
+            "claude",
+        ]);
+        let mut tty = Pty::start(cmd);
+        tty.until("Master password: ");
+        tty.line(PW);
+        tty.until("Enter the pairing code");
+        assert_eq!(s.actions(), "enable\nstart\n");
+        assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+        tty
+    };
+    let tty = prompt();
+    tty.signal(Signal::SIGINT);
+    assert!(!tty.finish(130).contains(PW));
+    assert!(!s.path(CREDENTIAL).exists());
+    let mut tty = prompt();
+    tty.line(&code);
+    tty.confirm_change();
+    tty.until("Has the owner approved");
+    assert!(s
+        .actions()
+        .ends_with("stop\nencrypt\ndaemon-reload\nstart\n"));
+    assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+    tty.signal(Signal::SIGHUP);
+    let text = tty.finish(129);
+    assert!(!text.contains(PW) && !text.contains(VALUE));
+    assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+    assert!(s.path(CREDENTIAL).is_file());
+}
+
+#[test]
+fn wrong_sponsor_code_installs_no_credential_and_restores_an_unlocked_server() {
+    let owner = Env::with_vault();
+    let (remote, code) = group(&owner);
+    let s = Server::new(Env::with_vault());
+    s.succeeds(&["--no-sync"]);
+    let mut args = [
+        "--auto-unlock",
+        "--stop-backend",
+        "--repo",
+        &remote,
+        "--label",
+        "Server",
+        "--code",
+        "wrong",
+    ];
+    let failed = s.run(&args);
+    assert_ne!(failed.code, 0);
+    assert!(failed.stderr.contains("codes do not match"));
+    assert!(failed.stderr.contains("running and unlocked"));
+    assert!(!s.path(CREDENTIAL).exists() && !s.path(DROP_IN).exists());
+    assert_eq!(s.actions(), "enable\nstart\nstop\ndaemon-reload\nstart\n");
+    assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+    assert_eq!(human(&s.env, &["projects"])[0]["name"], "Example App");
+    args[7] = &code;
+    pending_ids(&s.run(&args));
+    assert!(s.path(CREDENTIAL).is_file() && s.path(DROP_IN).is_file());
+    assert_eq!(s.actions().matches("encrypt").count(), 1);
+}
+
+#[test]
+fn setup_reports_an_unsuccessful_recovery_and_can_resume() {
+    let s = Server::new(Env::with_vault());
+    s.succeeds(&["--no-sync"]);
+    s.mark("fail-encrypt");
+    s.mark("fail-start");
+    let out = s.run(&["--no-sync", "--auto-unlock", "--stop-backend"]);
+    assert_ne!(out.code, 0);
+    assert!(out.stderr.contains("Cannot encrypt"));
+    assert!(out.stderr.contains("vaultosd is stopped"));
+    assert!(s
+        .actions()
+        .ends_with("stop\nencrypt\ndaemon-reload\nstart\n"));
+    fs::remove_file(s.path("fail-start")).unwrap();
+    s.succeeds(&["--no-sync"]);
+    assert_eq!(human(&s.env, &["status", "--json"])["unlocked"], true);
+}
+
+#[test]
+fn enabling_unattended_unlock_requires_an_explicit_terminal_challenge() {
+    let s = Server::new(Env::with_vault());
+    for approve in [false, true] {
+        let mut cmd = command(&s.env);
+        cmd.env("PATH", s.path("fake-bin"))
+            .args(["server", "auto-unlock", "enable"]);
+        let mut tty = Pty::start(cmd);
+        tty.until("Master password: ");
+        tty.line(PW);
+        tty.until("enableUnattendedUnlock");
+        if approve {
+            tty.confirm_change();
+        } else {
+            tty.until(" to confirm: ");
+            tty.line("yes");
+        }
+        let text = tty.finish(if approve { 0 } else { 1 });
+        assert!(!text.contains(PW));
+        assert_eq!(s.path(CREDENTIAL).exists(), approve);
+        assert_eq!(s.path(DROP_IN).exists(), approve);
+    }
+    assert_eq!(s.actions(), "encrypt\n");
+}
+
+#[test]
+fn device_admission_and_promotion_show_the_target_and_require_a_fresh_code() {
+    let owner = Env::with_vault();
+    let (remote, code) = group(&owner);
+    let s = Server::new(Env::new());
+    let output = s.run(&["--repo", &remote, "--label", "Server", "--code", &code]);
+    let (server_code, id) = pending_ids(&output);
+    let prompt = |args: &[&str]| {
+        let mut cmd = command(&owner);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .args(args);
+        let mut tty = Pty::start(cmd);
+        tty.until("Master password: ");
+        tty.line(PW);
+        tty
+    };
+    let mut tty = prompt(&[
+        "sync",
+        "pair",
+        id,
+        "--code",
+        server_code,
+        "--role",
+        "agent-server",
+        "--skip-restrictions",
+    ]);
+    tty.until("addDevice");
+    tty.confirm_change();
+    let text = tty.finish(0);
+    assert!(text.contains(id) && text.contains("sharedProjects") && !text.contains(PW));
+    let mut tty = prompt(&["sync", "role", id, "owner"]);
+    tty.until("promoteDevice");
+    tty.until(" to confirm: ");
+    tty.line("yes");
+    let canceled = tty.finish(1);
+    assert!(canceled.contains(id) && canceled.contains("Confirmation did not match"));
+    assert!(!canceled.contains(PW));
+    let mut tty = prompt(&["sync", "scope", "set", "Example App", "--devices", "all"]);
+    tty.until("shareProject");
+    tty.until(" to confirm: ");
+    tty.line("no");
+    let canceled = tty.finish(1);
+    assert!(canceled.contains("Example App") && canceled.contains("Confirmation did not match"));
 }

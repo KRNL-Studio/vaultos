@@ -2,23 +2,21 @@
 //! Children have no access to password stdin. Only systemd-creds encrypt
 //! receives a password, via its own private pipe in server::encrypt.
 use super::{Config, Fail, Result};
-use crate::{connect::Tool, Process, Stdio};
+use crate::{connect::Tool, server::service_command};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 use vaultos_core::session;
 
 const UNIT: &str = "vaultosd.service";
 
 fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = Process::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let timeout = match args {
+        ["--user", "start" | "stop", ..] | ["enable-linger", ..] => 120,
+        _ => 15,
+    };
+    let out = service_command::output(program, args, None, Duration::from_secs(timeout))?;
+    Some(String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 fn version(text: &str) -> Option<u32> {

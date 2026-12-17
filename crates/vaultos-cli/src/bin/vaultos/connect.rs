@@ -150,6 +150,22 @@ impl Plan {
         json!(self.edits)
     }
 
+    /// Never serialize the request itself. It may carry an existing token.
+    pub(super) fn access_change(&self) -> Option<Value> {
+        match &self.request {
+            Admin::Connect {
+                name,
+                projects,
+                dry_run: false,
+                ..
+            } => Some(json!({
+                "connect": self.tool.name(), "agent": name, "requestProjects": projects,
+                "tokenFile": self.file, "config": self.edits
+            })),
+            _ => None,
+        }
+    }
+
     pub(super) fn run(self, ctx: &Ctx, auth: &mut Authorized) -> Result<Value> {
         let Self {
             tool,
