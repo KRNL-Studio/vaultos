@@ -569,3 +569,38 @@ fn source_only_device_warns_without_foreign_names_and_agents_cannot_delete_share
     assert!(!warnings[0].contains("Consumer") && !warnings[0].contains("ALIAS"));
     Ok(())
 }
+
+#[test]
+fn old_versions_cannot_carry_removed_overrides_into_a_different_project() -> Test {
+    let (_dir, mut store) = setup()?;
+    for project in ["Provider", "Consumer"] {
+        store.configure_environment(project, "prod", None, HUMAN)?;
+    }
+    store.set_item("Provider", &item("KEY", "normal-synthetic"), HUMAN)?;
+    store.set_item_in(
+        "Provider",
+        &item("KEY", "prod-synthetic"),
+        Some("prod"),
+        HUMAN,
+    )?;
+    let old = store.list_history(1)?.remove(0).id;
+    store.clear_override("Provider", "KEY", "prod", HUMAN)?;
+    store.move_item("Provider", "KEY", "Consumer", HUMAN)?;
+    let before = store.content_fingerprint()?;
+    assert!(store.restore_version(&old, HUMAN).is_err());
+    assert!(store.content_fingerprint()? == before);
+    let prod = Lookup::named("prod");
+    assert!(store.reveal_in("Consumer", "KEY", &prod, HUMAN).is_err());
+
+    // The same historical version is valid again in its original project.
+    store.move_item("Consumer", "KEY", "Provider", HUMAN)?;
+    store.restore_version(&old, HUMAN)?;
+    assert!(
+        store
+            .reveal_in("Provider", "KEY", &prod, HUMAN)?
+            .value
+            .expose()
+            == "prod-synthetic"
+    );
+    Ok(())
+}

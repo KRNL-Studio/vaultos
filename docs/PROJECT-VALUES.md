@@ -139,6 +139,10 @@ A source in the Trash leaves its aliases unavailable. Restoring the same item
 restores the link. A new item with the same name has a different identity and
 must be linked again. Removing just the alias leaves the source intact.
 
+VaultOS blocks moving a linked key, a shared source or a key with overrides
+between projects. If you remove overrides before moving a key, versions with
+those overrides can only be restored in their original project.
+
 ## Grant environments to an agent
 
 In **Settings → Agents → Environments…**, choose a granted project and tick

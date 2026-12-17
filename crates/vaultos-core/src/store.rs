@@ -431,11 +431,17 @@ fn encode(keys: &Keys, st: &mut State, audit_head: Option<&AuditHead>) -> Result
     let vid = keys.vault_id.as_str();
     let mut projects = Vec::with_capacity(st.projects.len());
     for p in &mut st.projects {
+        // Check the complete project before saving, after both sync and history
+        // restores. A version from before a move must never carry an override
+        // into another project, even if it has a same-named environment.
+        p.check_override_ids()?;
+        st.project_values |= p.meta.environment_catalog.is_some();
         if p.sealed_meta.is_none() {
             p.sealed_meta = Some(seal_json(&p.pk, &aad("project", &[vid, &p.id]), &p.meta)?);
         }
         let mut items = Vec::with_capacity(p.items.len());
         for i in &mut p.items {
+            st.project_values |= i.meta.link.is_some() || !i.meta.shares.is_empty();
             if i.sealed_meta.is_none() {
                 i.sealed_meta = Some(seal_json(
                     &p.pk,
@@ -462,14 +468,7 @@ fn encode(keys: &Keys, st: &mut State, audit_head: Option<&AuditHead>) -> Result
     }
     let mut meta = st.meta.clone();
     meta.audit_head = audit_head.cloned();
-    st.project_values |= st.projects.iter().any(|p| {
-        p.meta.environment_catalog.is_some()
-            || p.items.iter().any(|i| {
-                i.meta.link.is_some()
-                    || !i.meta.shares.is_empty()
-                    || !i.meta.override_ids.is_empty()
-            })
-    }) || st
+    st.project_values |= st
         .meta
         .agents
         .iter()

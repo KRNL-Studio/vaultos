@@ -358,9 +358,14 @@ impl Store {
                 }
                 let existing = &st.projects[pi];
                 if (inc.record.id == CATALOG_ID && existing.meta.environment_catalog.is_some())
-                    || existing.items.iter().any(|i| i.id != inc.record.id && i.meta.key == inc.record.key)
+                    || existing
+                        .items
+                        .iter()
+                        .any(|i| i.id != inc.record.id && i.meta.key == inc.record.key)
                 {
-                    return Err(Error::Conflict("Secret name or id collision; resolve it before merging".into()));
+                    return Err(Error::Conflict(
+                        "Secret name or id collision; resolve it before merging".into(),
+                    ));
                 }
                 let item = k.item_from_record(existing, &inc.record)?;
                 let p = &mut st.projects[pi];
@@ -375,7 +380,8 @@ impl Store {
             for (reference, by) in &changes.delete {
                 if let Some((pid, rid)) = reference.split_once(':') {
                     if let Some(p) = st.projects.iter_mut().find(|p| p.id == pid) {
-                        let catalog = rid == CATALOG_ID && p.meta.environment_catalog.take().is_some();
+                        let catalog =
+                            rid == CATALOG_ID && p.meta.environment_catalog.take().is_some();
                         let before = p.items.len();
                         if !catalog {
                             p.items.retain(|i| i.id != rid);
@@ -400,21 +406,11 @@ impl Store {
                     .any(|p| p.items.iter().any(|i| i.id == *id))
             });
             super::items::forget_history(k, st, &deleted, &[]);
-            // Validate after all records have arrived, independent of sort order.
-            // An orphaned override must not become an unnoticed normal fallback.
-            for p in &st.projects {
-                if p.items.iter().flat_map(|i| &i.meta.override_ids)
-                    .any(|id| !p.environments().iter().any(|e| e.id == *id)) {
-                    return Err(Error::Conflict("An override has no matching project environment. Resolve the environment changes first.".into()));
-                }
-            }
             let mut removed = Vec::new();
             for pid in &changes.delete_projects {
-                let Some(i) = st
-                    .projects
-                    .iter()
-                    .position(|p| p.id == *pid && p.items.is_empty() && p.meta.environment_catalog.is_none())
-                else {
+                let Some(i) = st.projects.iter().position(|p| {
+                    p.id == *pid && p.items.is_empty() && p.meta.environment_catalog.is_none()
+                }) else {
                     continue;
                 };
                 let p = st.projects.remove(i);

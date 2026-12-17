@@ -59,6 +59,21 @@ impl Project {
             .map_or(&[], |c| &c.environments)
     }
 
+    pub(super) fn check_override_ids(&self) -> Result<()> {
+        let catalog = self.environments();
+        if self
+            .items
+            .iter()
+            .flat_map(|i| &i.meta.override_ids)
+            .any(|id| !catalog.iter().any(|e| e.id == *id))
+        {
+            return Err(Error::Conflict(
+                "An override has no matching project environment. Resolve the environment changes first.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn environment(&self, name: &str) -> Result<&Environment> {
         check_name(name)?;
         self.environments()

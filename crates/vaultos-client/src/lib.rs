@@ -557,8 +557,6 @@ impl Client {
     }
 }
 
-// Older owners ignore unknown fields on value and agent requests. Check the
-// capability on the very session we will use before sending anything to it.
 /// Continue only against the originally authorized owner. No daemon discovery,
 /// interactive prompt, auto-unlock or retry on another session during a watch.
 pub fn watch_request(
@@ -580,6 +578,8 @@ pub fn watch_request(
     result
 }
 
+// Older owners ignore unknown fields on value and agent requests. Check the
+// capability on the very session we will use before sending anything to it.
 fn check_project_values(status: &Value, body: Option<&Value>) -> Result<()> {
     if body.is_some_and(|b| {
         b.get("environment").is_some()
