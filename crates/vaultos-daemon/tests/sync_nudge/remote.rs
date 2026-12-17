@@ -1026,6 +1026,7 @@ fn key_burst_merges_without_crowding_out_the_owner_or_another_agent() {
             assert_eq!(receipt["status"], "expired");
         } else {
             assert_eq!(receipt["status"], "approved");
+            assert_eq!(receipt["result"]["approvalChoice"], "once");
             assert_eq!(receipt["result"]["approved"], json!([format!("KEY_{i}")]));
             assert_eq!(receipt["id"], *id);
         }

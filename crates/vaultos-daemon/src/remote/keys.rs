@@ -127,7 +127,7 @@ impl State {
             let mut body = reply.body.clone();
             body["id"] = json!(addition.id);
             if body["status"] == "approved" {
-                body["result"] = json!({"approved":addition.keys});
+                body["result"]["approved"] = json!(addition.keys);
             }
             self.finish(addition.id, Claim::Agent(hash), Reply::ok(body));
         }

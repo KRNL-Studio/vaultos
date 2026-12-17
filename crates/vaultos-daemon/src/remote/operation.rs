@@ -834,7 +834,7 @@ mod tests {
     fn enrollment_and_grant_use_the_exact_reviewed_folders_even_if_aliases_change() {
         use std::os::unix::fs::symlink;
         let root = tempfile::tempdir().expect("root");
-        let mut store = Store::new(&root.path().join("data")).expect("store");
+        let mut store = Store::new(root.path().join("data")).expect("store");
         store
             .create(
                 &SecretString::new("synthetic-test-pass"),
