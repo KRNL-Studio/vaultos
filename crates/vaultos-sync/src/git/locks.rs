@@ -8,13 +8,17 @@ use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vaultos_core::fs_safe::{read_regular, regular_file};
 use zeroize::Zeroize;
 
 const BUSY: &str = "Git may still be updating the sync checkout. Let it finish and retry sync.";
 const START_TIME_MARGIN: Duration = Duration::from_millis(500);
 const STALE_UNINSPECTABLE_AGE: Duration = Duration::from_secs(60);
+/// How long to let a finishing Git command, or a process that only briefly
+/// inherited our descriptors, go away before calling the lock busy.
+const IDLE_RETRIES: [u64; 4] = [50, 100, 250, 500];
+const IDLE_LIMIT: Duration = Duration::from_secs(5);
 
 struct ZeroizingArgv(Vec<String>);
 
@@ -553,6 +557,20 @@ impl Candidate {
     // and the checkout as cwd supplies a positive control for each lookup.
     // In particular, never interpret empty output as proof of abandonment.
     fn ensure_idle(&self, checkout: &Path) -> Result<(), String> {
+        let started = Instant::now();
+        for delay in IDLE_RETRIES {
+            if self.check_idle(checkout).is_ok() {
+                return Ok(());
+            }
+            if started.elapsed() > IDLE_LIMIT {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        self.check_idle(checkout)
+    }
+
+    fn check_idle(&self, checkout: &Path) -> Result<(), String> {
         let lsof = if cfg!(target_os = "macos") {
             "/usr/sbin/lsof"
         } else {
@@ -694,7 +712,6 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::symlink;
     use std::process::Child;
-    use std::time::Instant;
 
     struct LiveHelper {
         child: Child,
@@ -955,6 +972,29 @@ mod tests {
         assert!(!idle_report(&format!("{sample}p11\ncwriter\nf7\ntREG"), 1));
         assert!(!idle_report(&format!("{sample}p11\ncgit\nfcwd\ntDIR"), 1));
         assert!(idle_report(&format!("{sample}p1\ncvaultos\nf4\ntREG"), 1));
+    }
+
+    #[test]
+    fn a_lock_held_open_for_a_moment_is_recovered_and_one_still_held_is_not() {
+        for (seconds, recovered) in [("0.2", true), ("30", false)] {
+            let root = tempfile::tempdir().expect("root");
+            init_repo(root.path());
+            let dir = root.path().join(".git");
+            let lock = dir.join("index.lock");
+            fs::write(&lock, b"").expect("plant lock");
+            let mut holder = LiveHelper {
+                child: Command::new("sleep")
+                    .arg(seconds)
+                    .stdin(File::open(&lock).expect("open lock"))
+                    .spawn()
+                    .expect("holder"),
+            };
+            let result = recover(&dir, root.path(), None);
+            assert_eq!(result.is_ok(), recovered, "held for {seconds}s: {result:?}");
+            assert_eq!(lock.exists(), !recovered);
+            let _ = holder.child.kill();
+            let _ = holder.child.wait();
+        }
     }
 
     #[test]

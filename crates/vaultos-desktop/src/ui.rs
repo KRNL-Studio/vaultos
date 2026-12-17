@@ -685,8 +685,8 @@ pub fn watch(app: AppHandle) {
                 s.auto_lock();
             }
             // The UI test runs whether or not the screen is locked.
-            let screen_poll =
-                !cfg!(feature = "ui-test") && (cfg!(target_os = "macos") || ticks % 2 == 0);
+            let screen_poll = !cfg!(feature = "ui-test")
+                && (cfg!(target_os = "macos") || ticks.is_multiple_of(2));
             if screen_poll {
                 let locked = blocking_screen_locked().await;
                 if locked && !was_locked {
@@ -695,7 +695,7 @@ pub fn watch(app: AppHandle) {
                 was_locked = locked;
             }
             s.check_server();
-            if ticks % 15 == 0 {
+            if ticks.is_multiple_of(15) {
                 refresh_tray(&app);
             }
         }

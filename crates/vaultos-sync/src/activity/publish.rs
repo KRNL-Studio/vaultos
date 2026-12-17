@@ -252,7 +252,7 @@ impl Sync {
                 .filter(|d| d.role == Role::Owner)
                 .map(|d| {
                     d.age_public_key
-                        .parse::<age::x25519::Recipient>()
+                        .parse::<classic::Recipient>()
                         .map_err(|_| unavailable())
                 })
                 .collect::<Result<_>>()?;

@@ -4,7 +4,7 @@
 
 use super::*;
 
-pub(super) type Recipients = BTreeMap<String, age::x25519::Recipient>;
+pub(super) type Recipients = BTreeMap<String, classic::Recipient>;
 
 pub(super) fn project_tag(pid: &str) -> String {
     opaque(&format!("project:{pid}"))
@@ -82,7 +82,7 @@ impl Scopes {
         &self,
         tag: &str,
         keys: &'a Recipients,
-    ) -> Result<Vec<&'a age::x25519::Recipient>> {
+    ) -> Result<Vec<&'a classic::Recipient>> {
         if let Some(Scope {
             devices: Devices::Only(ids),
             ..
@@ -872,7 +872,7 @@ impl Sync {
         keys: &Keys,
         path: &str,
         e: &mut Entry,
-        audience: &[&age::x25519::Recipient],
+        audience: &[&classic::Recipient],
         counter: u64,
         epoch: u64,
     ) -> Result<bool> {

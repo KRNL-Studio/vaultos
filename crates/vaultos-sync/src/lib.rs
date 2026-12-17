@@ -7,6 +7,7 @@
 pub mod activity;
 pub mod approvals;
 mod authority;
+mod classic;
 mod conflicts;
 mod control;
 mod git;
@@ -337,7 +338,7 @@ fn now_ms() -> i128 {
 struct Keys {
     machine_id: String,
     label: String,
-    age: age::x25519::Identity,
+    age: classic::Identity,
     seed: Key32,
     // The group and the exact state verified at admission live inside the vault.
     group: Option<String>,
@@ -358,7 +359,7 @@ impl Keys {
         Keys {
             machine_id: hex(&random_array::<8>()),
             label: label.to_owned(),
-            age: age::x25519::Identity::generate(),
+            age: classic::generate(),
             seed: Key32::from_bytes(random_array()),
             group: None,
             anchor: None,
@@ -374,7 +375,7 @@ impl Keys {
             return Err(bad());
         }
         let age = str_of(v, "ageIdentity")
-            .parse::<age::x25519::Identity>()
+            .parse::<classic::Identity>()
             .map_err(|_| bad())?;
         let seed =
             Key32::from_bytes(unb64_array(str_of(v, "signingSeed"), "seed").map_err(|_| bad())?);
@@ -1266,14 +1267,14 @@ impl Sync {
         lines
             .iter()
             .map(|l| {
-                l.parse::<age::x25519::Recipient>()
+                l.parse::<classic::Recipient>()
                     .map(|r| (approved[*l].clone(), r))
                     .map_err(|_| unapproved())
             })
             .collect()
     }
 
-    fn encrypt(recipients: &[&age::x25519::Recipient], plain: &[u8]) -> Result<Vec<u8>> {
+    fn encrypt(recipients: &[&classic::Recipient], plain: &[u8]) -> Result<Vec<u8>> {
         let fail = |e: &dyn std::fmt::Display| SyncError::plain(format!("cannot encrypt: {e}"));
         let enc =
             age::Encryptor::with_recipients(recipients.iter().map(|r| *r as &dyn age::Recipient))

@@ -866,20 +866,37 @@ fn ordinary_typeahead_is_retained_and_a_stray_key_cannot_replace_a_hidden_value(
 
 #[test]
 fn delayed_unmarked_paste_is_drained_without_echo_or_a_partial_commit() {
-    let env = Env::with_vault();
-    let mut tty = session(&env, &[]);
-    tty.until(PROMPT);
-    tty.line("add Paste SECRET");
-    tty.until("Value: ");
-    for i in 0..25 {
-        tty.line(&format!("{NEW}-{i}"));
-        std::thread::sleep(std::time::Duration::from_millis(160));
+    use std::time::{Duration, Instant};
+    // The CLI hides a paste until input pauses for 300 ms. If a busy machine
+    // stalls this sender for that long, it is no longer one paste: start over.
+    // The whole paste must outlast that limit, so every line has to extend it.
+    // macOS runners often stall for 100 ms, so leave them more room.
+    let gap = Duration::from_millis(if cfg!(target_os = "macos") { 50 } else { 160 });
+    'attempt: for _ in 0..20 {
+        let env = Env::with_vault();
+        let mut tty = session(&env, &[]);
+        tty.until(PROMPT);
+        tty.line("add Paste SECRET");
+        tty.until("Value: ");
+        let started = Instant::now();
+        let mut sent = started;
+        for i in 0..12 {
+            tty.line(&format!("{NEW}-{i}"));
+            if sent.elapsed() > Duration::from_millis(250) {
+                continue 'attempt;
+            }
+            sent = Instant::now();
+            std::thread::sleep(gap);
+        }
+        assert!(started.elapsed() > Duration::from_millis(550));
+        tty.until("Multiple input lines discarded");
+        tty.until(PROMPT);
+        tty.line("exit");
+        assert!(!tty.finish(0).contains(NEW));
+        assert_ne!(env.admin(&["project", "show", "Paste"]).code, 0);
+        return;
     }
-    tty.until("Multiple input lines discarded");
-    tty.until(PROMPT);
-    tty.line("exit");
-    assert!(!tty.finish(0).contains(NEW));
-    assert_ne!(env.admin(&["project", "show", "Paste"]).code, 0);
+    panic!("this machine is too busy to send a paste without long pauses");
 }
 
 #[test]

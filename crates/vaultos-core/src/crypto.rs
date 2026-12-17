@@ -6,9 +6,9 @@ use crate::error::{Error, Result};
 use crate::secret::{Key32, SecretBytes};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hmac::{Hmac, KeyInit as _, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -172,7 +172,7 @@ pub fn seal_raw(key: &Key32, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let nonce: [u8; 24] = random_array();
     let ct = cipher
         .encrypt(
-            XNonce::from_slice(&nonce),
+            &XNonce::from(nonce),
             Payload {
                 msg: plaintext,
                 aad,
@@ -190,8 +190,9 @@ pub fn open_raw(key: &Key32, aad: &[u8], sealed: &[u8]) -> Result<SecretBytes> {
         return Err(Error::Format("sealed contents are too short".into()));
     }
     let (nonce, ct) = sealed.split_at(24);
+    let nonce = XNonce::try_from(nonce).map_err(|_| Error::Integrity)?;
     XChaCha20Poly1305::new(key.expose().into())
-        .decrypt(XNonce::from_slice(nonce), Payload { msg: ct, aad })
+        .decrypt(&nonce, Payload { msg: ct, aad })
         .map(SecretBytes::new)
         .map_err(|_| Error::Integrity)
 }
@@ -211,7 +212,7 @@ impl Sealed {
         let nonce: [u8; 24] = random_array();
         let ct = cipher
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: plaintext,
                     aad,
@@ -232,7 +233,7 @@ impl Sealed {
         }
         let cipher = XChaCha20Poly1305::new(key.expose().into());
         cipher
-            .decrypt(XNonce::from_slice(&nonce), Payload { msg: &ct, aad })
+            .decrypt(&XNonce::from(nonce), Payload { msg: &ct, aad })
             .map(SecretBytes::new)
             .map_err(|_| Error::Integrity)
     }

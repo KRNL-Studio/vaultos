@@ -248,7 +248,7 @@ fn edited_ciphertexts_and_forged_signatures_are_ignored() {
     value["body"]["choice"] = json!("until-revoked");
     let key = d.server.auth.devices[server]
         .age_public_key
-        .parse::<age::x25519::Recipient>()
+        .parse::<classic::Recipient>()
         .expect("recipient");
     corrupt.ciphertext =
         b64(&Sync::encrypt(&[&key], canonical_json(&value).as_bytes()).expect("seal"));
