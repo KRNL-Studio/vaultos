@@ -259,7 +259,7 @@ as private diagnostic information.
   "autoSyncEnabled": false,
   "lastSyncAt": null,
   "lastSyncError": null,
-  "version": "0.3.0-preview.5"
+  "version": "0.3.0-preview.6"
 }
 ```
 

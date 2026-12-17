@@ -328,9 +328,7 @@ pub fn refresh_tray(app: &AppHandle) {
         || sync["halted"] == json!(true)
         || sync["state"] == json!("CONTROL_DISCARDED")
         || sync["state"] == json!("CONTROL_DELIVERED");
-    let _ = tray.set_icon(tray_image(attention));
-    #[cfg(target_os = "macos")]
-    let _ = tray.set_icon_as_template(true);
+    let _ = tray.set_icon_templated(tray_image(attention));
     let tip = match (unlocked, pending) {
         (false, _) => "VaultOS: locked".to_owned(),
         (true, 0) => "VaultOS: unlocked".to_owned(),
@@ -423,11 +421,7 @@ fn apply_tray(app: &AppHandle) {
     if app.tray_by_id(TRAY).is_none() {
         let mut b = TrayIconBuilder::with_id(TRAY).tooltip("VaultOS");
         if let Some(img) = tray_image(false) {
-            b = b.icon(img);
-        }
-        #[cfg(target_os = "macos")]
-        {
-            b = b.icon_as_template(true);
+            b = b.icon_templated(img);
         }
         if b.build(app).is_err() {
             return;
