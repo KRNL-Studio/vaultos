@@ -1049,3 +1049,68 @@ fn refuses_symlinked_staging_checkout_or_folder_without_touching_target_worktree
     );
     assert!(victim_admin.is_dir());
 }
+
+#[test]
+fn refuses_canceling_a_prepared_change_while_remote_is_unreachable() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    let remote_url = root
+        .path()
+        .join("remote.git")
+        .to_str()
+        .expect("remote")
+        .to_owned();
+    let missing_url = root
+        .path()
+        .join("unreachable.git")
+        .to_str()
+        .expect("missing")
+        .to_owned();
+
+    // Unprepared approval (never committed/pushed) can still be canceled while offline.
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    owner.git(&["remote", "set-url", "origin", &missing_url]);
+    let unprepared = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("unprepared cancel offline");
+    assert_eq!(unprepared["canceled"], true);
+    assert_eq!(unprepared["remoteChecked"], false);
+
+    // A prepared removal (committed for pushing) cannot be canceled while offline.
+    let offline = owner
+        .sync
+        .untrust_remote(&mut owner.store, &peer.id)
+        .expect("offline removal");
+    assert_eq!(offline["pending"], true);
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("must refuse offline cancel of prepared change");
+    assert_eq!(err.code, "REMOTE_UNREACHABLE");
+    assert!(
+        err.message
+            .contains("Cannot cancel a prepared access change while the remote is unreachable"),
+        "{err}"
+    );
+    assert!(owner.index().control_pending());
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&peer.id)));
+
+    // Once reconnected, cancel checks the remote and proceeds.
+    owner.git(&["remote", "set-url", "origin", &remote_url]);
+    let canceled = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("cancel after reconnect");
+    assert_eq!(canceled["canceled"], true);
+    assert_eq!(canceled["remoteChecked"], true);
+}

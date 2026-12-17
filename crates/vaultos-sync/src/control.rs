@@ -292,20 +292,28 @@ impl Sync {
         let mut remote_checked = false;
         if self.git.is_repo() && !pending.superseded {
             if let Some(prepared) = &pending.prepared {
-                if self.git.fetch().ok {
-                    remote_checked = true;
-                    if matches!(
-                        self.git
-                            .control_state(&pending.base, Some(&prepared.commit)),
-                        Ok(git::ControlState::Delivered(_))
-                    ) {
-                        let delivery = self.delivery(&keys, idx)?;
-                        delivery.finish(self, true)?;
-                        self.flush_control_audit(store)?;
-                        return Err(scope_error(
-                            "The pending access change was already delivered to the remote",
-                        ));
-                    }
+                let fetched = self.git.fetch();
+                if !fetched.ok {
+                    return Err(SyncError::new(
+                        "REMOTE_UNREACHABLE",
+                        format!(
+                            "Cannot cancel a prepared access change while the remote is unreachable: {}. Reconnect and run vaultos sync cancel again.",
+                            fetched.error
+                        ),
+                    ));
+                }
+                remote_checked = true;
+                if matches!(
+                    self.git
+                        .control_state(&pending.base, Some(&prepared.commit)),
+                    Ok(git::ControlState::Delivered(_))
+                ) {
+                    let delivery = self.delivery(&keys, idx)?;
+                    delivery.finish(self, true)?;
+                    self.flush_control_audit(store)?;
+                    return Err(scope_error(
+                        "The pending access change was already delivered to the remote",
+                    ));
                 }
             }
         }

@@ -690,17 +690,26 @@ fn cli_cancel_abandons_pending_change_and_allows_subsequent_sync() {
     // Nothing pending yet -> cancel fails cleanly.
     assert!(!owner.run(&["sync", "cancel"], "").status.success());
 
-    // Offline removal stays pending, then CLI cancel abandons it and cleans up.
+    // Offline removal stays pending; canceling a prepared change while offline is refused.
     git(&["remote", "set-url", "origin", &missing_url]);
     let untrust = owner.run(&["sync", "untrust", &server.id], "");
     assert_eq!(untrust.status.code(), Some(2));
+    let offline_cancel = owner.run(&["sync", "cancel"], "");
+    assert!(!offline_cancel.status.success());
+    assert!(
+        String::from_utf8_lossy(&offline_cancel.stderr).contains("remote is unreachable"),
+        "{}",
+        String::from_utf8_lossy(&offline_cancel.stderr)
+    );
+
+    // Reconnecting lets sync cancel check the remote and abandon the pending removal.
+    git(&["remote", "set-url", "origin", &remote_url]);
     let canceled = owner.sync(&["cancel"]);
     assert_eq!(canceled["canceled"], true, "{canceled}");
     assert_eq!(canceled["change"]["kind"], "remove");
     assert_eq!(canceled["change"]["id"], server.id);
-    assert_eq!(canceled["remoteChecked"], false);
+    assert_eq!(canceled["remoteChecked"], true);
 
-    git(&["remote", "set-url", "origin", &remote_url]);
     assert_eq!(owner.sync(&["status"])["state"], "IN_SYNC");
     owner.put("Shared", "AFTER_CANCEL", "synthetic-only");
     owner.push();
