@@ -16,13 +16,16 @@ pub(super) struct Args {
     /// Agent name, id or actor
     #[arg(long)]
     agent: Option<String>,
+    /// Exact project name
     #[arg(long)]
     project: Option<String>,
+    /// Exact key name, including a key used alongside others
     #[arg(long)]
     key: Option<String>,
     /// Action code, for example reveal, inject or job-exit
     #[arg(long)]
     action: Option<String>,
+    /// Filter by success, denied, failed, pending or recorded
     #[arg(long, value_parser = outcome)]
     outcome: Option<Outcome>,
     /// Paired device label, id or "local"

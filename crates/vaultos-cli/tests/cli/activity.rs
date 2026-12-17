@@ -112,6 +112,26 @@ fn activity_json_text_filters_and_sharing_controls() {
 }
 
 #[test]
+fn activity_json_crosses_owner_page_boundaries_without_skips() {
+    let env = Env::with_vault();
+    let mut store = seed(&env);
+    for i in 0..211 {
+        store
+            .audit("reveal", &format!("Example App/K_{i}"), "human")
+            .unwrap();
+    }
+    let page = env
+        .admin(&["audit", "--json", "--action", "reveal", "--limit", "205"])
+        .json();
+    let rows = page["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 205);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["keys"][0], format!("K_{}", 210 - i));
+    }
+    assert_eq!(page["next"]["local"], rows.last().unwrap()["seq"]);
+}
+
+#[test]
 fn activity_verify_reports_first_damage_even_outside_filters_and_never_repairs() {
     let env = Env::with_vault();
     seed(&env);

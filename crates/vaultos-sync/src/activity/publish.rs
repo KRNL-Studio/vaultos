@@ -197,7 +197,7 @@ impl Sync {
                 return Err(unavailable());
             }
         }
-        if archive.published.as_ref() != Some(&signed) {
+        if self.data_dir == store.data_dir() && archive.published.as_ref() != Some(&signed) {
             archive.published = Some(signed);
             archive.save(self, keys)?;
         }

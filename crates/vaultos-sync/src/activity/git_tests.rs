@@ -519,6 +519,21 @@ fn a_sync_signature_cannot_substitute_for_an_audit_signature() {
         .message
         .contains("activity signature"));
     assert!(!page.entries.iter().any(|e| e.keys == ["WRONG"]));
+    // A different membership prefix must not let a writer disguise a
+    // missing batch as one that predates the owner's admission.
+    let genesis = h["head"]["group"].clone();
+    let part = h["head"]["parts"]
+        .as_array_mut()
+        .expect("parts")
+        .last_mut()
+        .expect("newest");
+    part["authority"] = genesis;
+    h["signature"] = json!(keys.sign(b"vaultos/v4/sync-audit-head/1\0", &h["head"]));
+    write_json(&owner.head_path(&server), &h).expect("backdated header");
+    assert!(owner
+        .history_problem(&server)
+        .message
+        .contains("membership"));
 }
 
 #[test]

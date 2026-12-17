@@ -273,6 +273,23 @@ impl Sync {
             return Err(invalid());
         }
         signed.head.check_order(old)?;
+        // Ranges dated before the writer joined, or moved back to an older
+        // audience, must not masquerade as legitimate pre-admission history.
+        let mut position = old
+            .and_then(|h| h.parts.last())
+            .and_then(|p| auth.activity_position(&device.id, &p.authority))
+            .unwrap_or_default();
+        for part in &signed.head.parts {
+            if old.is_some_and(|h| part.last <= h.through.seq) {
+                continue;
+            }
+            position = auth
+                .activity_position(&device.id, &part.authority)
+                .filter(|epoch| *epoch >= position)
+                .ok_or_else(|| {
+                    Problem::new(part.first, "Invalid or stale activity membership history")
+                })?;
+        }
         Ok(Some(signed))
     }
 }

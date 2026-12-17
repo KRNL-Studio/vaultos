@@ -202,6 +202,12 @@ impl Authority {
         }
     }
 
+    /// A publisher cannot select an audience from before its own admission.
+    pub(super) fn activity_position(&self, publisher: &str, head: &str) -> Option<usize> {
+        let position = *self.positions.get(head)?;
+        (*self.admitted.get(publisher)? <= position).then_some(position)
+    }
+
     /// Resolve an audience against a verified prefix of the device history.
     /// An owner added later cannot open segments sealed before admission.
     pub(super) fn owner_at(&self, id: &str, head: &str) -> Option<bool> {
