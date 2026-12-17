@@ -176,7 +176,8 @@ async function runCommand() {
     if (!queuedCommand || !isUnlockedView()) return;
     cmd = queuedCommand;
     queuedCommand = null;
-    if (cmd.name === "settings") view = {
+    if (cmd.name === "reviews") view = { name: "reviews" };
+    else if (cmd.name === "settings") view = {
         name: "settings"
     }; else if (cmd.name === "project" && typeof cmd.project === "string") view = {
         name: "project",
@@ -244,6 +245,7 @@ function topbar({crumb: crumb} = {}) {
 let focusHeading = false;
 
 function render() {
+    hideReviewValues();
     renderVersion++;
     focusHeading = true;
     $app.innerHTML = "";
@@ -259,6 +261,8 @@ function render() {
         agents: renderAgents,
         delegate: renderDelegate,
         sync: renderSync,
+        reviews: renderReviewCenter,
+        conflicts: renderConflicts,
         trash: renderTrash,
         watchtower: renderWatchtower,
         versions: renderVersions
@@ -462,7 +466,7 @@ async function human(name, ...args) {
     }
 }
 
-function askPassword(why) {
+function askPassword(why, submit = null) {
     return new Promise(resolve => {
         const modal = el(`<div class="modal" role="dialog" aria-modal="true"><div class="box card"><div class="card-head"><h2 class="card-title">Confirm it's you</h2></div><div class="card-body"><div class="note"></div><label class="label" for="confirm-password">Master password</label><input id="confirm-password" type="password" placeholder="Master password" /><div class="err" role="alert"></div><div class="row2"><button class="btn ghost">Cancel</button><button class="btn primary">Confirm</button></div></div></div></div>`);
         const why_ = modal.querySelector(".note");
@@ -479,22 +483,26 @@ function askPassword(why) {
         };
         cancel.onclick = () => done(false);
         ok.onclick = async () => {
-            ok.disabled = true;
+            ok.disabled = cancel.disabled = input.disabled = true;
+            const password = input.value;
+            input.value = "";
             try {
-                const r = await window.vault.confirmHuman(input.value);
+                if (submit) return done({ result: await submit(password) });
+                const r = await window.vault.confirmHuman(password);
                 if (r.ok) return done(true);
                 err.textContent = r.error;
             } catch (e) {
-                err.textContent = cleanError(e);
+                const message = cleanError(e);
+                if (submit && !message.startsWith("NEED_PASSWORD: ")) return done({ error: e });
+                err.textContent = message.replace(/^NEED_PASSWORD: /, "");
             }
-            ok.disabled = false;
-            input.value = "";
+            ok.disabled = cancel.disabled = input.disabled = false;
             input.focus();
         };
         input.addEventListener("keydown", e => {
             if (e.key === "Enter") ok.click();
         });
-        close = openModal(modal, () => done(false));
+        close = openModal(modal, () => { if (!ok.disabled) done(false); });
         input.focus();
     });
 }
@@ -509,6 +517,7 @@ async function renderProjects() {
     if (revision !== renderVersion) return;
     searchPanel(scroll, revision);
     const tools = el(`<div class="actionrow"></div>`);
+    tools.appendChild(reviewLink());
     for (const [label, name] of [ [ "Watchtower", "watchtower" ], [ "Trash", "trash" ] ]) {
         const b = el(`<button class="btn ghost sm"></button>`);
         b.textContent = label;
@@ -522,50 +531,6 @@ async function renderProjects() {
     }
     scroll.appendChild(tools);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Projects</h1><span class="label">${projects.length}</span></div>`));
-    const reviews = el('<div class="access-reviews"></div>');
-    scroll.appendChild(reviews);
-    await refreshAccessReviews(reviews);
-    if (revision !== renderVersion) return;
-    const pending = await window.vault.pending();
-    if (revision !== renderVersion) return;
-    if (pending.length) {
-        const banner = el(`<div class="secret card attn">\n      <div class="head"><span class="key">${pending.length} key${pending.length === 1 ? "" : "s"} awaiting your approval</span></div>\n      <div class="note">Added by an agent. Held back from .env until you approve.</div>\n      <div class="actions"></div></div>`);
-        const acts = banner.querySelector(".actions");
-        for (const pd of pending) {
-            const b = el(`<button class="iconbtn">${esc(pd.ownerName || agentLabel(pd.owner))} · ${esc(pd.project)}/${esc(pd.key)}</button>`);
-            b.onclick = () => {
-                view = {
-                    name: "project",
-                    project: pd.project
-                };
-                render();
-            };
-            acts.appendChild(b);
-        }
-        const approveAll = el(`<button class="iconbtn" title="Allow every pending key to be written by inject">Approve all ${pending.length}</button>`);
-        let approveArmed = false;
-        approveAll.onclick = async () => {
-            if (!approveArmed) {
-                approveArmed = true;
-                approveAll.textContent = `Confirm approving ${pending.length}?`;
-                setTimeout(() => {
-                    approveArmed = false;
-                    approveAll.textContent = `Approve all ${pending.length}`;
-                }, 2500);
-                return;
-            }
-            approveAll.disabled = true;
-            try {
-                await human("approveInjectAll", pending);
-            } catch (e) {
-                announce(cleanError(e));
-            } finally {
-                render();
-            }
-        };
-        acts.appendChild(approveAll);
-        scroll.appendChild(banner);
-    }
     const addToggle = el(`<button class="addtoggle"><span class="plus">+</span> New project</button>`);
     const addForm = el(`<div class="addrow" style="display:none"></div>`);
     const nameInput = el(`<input type="text" placeholder="Project name" />`);
@@ -957,12 +922,8 @@ async function renderProject() {
         };
         if (s.hasOtp) ownActions.push(otpButton(project, s.key, revision));
         if (s.injectApproved === false) {
-            const okBtn = el(`<button class="iconbtn">Approve for .env</button>`);
-            okBtn.onclick = async () => {
-                await human("approveInject", project, s.key, true);
-                render();
-            };
-            if (revision !== renderVersion) return;
+            const okBtn = el(`<button class="iconbtn">Review for .env</button>`);
+            okBtn.onclick = openReviews;
             ownActions.push(okBtn);
         }
         if (s.owner && s.owner !== "human") {
@@ -1788,10 +1749,9 @@ async function renderAgents() {
     const scroll = el(`<div class="scroll"></div>`);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Agents</h1></div>`));
     scroll.appendChild(el(`<div class="note" style="margin:0 2px 14px">Any AI tool can be enrolled: Claude Code, Codex, Cursor, a script. Each gets its own token and its own scopes. Approve specific projects and folders. Agents can add keys only with the add scope; editing your keys also requires delegation and its matching scope.</div>`));
-    const reviews = el('<div class="access-reviews"></div>');
-    scroll.appendChild(reviews);
-    await refreshAccessReviews(reviews);
-    if (revision !== renderVersion) return;
+    const actions = el('<div class="actionrow"></div>');
+    actions.appendChild(reviewLink());
+    scroll.appendChild(actions);
     const list = await window.vault.agents();
     if (revision !== renderVersion) return;
     const allScopes = await window.vault.allScopes();
@@ -2205,6 +2165,7 @@ async function renderSync() {
         const row = el('<div class="btnrow"></div>');
         row.appendChild(now);
         row.appendChild(check);
+        row.appendChild(conflictLink());
         for (const n of [ row, state, err ]) devices_.appendChild(n);
         window.vault.syncStatus().then(st => {
             const words = {
@@ -2212,7 +2173,7 @@ async function renderSync() {
                 CONTROL_PENDING: "An access change is waiting for delivery. Choose Sync now.",
                 ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
                 PAIRING_REQUIRED: "Pairing still needs approval.",
-                CONFLICTS_PENDING: "Two devices changed the same record. Review it under Manual tools."
+                CONFLICTS_PENDING: "Two devices changed the same item. Choose Review conflicts to continue."
             };
             state.textContent = words[st.state] || `State: ${String(st.state || "unknown").toLowerCase().replaceAll("_", " ")}`;
         }).catch(e => {
@@ -2252,8 +2213,6 @@ async function renderSync() {
     push.onclick = () => run(() => window.vault.syncPush());
     const pull = el('<button class="btn">Pull from Git remote</button>');
     pull.onclick = () => run(() => window.vault.syncPull(false));
-    const accept = el('<button class="btn danger outlined">Pull and accept listed conflict winners</button>');
-    accept.onclick = () => run(() => window.vault.syncPull(true));
     const group = title => {
         const body = panel(scroll, title);
         body.classList.add("stack");
@@ -2275,8 +2234,7 @@ async function renderSync() {
     const moveRow = el('<div class="btnrow halves"></div>');
     moveRow.appendChild(push);
     moveRow.appendChild(pull);
-    const acceptWarn = el('<div class="warn-note risk">Accepting keeps the listed winning versions and overwrites the other copies. An encrypted local backup is made first.</div>');
-    for (const n of [ status, moveRow, el('<p class="note">A remote receipt confirms Git accepted a commit. Other devices must still pull it. Review conflicts before accepting; an encrypted local backup is created before a merge.</p>'), acceptWarn, accept ]) records.appendChild(n);
+    for (const n of [ status, moveRow, el('<p class="note">Other devices must pull a change to receive it. If two devices edited the same item, choose Review conflicts above.</p>') ]) records.appendChild(n);
     scroll.appendChild(output);
 }
 
@@ -2381,18 +2339,20 @@ async function accessPicker(parent, current = {}) {
 }
 
 window.addEventListener("focus", async () => {
-    const reviews = document.querySelector(".access-reviews");
-    if (reviews && !document.querySelector(".modal")) await refreshAccessReviews(reviews);
+    refreshReviewBadge();
     if (view.name !== "unlock") return;
     const t = (await window.vault.state()).touchId;
     if (t && view.name === "unlock" && (t.ready !== TOUCH_ID.ready || t.enabled !== TOUCH_ID.enabled)) render();
 });
 
+window.vault.onReviewsChanged(() => refreshReviewBadge());
+
 window.vault.onLocked(() => {
     for (const modal of document.querySelectorAll(".modal")) {
         const cancel = modal.querySelector(".btn.ghost");
-        if (cancel) cancel.click(); else modal.remove();
+        if (cancel && !cancel.disabled) cancel.click(); else modal.remove();
     }
+    $app.inert = false;
     AGENTS = [];
     view = {
         name: "unlock"

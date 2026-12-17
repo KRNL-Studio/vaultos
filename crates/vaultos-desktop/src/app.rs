@@ -290,6 +290,19 @@ impl App {
         self.handle().map(|h| h.sync_status())
     }
 
+    /// A halted scheduler only resumes after a successful manual round.
+    /// Never clear a verification or delivery halt just because the UI closed.
+    pub fn resume_after_conflicts(&self) -> Option<String> {
+        let handle = self.handle()?;
+        let status = handle.sync_status();
+        if status["halted"] == true && status["state"] == "CONFLICTS_PENDING" {
+            if let Err(e) = handle.sync_round() {
+                return Some(e.message);
+            }
+        }
+        None
+    }
+
     pub fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
     }
@@ -866,7 +879,7 @@ impl App {
     }
 
     /// Shows one Touch ID sheet at a time. `Err` when a Lock happened meanwhile.
-    async fn prompt(self: &Arc<Self>, reason: &str) -> Result<bool, String> {
+    async fn prompt(self: &Arc<Self>, reason: &str, reuse: bool) -> Result<bool, String> {
         if !platform::touch_id_available() {
             return Ok(false);
         }
@@ -875,7 +888,7 @@ impl App {
         if lock(&self.proof).epoch != epoch {
             return Err("Vault is locked".into());
         }
-        if self.fresh() {
+        if reuse && self.fresh() {
             return Ok(true);
         }
         self.prompting.fetch_add(1, Ordering::SeqCst);
@@ -1029,7 +1042,7 @@ impl App {
         if !enabled || self.fresh() {
             return Ok(());
         }
-        if self.prompt(reason).await? {
+        if self.prompt(reason, true).await? {
             return Ok(());
         }
         // An action that already carries the master password is confirmed by it.
@@ -1047,6 +1060,33 @@ impl App {
         let enabled = self
             .with_store(|s| Ok(settings::touch_id(s.settings()?)["humanActions"] == json!(true)))?;
         self.require(enabled, reason, None).await
+    }
+
+    /// A batch is a fresh, single confirmation. Never reuse a previous unlock
+    /// or another action's grace period. The password fallback is verified
+    /// inside the same command that carries the reviewed versions.
+    pub async fn confirm_review(
+        self: &Arc<Self>,
+        reason: &str,
+        password: Option<String>,
+    ) -> Result<(), String> {
+        if let Some(pw) = password {
+            let result = self.confirm_password(Some(pw)).await;
+            return if result["ok"] == true {
+                Ok(())
+            } else {
+                let error = result["error"].as_str().unwrap_or("Try again.");
+                Err(format!("{NEED_PASSWORD}: {error}"))
+            };
+        }
+        let enabled =
+            self.with_store(|s| Ok(settings::touch_id(s.settings()?)["humanActions"] == true))?;
+        if enabled && self.prompt(reason, false).await? {
+            return Ok(());
+        }
+        Err(format!(
+            "{NEED_PASSWORD}: Confirm with the master password to {reason}."
+        ))
     }
 
     /// Checks the master password without changing the vault.

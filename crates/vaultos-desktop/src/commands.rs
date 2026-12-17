@@ -2,6 +2,8 @@
 //! accepted only from its own window at its own page, so Quick Access cannot reach settings,
 //! agents or sync. Every non-public call needs the human's unlock and resets the idle timer.
 
+mod reviews;
+
 use crate::app::{blocking, lock, App};
 use crate::{export, items, keyring, login, platform, prefs, search, settings, ui, update};
 use serde_json::{json, Value};
@@ -105,7 +107,7 @@ pub async fn vault(
         }
         _ => {}
     }
-    unlocked(&app)?;
+    unlocked(&app, channel != "reviewCount")?;
     let r = main_call(&app, &handle, &channel, &a).await;
     if r.is_ok() && changes(&channel) {
         app.changed();
@@ -133,6 +135,11 @@ fn changes(channel: &str) -> bool {
             | "agents"
             | "allScopes"
             | "pending"
+            | "reviewCount"
+            | "revealPending"
+            | "syncConflicts"
+            | "revealConflict"
+            | "syncResolve"
             | "accessRequests"
             | "previewEnv"
             | "cancelEnv"
@@ -163,11 +170,14 @@ fn changes(channel: &str) -> bool {
     )
 }
 
-fn unlocked(app: &App) -> Result<(), String> {
+fn unlocked(app: &App, touch: bool) -> Result<(), String> {
     if !app.human_unlocked() {
         return Err("Vault is locked".into());
     }
-    app.touch();
+    // A badge refresh triggered by the tray must never extend the idle timer.
+    if touch {
+        app.touch();
+    }
     // Picks up a save another process made (the CLI, another device's sync).
     match app.with_store(|s| s.reload_if_changed()) {
         Ok(_) => Ok(()),
@@ -710,35 +720,8 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             store(app, move |s| s.adopt(&p, &k)).await?;
             Ok(json!({ "ok": true }))
         }
-        "approveInject" => {
-            app.gate("approve keys for .env").await?;
-            let (p, k, on) = (a.str(0, "project")?, a.str(1, "key")?, a.bool(2));
-            Ok(json!(store(app, move |s| s.approve_inject(&p, &k, on)).await?))
-        }
-        "approveInjectAll" => {
-            let items: Vec<vaultos_core::store::Pending> = serde_json::from_value(a.get(0).clone())
-                .map_err(|_| "Invalid approval list")?;
-            if items.is_empty() || items.len() > 5000 {
-                return Err("Invalid approval list".into());
-            }
-            let generation = app.generation();
-            app.gate("approve keys for .env").await?;
-            let me = app.clone();
-            let done = store(app, move |s| {
-                if !me.human_unlocked() || me.generation() != generation {
-                    return Err(Error::Locked);
-                }
-                if items != s.pending_approvals()? {
-                    return Err(Error::Conflict("Pending keys changed. Review them again.".into()));
-                }
-                s.approve_all_pending("desktop", None)
-            })
-            .await?;
-            Ok(json!(done))
-        }
-        "pending" => store(app, |s| s.pending_approvals())
-            .await
-            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "pending" | "reviewCount" | "revealPending" | "decidePending"
+        | "syncConflicts" | "revealConflict" | "syncResolve" => reviews::call(app, channel, a).await,
         "history" => {
             let limit = a.get(0).as_u64().unwrap_or(100).clamp(1, 1000) as usize;
             store(app, move |s| s.list_history(limit))
@@ -756,10 +739,7 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             Ok(v)
         }
         "syncPush" => sync_call(app, |sync, s| sync.push_remote(s, None)).await,
-        "syncPull" => {
-            let accept = a.bool(0);
-            sync_call(app, move |sync, s| sync.pull_remote(s, accept)).await
-        }
+        "syncPull" => sync_call(app, |sync, s| sync.pull_remote(s, false)).await,
         "syncInit" => {
             let label = a.str(0, "machine label")?;
             sync_call(app, move |sync, s| sync.init(s, &label)).await
@@ -867,7 +847,7 @@ pub async fn quick(
         }
         _ => {}
     }
-    unlocked(&app)?;
+    unlocked(&app, true)?;
     match channel.as_str() {
         "confirmHuman" => Ok(app.confirm_password(a.opt_str(0)).await),
         "search" => search_items(&app, a.get(0)).await,

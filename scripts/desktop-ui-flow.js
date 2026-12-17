@@ -67,6 +67,95 @@
         return Promise.all([ a, window.vault.unlock(second) ]);
     };
 
+    const confirmBatch = async () => {
+        const input = await query("#confirm-password");
+        assert(document.activeElement === input, "confirmation focuses the password field");
+        fill(input, password);
+        press(input, "Enter");
+        await until(() => !document.querySelector(".modal"), "confirmation to close");
+    };
+
+    const reviewFlow = async () => {
+        await ui("prepareReviews");
+        (await button("Projects", false)).click();
+        await until(() => document.querySelector(".review-link .review-badge")?.textContent === "3", "combined count");
+        (await button("Needs your review", false)).click();
+        await text("Agent access requests");
+        await text("Replaces an existing value");
+        await text("Builder");
+        await text("Laptop");
+        const groups = [...document.querySelectorAll(".review-project")].map(e => e.textContent);
+        assert(groups.join() === "Tools,Work", "keys grouped by project");
+        assert(!document.body.textContent.includes("synthetic-waiting"), "the review conceals values");
+        const reveal = await query(".review-key .review-reveal");
+        reveal.click();
+        await until(() => document.querySelector(".review-value")?.textContent.includes("synthetic-waiting"), "requested reveal");
+        reveal.click();
+        assert(!document.body.textContent.includes("synthetic-waiting"), "Hide clears the value");
+        await click("Select all");
+        assert(!document.querySelector(".access-reviews:last-child input").checked, "key selection leaves grants alone");
+        await click("Approve 2");
+        press(await query("#confirm-password"), "Escape");
+        assert((await window.vault.pending()).length === 2, "cancel saved nothing");
+        await click("Approve 2");
+        await query("#confirm-password");
+        await ui("changePending");
+        await confirmBatch();
+        await text("Skipped Work / AGENT_B");
+        await text("Approved 1 key");
+        const pending = await window.vault.pending();
+        assert(pending.length === 1 && pending[0].key === "AGENT_B", "only the unchanged key was approved");
+        (await query(".review-key input")).click();
+        await click("Decline 1");
+        await confirmBatch();
+        await text("Declined 1 key");
+        assert((await window.vault.pending()).length === 0, "declined key left the queue");
+        await text("Helper");
+        await click("Select all");
+        await click("Deny");
+        await text("You’re all caught up.");
+        assert((await window.vault.accessRequests()).length === 0, "access request handled separately");
+
+        await click("Settings");
+        await click("Sync");
+        await click("Review conflicts");
+        await text("Office");
+        await text("Value different");
+        const submit = await button("Save choices and sync");
+        assert(submit.disabled, "need a choice for every item");
+        assert(!document.body.textContent.includes("synthetic-away"), "conflicts conceal values");
+        const showOther = await query(".conflict-version:nth-child(2) .review-reveal");
+        showOther.click();
+        await until(() => document.body.textContent.includes("synthetic-away"), "explicit remote reveal");
+        showOther.click();
+        await click("Use the newer version for all");
+        assert(!submit.disabled, "newer selects every version");
+        const choose = async (key, choice) => {
+            const card = await until(() => [...document.querySelectorAll(".conflicts .card")].find(e => e.querySelector(".card-title").textContent.endsWith(key)), "conflict card");
+            card.querySelector('input[value="' + choice + '"]').click();
+        };
+        await choose("FIRST", "both");
+        await choose("SECOND", "local");
+        submit.click();
+        await query("#confirm-password");
+        await ui("changeRemote");
+        await confirmBatch();
+        await text("Review 1 changed item");
+        assert(document.querySelectorAll(".conflicts input:checked").length === 1 && document.querySelector(".conflicts input:checked").value === "both", "retained only the unchanged choice");
+        assert(!(await window.vault.secrets("Tools")).some(i => i.key === "FIRST_COPY"), "a stale review saved nothing");
+        await choose("SECOND", "remote");
+        await click("Save choices and sync");
+        await confirmBatch();
+        await text("Choices saved and sent");
+        assert((await window.vault.reveal("Tools", "FIRST_COPY")).value === "synthetic-away", "second version copied under its reviewed name");
+        assert((await window.vault.reveal("Tools", "SECOND")).value === "synthetic-latest", "refreshed version saved");
+        assert((await window.vault.syncConflicts()).conflicts.length === 0, "no conflicts remain");
+        await click("Settings");
+        (await button("Projects", false)).click();
+        await button("Example App", false);
+        await ui("log", "Batch key review, access requests and signed conflict resolution passed.");
+    };
+
     const phases = {
         // Setup, locked IPC, create, reveal, lock, unlock, popups, sync pull, search.
         main: async () => {
@@ -150,7 +239,7 @@
             (await button("Projects", false)).click();
             await click("Watchtower");
             await button("Check now");
-            (await button("Projects", false)).click();
+            await reviewFlow();
             // The Secret Key: added after its Emergency Kit is saved, the kit saved again, removed.
             await click("Settings");
             fill(await field("Master password"), password);
@@ -249,7 +338,7 @@
                 } catch (e) {
                     await ui("finish", {
                         ok: false,
-                        report: `${phase}: ${e.message} | ${location.href} | Page: ${document.body.innerText.slice(0, 400).replace(/\s+/g, " ")}`
+                        report: `${phase}: ${e.message || "desktop call failed"} | ${location.pathname} | ${document.querySelector("h1")?.textContent || "no heading"}`
                     });
                 }
             }
