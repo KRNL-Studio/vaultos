@@ -149,6 +149,9 @@ fn a_server_can_write_records_but_cannot_administer_the_group_or_sign_a_promotio
             id: owner.id.clone(),
             last: 1,
         },
+        Change::Void {
+            abandoned: "a".repeat(64),
+        },
     ] {
         for by in [&server.id, &owner.id] {
             let record = json!({"previous":previous, "by":by, "change":change});

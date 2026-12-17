@@ -593,9 +593,39 @@ fn undelivered_and_discarded_access_changes_exit_nonzero_and_stay_visible() {
         .iter()
         .any(|d| d["id"] == server.id));
 
-    // Explicit dismissal clears the notice and audits sync_dismiss.
+    // Explicit dismissal publishes a signed Void replacement: exits 2 while
+    // rejected, keeps the notice visible, and exits 0 + audits sync_dismiss on delivery.
+    git(
+        &owner.repo,
+        &owner.home,
+        &["config", "remote.origin.receivepack", "false"],
+    );
+    let pending_dismiss = owner.run(&["sync", "dismiss", &server.id], "");
+    assert_eq!(
+        pending_dismiss.status.code(),
+        Some(2),
+        "{pending_dismiss:?}"
+    );
+    let pending_dismiss_json: Value =
+        serde_json::from_slice(&pending_dismiss.stdout).expect("dismiss json");
+    assert_eq!(
+        pending_dismiss_json["dismissed"], false,
+        "{pending_dismiss_json}"
+    );
+    assert_eq!(
+        pending_dismiss_json["dismissPending"], true,
+        "{pending_dismiss_json}"
+    );
+    assert!(!audits(&owner).iter().any(|(a, _)| a == "sync_dismiss"));
+    git(
+        &owner.repo,
+        &owner.home,
+        &["config", "--unset", "remote.origin.receivepack"],
+    );
     let dismissed = owner.sync(&["dismiss", &server.id]);
     assert_eq!(dismissed["dismissed"], server.id);
+    assert_eq!(dismissed["dismissPending"], false);
+    assert_eq!(dismissed["delivered"], true);
     assert!(audits(&owner)
         .iter()
         .any(|(a, d)| a == "sync_dismiss" && d == &server.id));
@@ -702,10 +732,29 @@ fn cli_cancel_abandons_pending_change_and_allows_subsequent_sync() {
         String::from_utf8_lossy(&offline_cancel.stderr)
     );
 
-    // Reconnecting lets sync cancel check the remote and abandon the pending removal.
+    // Reconnecting lets sync cancel publish its signed Void replacement.
+    // First prove a rejected Void push exits 2 with cancelPending:true and keeps the notice.
     git(&["remote", "set-url", "origin", &remote_url]);
+    git(&["config", "remote.origin.receivepack", "false"]);
+    let pending_cancel = owner.run(&["sync", "cancel"], "");
+    assert_eq!(pending_cancel.status.code(), Some(2), "{pending_cancel:?}");
+    let pending_json: Value = serde_json::from_slice(&pending_cancel.stdout).expect("cancel json");
+    assert_eq!(pending_json["canceled"], false, "{pending_json}");
+    assert_eq!(pending_json["cancelPending"], true, "{pending_json}");
+    assert_eq!(pending_json["delivered"], false, "{pending_json}");
+    assert_eq!(pending_json["remoteChecked"], true, "{pending_json}");
+    let status = owner.run(&["sync", "status"], "");
+    assert_eq!(status.status.code(), Some(2));
+    let status_json: Value = serde_json::from_slice(&status.stdout).expect("status json");
+    assert_eq!(status_json["state"], "CONTROL_PENDING", "{status_json}");
+    assert_eq!(status_json["discardedChanges"][0]["id"], server.id);
+
+    // Allowing pushes lets sync cancel deliver the Void and exit 0.
+    git(&["config", "--unset", "remote.origin.receivepack"]);
     let canceled = owner.sync(&["cancel"]);
     assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["cancelPending"], false, "{canceled}");
+    assert_eq!(canceled["delivered"], true, "{canceled}");
     assert_eq!(canceled["change"]["kind"], "remove");
     assert_eq!(canceled["change"]["id"], server.id);
     assert_eq!(canceled["remoteChecked"], true);

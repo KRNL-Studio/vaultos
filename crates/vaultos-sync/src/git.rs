@@ -555,6 +555,37 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
+    /// Read a committed regular file from the fetched remote-tracking branch
+    /// without touching the working tree. Refuses symlinks and oversized blobs.
+    pub(super) fn remote_file(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let (Some(branch), Some(remote)) = (self.branch(), self.remote_name()) else {
+            return Err("no branch or remote".into());
+        };
+        let remote_ref = format!("{remote}/{branch}");
+        let ls = self.git(&["ls-tree", &remote_ref, "--", rel]);
+        if !ls.ok || !(ls.out.starts_with("100644 blob ") || ls.out.starts_with("100755 blob ")) {
+            return Err(format!("Remote {rel} is missing or not a regular file"));
+        }
+        let spec = format!("{remote_ref}:{rel}");
+        let size = self.git(&["cat-file", "-s", &spec]);
+        if !size.ok {
+            return Err(size.error);
+        }
+        let bytes_len: usize = size
+            .out
+            .trim()
+            .parse()
+            .map_err(|_| "Invalid remote object size".to_owned())?;
+        if bytes_len > max_bytes {
+            return Err(format!("Remote {rel} exceeds size limit"));
+        }
+        let show = self.git(&["cat-file", "blob", &spec]);
+        if !show.ok {
+            return Err(show.error);
+        }
+        Ok(show.out.into_bytes())
+    }
+
     /// Unregister only the stale Git worktree entry whose `gitdir` points at
     /// `path/.git`. Never runs `git worktree prune`, which would also drop
     /// unrelated worktrees created outside VaultOS.

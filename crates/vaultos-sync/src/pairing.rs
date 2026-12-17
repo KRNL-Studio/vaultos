@@ -496,7 +496,7 @@ impl Sync {
             let mut idx = self.read_index(&keys)?;
             idx.confirmed.insert(id.to_owned());
             idx.seen_manifests.remove(id);
-            idx.clear_discard_removal(id);
+            idx.clear_discard_removal(id, &auth)?;
             idx.authority = Some(auth.head().to_owned());
             self.write_index(&keys, &mut idx)?;
             store.audit("sync_confirm_removal", id, "human")?;
