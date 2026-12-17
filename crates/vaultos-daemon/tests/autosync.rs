@@ -109,7 +109,7 @@ fn syncs_after_unlock_and_on_request_and_halts_on_a_refusal() {
         json!({ "enabled": true, "intervalSeconds": 30 }),
     );
     a.update_settings(patch, "human").unwrap();
-    assert_eq!(sync_a.push_remote(&a, None).unwrap()["delivered"], true);
+    assert_eq!(sync_a.push_remote(&mut a, None).unwrap()["delivered"], true);
 
     // Device B, driven directly.
     let repo_b = root.path().join("checkout-b");
@@ -126,7 +126,7 @@ fn syncs_after_unlock_and_on_request_and_halts_on_a_refusal() {
             ia["code"].as_str().unwrap(),
         )
         .unwrap();
-    assert_eq!(sync_b.push_remote(&b, None).unwrap()["pending"], true);
+    assert_eq!(sync_b.push_remote(&mut b, None).unwrap()["pending"], true);
     sync_a.fetch().unwrap();
     sync_a
         .approve(
@@ -135,7 +135,7 @@ fn syncs_after_unlock_and_on_request_and_halts_on_a_refusal() {
             ib["code"].as_str().unwrap(),
         )
         .unwrap();
-    assert_eq!(sync_a.push_remote(&a, None).unwrap()["delivered"], true);
+    assert_eq!(sync_a.push_remote(&mut a, None).unwrap()["delivered"], true);
     a.lock();
     drop(a);
 
@@ -206,7 +206,7 @@ fn syncs_after_unlock_and_on_request_and_halts_on_a_refusal() {
     sync_b.pull_remote(&mut b, false).unwrap();
     assert!(b.find_item("Example", "LIVE").unwrap().is_some());
     set(&mut b, "FROM_B", "synthetic-b");
-    assert_eq!(sync_b.push_remote(&b, None).unwrap()["delivered"], true);
+    assert_eq!(sync_b.push_remote(&mut b, None).unwrap()["delivered"], true);
     let r = owner.owner("POST", "/sync", None).unwrap();
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["received"]["added"], 1, "{r}");

@@ -35,8 +35,8 @@ For actual replacement, quit all processes owning that **preview** directory, pr
 Keep the vault and its matching sync index together. The index remembers
 verified project policies and the latest counters seen from peers. A restored
 vault can still contain records from projects the device can no longer sync.
-Check local grants before giving agents access to those records. Any remaining owner can [remove a lost device](SYNC.md#remove-a-device)
-and change project lists. A project awaiting re-encryption still needs a
+Check local grants before giving agents access to those records. Any remaining owner can [remove a lost or compromised device](SYNC.md#remove-a-device)
+and change project lists. When removing a compromised server or device, revoke its Git access at the repository host first so it cannot keep pushing and block delivery of the signed removal. A project awaiting re-encryption still needs a
 previous recipient with a readable copy. Preserve that vault until the
 rotation completes. If you lose the last owner, restore a trusted backup
 or start a fresh group. An agent server cannot make itself an owner.
