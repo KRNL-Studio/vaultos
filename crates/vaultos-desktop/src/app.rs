@@ -90,6 +90,7 @@ pub struct App {
     pub shortcut_error: Mutex<String>,
     pub ssh_error: Mutex<String>,
     pub pending_command: Mutex<Option<Value>>,
+    pub env_import: Mutex<Option<crate::items::PendingImport>>,
     pub quitting: AtomicBool,
     pub prompting: AtomicUsize,
     pub last_pending: AtomicUsize,
@@ -129,6 +130,7 @@ impl App {
             shortcut_error: Mutex::default(),
             ssh_error: Mutex::default(),
             pending_command: Mutex::default(),
+            env_import: Mutex::default(),
             quitting: AtomicBool::new(false),
             prompting: AtomicUsize::new(0),
             last_pending: AtomicUsize::new(0),
@@ -296,7 +298,7 @@ impl App {
         lock(&self.last_used).elapsed()
     }
 
-    fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
 
@@ -327,6 +329,7 @@ impl App {
     }
 
     fn forget_proof(&self) {
+        *lock(&self.env_import) = None;
         let mut p = lock(&self.proof);
         p.last = None;
         p.epoch += 1;

@@ -4,6 +4,8 @@
 //! are printed only when asked for (`read`, `render`, `otp`, `generate`) and given to a
 //! command by `run`; tokens and Secret Keys go to private files.
 
+#[path = "vaultos/connect.rs"]
+mod connect;
 #[path = "vaultos/health.rs"]
 mod health;
 #[path = "vaultos/pair.rs"]
@@ -15,7 +17,7 @@ mod server;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -30,7 +32,7 @@ use vaultos_core::fs_safe::{self, LockFile};
 use vaultos_core::model::HUMAN;
 use vaultos_core::refs::{self, SecretRef};
 use vaultos_core::store::VAULT_FILE;
-use vaultos_core::{Error, Fields, KdfParams, SecretKey, SecretString, Store};
+use vaultos_core::{Error, KdfParams, SecretKey, SecretString, Store};
 use vaultos_sync::Role;
 use zeroize::Zeroizing;
 
@@ -125,8 +127,28 @@ enum Command {
     Edit(SetItem),
     /// Move a key to the Trash
     Remove { project: String, key: String },
-    /// Store every KEY=VALUE from an absolute env file, creating the project if needed
-    Import { project: String, file: PathBuf },
+    /// Import an absolute .env file. Shows new and overwritten key names, never values
+    ///
+    /// Confirm the listed changes on the terminal. With --password-stdin, saving
+    /// requires --expect from a reviewed dry run or an exact --overwrite list.
+    Import {
+        project: String,
+        file: PathBuf,
+        /// Preview the keys and get a digest for --expect without saving
+        #[arg(long, conflicts_with = "stop_backend")]
+        dry_run: bool,
+        /// Require exactly these existing keys to be replaced (new keys are also imported)
+        #[arg(
+            long,
+            value_name = "KEY,...",
+            value_delimiter = ',',
+            conflicts_with_all = ["dry_run", "expect"]
+        )]
+        overwrite: Vec<String>,
+        /// Require the exact file and target reviewed in a dry run
+        #[arg(long, value_name = "DIGEST", conflicts_with = "dry_run")]
+        expect: Option<String>,
+    },
     /// Write a project's keys into an absolute file, replacing it
     Inject {
         project: String,
@@ -216,6 +238,24 @@ enum Command {
     /// Enrolled agents
     #[command(subcommand)]
     Agents(AgentsCommand),
+    /// Connect Claude Code or Codex and request project access
+    Connect(connect::Connect),
+    /// List pending agent enrollments and permanent project access requests
+    Requests,
+    /// Approve the specified access requests together, or --all
+    Approve {
+        /// Request IDs from vaultos requests
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<String>,
+        /// Review all pending access requests on the terminal. Cannot be used with --password-stdin
+        #[arg(long)]
+        all: bool,
+    },
+    /// Decline one or more access requests without changing existing grants
+    Deny {
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
     /// Agent-added keys waiting for approval before injection
     #[command(subcommand)]
     Pending(PendingCommand),
@@ -730,9 +770,15 @@ impl Ctx {
     }
 
     fn open(&self) -> Result<Open> {
+        self.open_with_password(None)
+    }
+
+    fn open_with_password(&self, password: Option<SecretString>) -> Result<Open> {
         let store = self.store()?;
         let owner = self.own()?;
-        self.unlock_owned(store, owner, None)
+        let mut open = self.unlock_owned(store, owner, password)?;
+        let _ = open.store.purge_expired_trash(HUMAN);
+        Ok(open)
     }
 
     /// Decide once, before sending any credentials or changes. Never replay a
@@ -767,10 +813,35 @@ impl Ctx {
         password: Option<SecretString>,
         build: impl FnOnce() -> Result<Admin>,
     ) -> Result<Value> {
+        self.with_admin(owner, password, |send| send(build()?))
+    }
+
+    /// Ask for credentials once for preview and commit. The owner verifies
+    /// each POST independently.
+    fn with_admin(
+        &self,
+        owner: AdminOwner,
+        password: Option<SecretString>,
+        operation: impl FnOnce(&mut dyn FnMut(Admin) -> Result<Value>) -> Result<Value>,
+    ) -> Result<Value> {
         match owner {
             AdminOwner::Direct(lock) => {
                 let mut open = self.unlock_owned(self.store()?, lock, password)?;
-                Ok(build()?.execute(&mut open.store)?)
+                let mut first = true;
+                operation(&mut |command| {
+                    // Preserve the usual human-unlock cleanup, except for previews.
+                    if first
+                        && !matches!(
+                            &command,
+                            Admin::Connect { dry_run: true, .. }
+                                | Admin::ImportEnv { expect: None, .. }
+                        )
+                    {
+                        let _ = open.store.purge_expired_trash(HUMAN);
+                    }
+                    first = false;
+                    Ok(command.execute(&mut open.store)?)
+                })
             }
             AdminOwner::Running {
                 client, secret_key, ..
@@ -779,20 +850,118 @@ impl Ctx {
                     Some(p) => p,
                     None => self.passwords(1, false)?.remove(0),
                 };
-                let request = AdminRequest {
-                    password,
-                    secret_key: self
-                        .read_secret_key(secret_key)?
-                        .map(|k| k.display())
-                        .unwrap_or_default(),
-                    command: build()?,
-                };
-                let mut body = json!(request);
-                let reply = client.owner("POST", "/human/admin", Some(&body));
-                vaultos_core::secret::scrub_json(&mut body);
-                Ok(reply?)
+                let key = self
+                    .read_secret_key(secret_key)?
+                    .map(|k| k.display())
+                    .unwrap_or_default();
+                operation(&mut |command| {
+                    let request = AdminRequest {
+                        password: password.clone(),
+                        secret_key: key.clone(),
+                        command,
+                    };
+                    let mut body = json!(request);
+                    let reply = client.owner("POST", "/human/admin", Some(&body));
+                    vaultos_core::secret::scrub_json(&mut body);
+                    Ok(reply?)
+                })
             }
         }
+    }
+
+    /// Callers must check the explicit selection before a noninteractive review.
+    /// Keep both the interactive question and its answer on the controlling
+    /// terminal, even when a parent redirects stdin, stdout or stderr.
+    fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
+        let details = serde_json::to_string_pretty(details)
+            .map_err(|_| Fail::new("Cannot encode the review"))?;
+        let display_error = |_| Fail::new("Cannot display the review");
+        if self.password_stdin {
+            return writeln!(std::io::stderr().lock(), "{details}").map_err(display_error);
+        }
+        let mut tty = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|_| Fail::new("Cannot open the terminal for confirmation"))?;
+        write!(tty, "{details}\n{question} [y/N] ")
+            .and_then(|()| tty.flush())
+            .map_err(display_error)?;
+        let mut answer = String::new();
+        BufReader::new(tty)
+            .read_line(&mut answer)
+            .map_err(|_| Fail::new("Cannot read confirmation from the terminal"))?;
+        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(Fail::new("Canceled. Nothing changed."));
+        }
+        Ok(())
+    }
+
+    fn import_env(
+        &self,
+        project: String,
+        file: &Path,
+        dry_run: bool,
+        mut overwrite: Vec<String>,
+        expect: Option<String>,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize, serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Review {
+            project: String,
+            created_project: bool,
+            new_keys: Vec<String>,
+            overwritten_keys: Vec<String>,
+            #[serde(skip_serializing)]
+            digest: String,
+        }
+
+        if !file.is_absolute() {
+            return Err(Fail::usage("Specify an absolute file path"));
+        }
+        let contents = vaultos_core::env::read_import(file)?;
+        let result = self.with_admin(self.admin_owner()?, None, |send| {
+            let preview = send(Admin::ImportEnv {
+                project: project.clone(),
+                contents: contents.clone(),
+                expect: None,
+            })?;
+            if dry_run {
+                return Ok(preview);
+            }
+            if self.password_stdin && overwrite.is_empty() && expect.is_none() {
+                emit(&preview)?;
+                return Err(Fail::usage(
+                    "Nothing imported. With --password-stdin, use --expect DIGEST from a dry run or --overwrite KEY,... for the exact replacements.",
+                ));
+            }
+            let review: Review = serde_json::from_value(preview)
+                .map_err(|_| Fail::new("Invalid import review from the owner"))?;
+            if expect.is_some_and(|digest| digest != review.digest) {
+                return Err(Fail::new(
+                    "The file or target differs from --expect. Review the import again.",
+                ));
+            }
+            if !overwrite.is_empty() {
+                let mut actual = review.overwritten_keys.clone();
+                actual.sort_unstable();
+                overwrite.sort_unstable();
+                if overwrite != actual {
+                    return Err(Fail::new(
+                        "Nothing imported. --overwrite must match overwrittenKeys exactly. Check with --dry-run.",
+                    ));
+                }
+            }
+            self.confirm_review(&review, "Import these keys?")?;
+            // Never reopen the path after review. The owner rechecks this
+            // snapshot against the current project under its store lock.
+            send(Admin::ImportEnv {
+                project,
+                contents,
+                expect: Some(review.digest),
+            })
+        })?;
+        emit(&result)
     }
 
     fn set_item(&self, item: SetItem, edit: bool) -> Result<()> {
@@ -840,8 +1009,6 @@ impl Ctx {
         };
         let secret_key = self.secret_key(&store)?;
         store.unlock(&password, secret_key.as_ref())?;
-        // A human unlock: what has been in the Trash for 30 days goes, as in the app.
-        let _ = store.purge_expired_trash(vaultos_core::model::HUMAN);
         Ok(Open {
             store,
             password,
@@ -1282,7 +1449,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
     let mut open = if matches!(cmd, SyncCommand::Pair(_)) && ctx.password_stdin {
         // Leave any subsequent interactive answers for the pairing prompts.
         let password = pair::password_line()?;
-        ctx.unlock_owned(ctx.store()?, ctx.own()?, Some(password))?
+        ctx.open_with_password(Some(password))?
     } else {
         ctx.open()?
     };
@@ -1442,34 +1609,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Add(item) => ctx.set_item(item, false),
         Command::Edit(item) => ctx.set_item(item, true),
         Command::Remove { project, key } => ctx.admin(Admin::Remove { project, key }),
-        Command::Import { project, file } => {
-            if !file.is_absolute() {
-                return Err(Fail::usage("Specify an absolute file path"));
-            }
-            let mut open = ctx.open()?;
-            let pairs = vaultos_core::env::read_env_file(&file)?;
-            let (created, keys) = open.store.batch(|s| {
-                let created = s.find_project(&project)?.is_none();
-                if created {
-                    s.create_project(&project, HUMAN)?;
-                }
-                let mut keys = Vec::new();
-                for (key, value) in &pairs {
-                    let fields = Fields {
-                        key: key.clone(),
-                        value: Some(SecretString::new(value.as_str())),
-                        ..Default::default()
-                    };
-                    s.set_item(&project, &fields, HUMAN)?;
-                    keys.push(key.clone());
-                }
-                Ok((created, keys))
-            })?;
-            let _ = open
-                .store
-                .audit("import", &format!("{project}: {} keys", keys.len()), HUMAN);
-            emit(&json!({ "project": project, "keys": keys, "createdProject": created }))
-        }
+        Command::Import {
+            project,
+            file,
+            dry_run,
+            overwrite,
+            expect,
+        } => ctx.import_env(project, &file, dry_run, overwrite, expect),
         Command::Inject {
             project,
             file,
@@ -1586,6 +1732,10 @@ fn run(cli: Cli) -> Result<()> {
             say(generate(&recipe)?.value.expose())
         }
         Command::Agents(c) => agents(&ctx, c),
+        Command::Connect(c) => connect::run(&ctx, c),
+        Command::Requests => ctx.admin(Admin::AccessRequests),
+        Command::Approve { ids, all } => connect::decide(&ctx, ids, all, true),
+        Command::Deny { ids } => connect::decide(&ctx, ids, false, false),
         Command::Pending(c) => pending(&ctx, c),
         Command::Approver(c) => approver(&ctx, c),
         Command::SecretKey(c) => secret_key(&ctx, c),

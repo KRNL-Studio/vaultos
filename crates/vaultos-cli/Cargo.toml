@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive"] }
 rpassword = "7"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
+# Preserve unrelated Codex settings and comments when registering VaultOS.
+toml_edit = "0.25"
 vaultos-client = { path = "../vaultos-client" }
 vaultos-core = { path = "../vaultos-core" }
 vaultos-sync = { path = "../vaultos-sync" }
@@ -26,6 +28,8 @@ nix = { version = "0.32", features = ["signal"] }
 
 [dev-dependencies]
 age = { version = "0.11", default-features = false }
+# Exercise /dev/tty with a disposable controlling terminal on macOS and Linux.
+libc = "0.2"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 vaultos-daemon = { path = "../vaultos-daemon" }

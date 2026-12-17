@@ -5828,6 +5828,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 
@@ -6120,12 +6121,14 @@ version = "0.3.0-preview.5"
 dependencies = [
  "age",
  "clap",
+ "libc",
  "nix",
  "rpassword",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml_edit 0.25.19+spec-1.1.0",
  "vaultos-client",
  "vaultos-core",
  "vaultos-daemon",

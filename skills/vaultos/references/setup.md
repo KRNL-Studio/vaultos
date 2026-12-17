@@ -118,7 +118,8 @@ vaultos init
 vaultos start
 vaultos unlock
 vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
+vaultos connect codex --project "Example App"
+vaultos approve --all   # after checking the displayed agents and projects
 ```
 
 `vaultos add` creates the project and asks for the value at a hidden prompt (or
@@ -150,7 +151,62 @@ Never enable unattended unlock or its plaintext
 hosting provider can unlock an unattended vault. Keep only agent-project
 secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
 
-## Enroll and configure
+## Connect Claude Code or Codex
+
+Have the human unlock VaultOS and create a project. Use the `vaultos` binary
+next to `vaultos-mcp` and `vaultos-agent`. The human runs one command under
+the account that runs the coding tool, entering the master password locally.
+Choose the line for that tool. Supply `--secret-key-file PATH` if required.
+
+```sh
+vaultos connect claude --project "Example App"
+vaultos connect codex --project "Example App" --project Staging
+```
+
+- Repeat `--project` for each existing name or ID. Omit it to configure the
+  tool without project access. `--name NAME` changes the default agent name
+  (`claude` or `codex`). The tool has one user-level `vaultos` entry.
+- Add `--dry-run` for a preview of assignments, backup paths and requests.
+  No config, credential or grant changes during the preview. A real run
+  backs up each existing config it edits as a private `.vaultos.bak` sibling
+  with a numeric suffix if needed. Backups may contain other credentials.
+- VaultOS saves `<data dir>/agents/NAME.token` privately (0600). Repeating
+  setup reuses it, keeps existing grants and avoids duplicate requests.
+  If a token is missing, revoked or mismatched, have the human review and
+  explicitly reissue it or pick another name. Never copy tokens between agents.
+- The desktop shows **Agent access requests** under **Projects** and
+  **Settings → Agents**. The human selects the intended rows and approves
+  enrollment and projects together. A new desktop token stays inactive until
+  approval. With an unlocked headless owner or offline CLI, the password
+  authorizes enrollment. The human reviews `vaultos requests` and uses
+  `vaultos approve ID1 ID2` or `vaultos approve --all`. `vaultos deny ID`
+  declines a request. Review the displayed requests and confirm on `/dev/tty`.
+  With `--password-stdin`, the CLI requires explicit IDs and prints the
+  selection to stderr before applying it. `--all` is interactive only.
+  An agent must never approve its own access.
+- New agents start with `read,inject` and no folders. For persistent file
+  injection, the human also approves the intended folder in **Settings → Agents**
+  or with `vaultos agents grant NAME --roots /absolute/project`. This replaces
+  the folder list. Leave reveal and wildcard permissions off.
+
+Claude Code uses `~/.claude.json` (`mcpServers.vaultos`) and
+`~/.claude/settings.json` (`env`), or both files inside `CLAUDE_CONFIG_DIR`.
+Codex uses `config.toml` under `CODEX_HOME` or `~/.codex`
+(`[mcp_servers.vaultos]` and `[shell_environment_policy.set]`).
+VaultOS preserves symlinks to user-owned config files and folders. The
+resolved file and its folder must have no group or other write access.
+Backups go beside the resolved file. The limit is 64 MiB for `.claude.json`
+and 8 MiB for each other config file.
+The tool receives absolute `VAULTOS_DATA_DIR` and `VAULTOS_AGENT_TOKEN_FILE`
+paths. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. Restart the tool
+and [verify the connection](#verify-connection). The owner must be unlocked.
+
+To populate a project from a file, have the human run
+`vaultos import PROJECT /absolute/project/.env` and confirm the new and
+overwritten names on the terminal. See [human imports](operations.md#human-imports)
+for the dry-run digest and noninteractive options.
+
+## Manual setup for other clients
 
 1. Have the human open and unlock the app, create a test project and disposable
    key, then use **Settings → Agents** to enroll this client. Start with `read`
@@ -224,7 +280,7 @@ Reconnect/restart this client's MCP server, discover its tools, then:
    does not prove agent authentication.
 2. Call `list_projects`, then `list_secrets` for the intended project. Empty lists
    can mean missing grants. Never infer access to another project.
-3. For an authorized smoke test, inject a disposable, human-approved key to a new
+3. Only with an approved folder and an authorized smoke test, inject a disposable, human-approved key to a new
    file inside the approved folder. Example tool arguments (replace placeholders):
 
 ```json

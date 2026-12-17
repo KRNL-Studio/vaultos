@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
-use vaultos_core::agents::{Wildcards, ALL_SCOPES};
+use vaultos_core::agents::{AccessReview, Wildcards, ALL_SCOPES};
 use vaultos_core::model::HUMAN;
 use vaultos_core::validate::FieldInput;
 use vaultos_core::{Error, Fields, SecretKey, SecretString, Store};
@@ -133,6 +133,9 @@ fn changes(channel: &str) -> bool {
             | "agents"
             | "allScopes"
             | "pending"
+            | "accessRequests"
+            | "previewEnv"
+            | "cancelEnv"
             | "history"
             | "chooseFolder"
             | "syncStatus"
@@ -581,6 +584,8 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "scanFolder" => items::scan_folder(app, handle).await,
         "saveLeakIndex" => items::save_leak_index(app).await,
         "importFile" => items::import_file(app, handle, a.str(0, "project")?).await,
+        "previewEnv" => items::preview_env(app, handle, a.str(0, "project")?).await,
+        "importEnv" | "cancelEnv" => items::finish_env(app, a.str(0, "import")?, channel == "importEnv").await,
         "getDesktopPrefs" => Ok(prefs_state(app)),
         "checkUpdate" => update::check(handle).await,
         "installUpdate" => {
@@ -625,6 +630,24 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "agents" => store(app, |s| s.list_agents())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "accessRequests" => store(app, |s| s.access_requests())
+            .await
+            .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "decideAccess" => {
+            let reviews: Vec<AccessReview> = serde_json::from_value(a.get(0).clone())
+                .map_err(|_| "Invalid access requests")?;
+            let approve = a.get(1).as_bool().ok_or("Invalid access decision")?;
+            let generation = app.generation();
+            app.gate("decide agent access requests").await?;
+            let me = app.clone();
+            store(app, move |s| {
+                if !me.human_unlocked() || me.generation() != generation {
+                    return Err(Error::Locked);
+                }
+                s.decide_access(&reviews, approve, "desktop")
+            }).await?;
+            Ok(json!({ "ok": true }))
+        }
         "enrolAgent" => {
             app.gate("enrol an agent").await?;
             let name = a.str(0, "agent name")?;
@@ -671,7 +694,14 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             app.gate("delegate a key to an agent").await?;
             let (p, k, agent) = (a.str(0, "project")?, a.str(1, "key")?, a.str(2, "agent")?);
             let on = a.bool(3);
-            let editors = store(app, move |s| s.delegate(&p, &k, &agent, on)).await?;
+            let editors = store(app, move |s| {
+                if on && !s.list_agents()?.iter().any(|a| {
+                    a.reference == agent && !a.revoked && !a.awaiting_enrollment
+                }) {
+                    return Err(Error::Forbidden("Choose an active agent".into()));
+                }
+                s.delegate(&p, &k, &agent, on)
+            }).await?;
             Ok(json!(editors))
         }
         "adopt" => {
@@ -686,25 +716,22 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             Ok(json!(store(app, move |s| s.approve_inject(&p, &k, on)).await?))
         }
         "approveInjectAll" => {
-            let items: Vec<(String, String)> = a
-                .get(0)
-                .as_array()
-                .filter(|v| v.len() <= 5000)
-                .and_then(|v| {
-                    v.iter()
-                        .map(|i| Some((i["project"].as_str()?.to_owned(), i["key"].as_str()?.to_owned())))
-                        .collect()
-                })
-                .ok_or("Invalid approval list")?;
+            let items: Vec<vaultos_core::store::Pending> = serde_json::from_value(a.get(0).clone())
+                .map_err(|_| "Invalid approval list")?;
+            if items.is_empty() || items.len() > 5000 {
+                return Err("Invalid approval list".into());
+            }
+            let generation = app.generation();
             app.gate("approve keys for .env").await?;
-            // One confirmation and one save: every listed key is approved, or none is.
+            let me = app.clone();
             let done = store(app, move |s| {
-                s.batch(|s| {
-                    items
-                        .iter()
-                        .map(|(p, k)| s.approve_inject(p, k, true))
-                        .collect::<Result<Vec<bool>, Error>>()
-                })
+                if !me.human_unlocked() || me.generation() != generation {
+                    return Err(Error::Locked);
+                }
+                if items != s.pending_approvals()? {
+                    return Err(Error::Conflict("Pending keys changed. Review them again.".into()));
+                }
+                s.approve_all_pending("desktop", None)
             })
             .await?;
             Ok(json!(done))

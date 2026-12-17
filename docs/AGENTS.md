@@ -2,7 +2,82 @@
 
 For an agent-readable installation and management playbook, start at
 [the portable VaultOS skill](../skills/vaultos/SKILL.md). Copy its whole folder
-when installing it in a skill-aware client; this page is the shorter manual setup guide.
+when installing it in a skill-aware client.
+
+## Connect Claude Code or Codex
+
+Open and unlock VaultOS and create a project. As the human, run the command
+for your tool from your usual account. Use the full path to `vaultos` if needed.
+On macOS the default is `/Applications/VaultOS.app/Contents/Helpers/vaultos`.
+
+```sh
+vaultos connect claude --project "Example App"
+vaultos connect codex --project "Example App" --project Staging
+```
+
+1. Supply the master password at the hidden prompt and `--secret-key-file PATH` if required. Each `--project` names an existing project or its ID. Omit it to set up the client without requesting project access. `--name NAME` chooses a plain agent name in place of `claude` or `codex`.
+2. In **Projects** or **Settings → Agents**, review **Agent access requests**. Check each agent's projects, scopes, folders and permitted commands. Select one or several rows and choose **Approve** or **Deny**. When the desktop owns the vault, a new token stays inactive until you approve enrollment and the projects together in the desktop. Denying that enrollment revokes the unused credential.
+3. Restart the tool. Ask it to call `whoami` and `list_projects` via MCP. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. New agents have `read` and `inject`. No folder is included. For a persistent `.env`, grant a specific folder in **Settings → Agents** or use `vaultos agents grant NAME --roots /absolute/project`.
+
+With `vaultosd`, the background service or no running owner, your password
+authorizes enrollment. Projects still await a human decision. Start and unlock
+an owner before using the client. Review requests with the human CLI.
+
+```sh
+vaultos requests
+vaultos approve ID1 ID2     # choose IDs from the listing
+vaultos approve --all       # alternatively, review the entire pending list
+vaultos deny ID1 ID2        # decline selected requests
+```
+
+The CLI shows the selected requests before applying a decision. Review the
+grants and confirm on the controlling terminal (`/dev/tty`). Press Enter to
+cancel. With `--password-stdin`, pass the exact request IDs. The CLI prints
+those requests to stderr and applies the decision without another prompt.
+`approve --all` requires interactive confirmation and rejects `--password-stdin`.
+Approval adds projects to existing grants and leaves other permissions alone.
+Requests that arrive after review stay pending. A changed selection needs a
+fresh review. Granting a requested project with `--add-project` removes it
+from the request. Removing that grant later does not reopen the request.
+Use `vaultos requests` to see the remaining projects and their new request ID.
+`vaultos pending` handles a separate decision about injecting agent-created keys.
+
+### Preview, reuse and backups
+
+Add `--dry-run` to `connect` to see exact configuration assignments and backup
+paths, the token path, any projects already granted and the proposed request.
+The preview authenticates to the vault and leaves it and the tool files unchanged.
+Reconnecting with the same name reuses its private `<data directory>/agents/NAME.token`
+(0600). Missing, mismatched and revoked credentials require explicit recovery
+or a different name. A repeated project adds no second request. New projects
+join that credential's pending request under a new ID.
+
+The tool gets a user-level server called `vaultos` and shell settings for the same
+identity. Changing `--name` points that tool's entry at the chosen agent.
+
+| Tool | MCP configuration | Shell configuration |
+| --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | `~/.claude.json` → `mcpServers.vaultos` | [`~/.claude/settings.json`](https://code.claude.com/docs/en/settings) → `env` |
+| [Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` → `[mcp_servers.vaultos]` | [Same file](https://developers.openai.com/codex/config-reference/) → `[shell_environment_policy.set]` |
+
+`CLAUDE_CONFIG_DIR` places both Claude files in that directory. `CODEX_HOME`
+overrides `~/.codex`. Both clients get absolute `VAULTOS_DATA_DIR` and
+`VAULTOS_AGENT_TOKEN_FILE` paths. The shell also gets `VAULTOS_AGENT_CLI`,
+the path to `vaultos-agent`. Keep `vaultos-mcp` and `vaultos-agent` next to
+`vaultos`. The tool settings contain paths only.
+
+If a dotfile manager links a config file or folder, VaultOS leaves the link in
+place and atomically updates the resolved file. You must own the target file
+and its folder, and neither may be writable by the group or other users.
+Dangling links and hard-linked files are refused. The limit is 64 MiB for
+`.claude.json` and 8 MiB each for `settings.json` and `config.toml`.
+Before replacing an existing config, VaultOS makes a private copy beside the
+resolved file. It appends `.vaultos.bak` to the filename, then `.vaultos.bak.1`
+and so on. Treat backups as sensitive because
+the original settings may contain other credentials. Unchanged files are left
+alone. Resolve conflicting server entries or inline token overrides before retrying.
+
+## Manual setup for other clients
 
 The process that owns the unlocked vault serves agents on a private Unix socket: the VaultOS app while it is unlocked, the optional [background service](#background-access) after the window closes, or `vaultosd` run from a terminal. Agents reach it through two programs that ship with the app:
 
@@ -188,7 +263,7 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 `vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
 
-The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, bulk imports, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
+The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
 
 ```sh
 vaultos projects
@@ -201,6 +276,9 @@ vaultos show Staging API_KEY                        # metadata only
 vaultos edit Staging API_KEY                        # requires an existing key
 vaultos remove Staging API_KEY                      # move to Trash
 vaultos project delete Staging --yes                # delete the project and its items
+vaultos connect claude --project "Example App" --dry-run
+vaultos requests
+vaultos approve ID1 ID2                              # or --all
 vaultos agents list
 vaultos agents enroll NAME --token-file /absolute/private/NAME.token --scopes read,inject --projects "Example App" --roots /absolute/project
 vaultos agents grant NAME --add-project Web --add-project API
@@ -217,6 +295,7 @@ vaultos secret-key set --new-secret-key-file /absolute/private/vault.secret-key 
 vaultos secret-key kit /absolute/private/emergency-kit.pdf   # the Emergency Kit: a printable PDF with the Secret Key
 vaultos backup /absolute/new/dated-backup-directory
 vaultos inject PROJECT /absolute/project/.env --keys A,B   # replaces the file
+vaultos import PROJECT /absolute/project/.env --dry-run
 vaultos import-items PROJECT /absolute/export.1pux   # or a Bitwarden .json or a .csv export
 vaultos otp PROJECT KEY                              # prints the item's current one-time code
 vaultos generate                                     # or --words 5, --pin --length 6, --no-symbols
@@ -255,6 +334,41 @@ If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
 An agent token cannot initiate a round or change sync settings.
 
+### Import a .env file
+
+In a desktop project, choose **Import .env…**, select the file and review
+**New keys** and **Will overwrite**. Cancel to discard the preview. Confirmation
+uses the reviewed file contents and checks for changes to those keys.
+
+For a terminal import, run one command with the absolute path to a regular
+UTF-8 file of at most 1 MiB.
+
+```sh
+vaultos import "Example App" /absolute/project/.env
+```
+
+Check the project, `newKeys` and `overwrittenKeys` on the terminal. Press Enter
+to cancel or type `y` to import. The CLI reads the file once and shows only
+names. Confirmation saves that same snapshot in one batch, creating the project
+if needed. If the project or a reviewed item changes during confirmation,
+review the import again. This works offline and with an unlocked owner.
+
+For automation, first run a preview and review the names. Pass the returned
+`digest` as `DIGEST` below. Supply the password on stdin for the second command.
+
+```sh
+vaultos import "Example App" /absolute/project/.env --dry-run
+vaultos --password-stdin import "Example App" /absolute/project/.env --expect DIGEST
+```
+
+With `--password-stdin`, saving requires either `--expect DIGEST` or an exact
+list of replacements such as `--overwrite API_KEY,DATABASE_URL`. Use
+`--expect` to bind the import to the reviewed file bytes and vault target,
+including for a file with only new keys. The list form checks only which
+existing keys will be replaced. It also imports any new keys in that file.
+Use it only with trusted input. Both forms print the key names to stderr
+before saving. Values stay out of the review and result.
+
 ### Without the desktop
 
 On Linux, the [server package](LINUX-SERVER.md) installs
@@ -275,7 +389,8 @@ vaultos init                                  # add --new-secret-key-file /absol
 vaultos start
 vaultos unlock
 vaultos add "Example App" EXAMPLE_API_KEY      # creates the project; asks for the value at a hidden prompt
-vaultos agents enroll NAME --token-file /absolute/private/NAME.token --projects "Example App" --roots /absolute/project
+vaultos connect codex --project "Example App"
+vaultos approve --all                         # check the displayed projects and agents
 ```
 
 `vaultos add` and `vaultos edit` read the value from a hidden prompt, from stdin when it is piped, or, with `--password-stdin`, from the lines after the password. Both refuse a value passed as an argument. `vaultos import PROJECT /absolute/file.env` stores every `KEY=VALUE` in an env file. `add` and `import` create the project if it does not exist, and keys a human adds need no approval before injection.

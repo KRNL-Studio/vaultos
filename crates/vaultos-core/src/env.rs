@@ -4,6 +4,7 @@
 
 use crate::error::{Error, Result};
 use crate::fs_safe::{atomic_write, read_regular, regular_file};
+use crate::{Fields, SecretString, Store};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -113,6 +114,116 @@ pub fn parse(src: &str) -> Result<Vec<(String, Zeroizing<String>)>> {
 pub fn read_env_file(path: &Path) -> Result<Vec<(String, Zeroizing<String>)>> {
     let bytes = Zeroizing::new(read_regular(path, MAX_ENV_BYTES)?);
     parse(&String::from_utf8_lossy(&bytes))
+}
+
+/// Read once in the human client. An owner serving a CLI request never opens
+/// a caller-specified path or sends the contents back in a reply.
+pub fn read_import(path: &Path) -> Result<SecretString> {
+    if !path.is_absolute() {
+        return Err(Error::invalid("Specify an absolute file path"));
+    }
+    let bytes = Zeroizing::new(read_regular(path, MAX_ENV_BYTES)?);
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::invalid("The env file is not UTF-8 text"))?;
+    Ok(SecretString::new(text))
+}
+
+/// Both human clients review this snapshot before committing. Item ids and
+/// revisions detect replacements and stay in the owner.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportPreview {
+    pub project: String,
+    pub created_project: bool,
+    pub keys: Vec<String>,
+    pub new_keys: Vec<String>,
+    pub overwritten_keys: Vec<String>,
+    #[serde(skip)]
+    pub(crate) project_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) versions: Vec<(String, u64)>,
+}
+
+#[derive(Debug)]
+pub struct EnvImport(Vec<Fields>);
+
+impl EnvImport {
+    pub fn parse(contents: &SecretString) -> Result<Self> {
+        if contents.len() as u64 > MAX_ENV_BYTES {
+            return Err(Error::invalid("Env files must be at most 1 MiB"));
+        }
+        let mut fields = Vec::new();
+        for (key, value) in parse(contents.expose())? {
+            let item = Fields {
+                key,
+                value: Some(SecretString::new(value.as_str())),
+                ..Default::default()
+            };
+            crate::validate::fields(&item)?;
+            fields.push(item);
+        }
+        if fields.is_empty() {
+            return Err(Error::invalid("No KEY=VALUE entries found in the env file"));
+        }
+        Ok(Self(fields))
+    }
+
+    pub fn preview(&self, store: &Store, project: &str) -> Result<ImportPreview> {
+        crate::validate::text(project, "project name", 256, false)?;
+        let found = store.find_project(project.trim())?;
+        let mut preview = ImportPreview {
+            project: found
+                .as_ref()
+                .map_or_else(|| project.trim().to_owned(), |p| p.1.clone()),
+            created_project: found.is_none(),
+            project_id: found.map(|p| p.0),
+            keys: Vec::new(),
+            new_keys: Vec::new(),
+            overwritten_keys: Vec::new(),
+            versions: Vec::new(),
+        };
+        for field in &self.0 {
+            preview.keys.push(field.key.clone());
+            if let Some(id) = &preview.project_id {
+                if let Some(existing) = store.find_item(id, &field.key)? {
+                    // set_item also accepts ids. Never silently overwrite a different key.
+                    if existing.key != field.key {
+                        return Err(Error::invalid("An env key conflicts with an item id"));
+                    }
+                    preview.versions.push((existing.id, existing.rev));
+                    preview.overwritten_keys.push(field.key.clone());
+                    continue;
+                }
+            }
+            preview.new_keys.push(field.key.clone());
+        }
+        Ok(preview)
+    }
+
+    /// The owner holds its store lock while rechecking the reviewed keys,
+    /// writing the audit entry and saving the whole import once.
+    pub fn apply(&self, store: &mut Store, reviewed: &ImportPreview) -> Result<()> {
+        use crate::model::HUMAN;
+        if self.preview(store, &reviewed.project)? != *reviewed {
+            return Err(Error::Conflict(
+                "The project changed. Review the import again.".into(),
+            ));
+        }
+        store.batch(|s| {
+            let id = match &reviewed.project_id {
+                Some(id) => id.clone(),
+                None => s.create_project(&reviewed.project, HUMAN)?.0,
+            };
+            for fields in &self.0 {
+                s.set_item(&id, fields, HUMAN)?;
+            }
+            s.audit(
+                "import",
+                &format!("{}: {} keys", reviewed.project, self.0.len()),
+                HUMAN,
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

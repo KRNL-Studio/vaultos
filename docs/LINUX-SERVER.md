@@ -77,19 +77,29 @@ if the start limit was reached.
 up after logout. Host policy may require administrator approval. Neither option
 remembers a password.
 
-Once the service is unlocked, the human can add a test key and enroll an
-agent. Each command asks for the master password and any required Secret Key.
-The prompts hide the password and test value. Enrollment saves a private token.
-Use explicit project grants. Add a folder grant for project files or
-for commands the owner will run in that folder.
+Once the service is unlocked, the human can add a test key and connect Codex
+or Claude Code. Each command asks for the master password and any required
+Secret Key. The prompts hide the password and test value. Run `connect`
+under the account that runs the coding tool.
 
 ```sh
 vaultos add "Example App" EXAMPLE_API_KEY
-vaultos agents enroll worker --projects "Example App" --scopes read,inject
+vaultos connect codex --project "Example App"   # or connect claude
+vaultos requests
+vaultos approve --all                           # review the agents and projects
 ```
 
-Use `vaultos agents grant worker --add-project "Example App"` to extend an
-existing list. Repeat `--add-project` or `--remove-project` for more changes.
+`connect` configures MCP and the shell client with a private token file. Use
+`--dry-run` to preview the edits. For a subset of agents, use `vaultos approve ID1 ID2`.
+`approve --all` needs a terminal. With `--password-stdin`, give explicit IDs.
+
+Use explicit project grants. Add a separate folder grant for project files
+or for commands the owner will run in that folder. You can change these grants
+while the service runs.
+
+To grant another existing project, run
+`vaultos agents grant codex --add-project "Another App"`.
+Repeat `--add-project` or `--remove-project` for more changes.
 `--projects` replaces the whole list. Each change prints the resulting projects
 and takes effect on the agent's next request. Verify the owner and agent without
 printing a value. This example accepts sync being off on a new server.
@@ -97,14 +107,22 @@ printing a value. This example accepts sync being off on a new server.
 ```sh
 vaultos status --json
 vaultos status --check || test "$?" -eq 5
-export VAULTOS_AGENT=worker
+export VAULTOS_AGENT=codex
 vaultos-agent whoami
 vaultos-agent exec "Example App" --keys EXAMPLE_API_KEY -- sh -c 'test -n "$EXAMPLE_API_KEY"'
 ```
 
-For MCP, configure the absolute path to `~/.local/bin/vaultos-mcp` and set
-`VAULTOS_AGENT=worker` in its environment. Follow [agent setup](AGENTS.md)
-for custom tokens, grants and the optional temporary file used by `exec --file`.
+Restart the coding tool after connection. For a client you configure manually,
+run `vaultos agents enroll worker --projects "Example App" --scopes read,inject`.
+Use the absolute path to `~/.local/bin/vaultos-mcp` and set
+`VAULTOS_AGENT=worker` in that client's environment.
+
+To import an existing env file while the owner runs,
+use `vaultos import "Example App" /absolute/project/.env`
+and confirm the displayed key names on the terminal. For
+[noninteractive imports](AGENTS.md#import-a-env-file), pass the digest from
+a reviewed dry run or list the exact replacements. Follow
+[agent setup](AGENTS.md) for other clients, grants and `exec --file`.
 
 For [supervised builds and deploys](AGENTS.md#supervised-jobs), the human
 must also grant `run`, approve a folder and allow the command. Jobs survive the

@@ -49,6 +49,11 @@ enroll agents, change grants, approve pending records and revoke access in the
 desktop or through the human CLI. Delegation, adoption, settings and history
 undo remain human operations. MCP tools cannot self-approve access.
 
+For Claude Code or Codex, follow [the connect workflow](setup.md#connect-claude-code-or-codex).
+The human can repeat `vaultos connect TOOL --project P` to request more projects.
+Check `whoami` again after approval. These permanent requests are separate
+from temporary `request_access` grants and pending keys.
+
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
 Import creates its project only with `createProject: true` and only when no project of that name exists; an existing unapproved project stays refused. Inspect its `keys` and `refused` results;
@@ -261,7 +266,8 @@ rotate automatically. The human uses the CLI's hidden local password prompt;
 do not put real passwords into chat, tool arguments, or shell pipelines.
 
 With an unlocked headless owner, the human can use `projects`, `project`,
-`keys`, `show`, `add`, `edit`, `remove`, `agents` and `pending` without stopping service.
+`keys`, `show`, `add`, `edit`, `remove`, `import`, `agents`, `connect`, `requests`,
+`approve`, `deny`, `pending` and `job` without stopping service.
 Each command requires the master password and any Secret Key, which only the
 human supplies. Never use these commands to grant your own access or approve
 your own records. Configuring the approval relay with `approver` and rotating
@@ -273,6 +279,18 @@ while replacing the files, so an interrupted command may have completed.
 If interrupted, have the human verify the current password and follow the
 [server recovery steps](../../../docs/LINUX-SERVER.md#lock-rotate-or-remove)
 before restarting.
+
+### Human imports
+
+Use **Import .env…** in the desktop project or have the human run
+`vaultos import PROJECT /absolute/project/.env`. The human reviews `newKeys`
+and `overwrittenKeys` on the terminal and confirms that same snapshot.
+With `--password-stdin`, saving requires `--expect DIGEST` from a reviewed
+`--dry-run` or an exact replacement list such as `--overwrite API_KEY,DB_URL`.
+Prefer the digest, which also checks new keys, file contents and the vault
+target. The list form imports any new keys present at the time of the run.
+The file must be regular UTF-8 text up to 1 MiB. Never display the contents.
+Agent `import_env` still requires the appropriate scope, project and folder.
 
 The CLI uses human authority and is not a substitute for denied MCP operations.
 Human `vaultos inject PROJECT FILE [--keys A,B]` replaces the destination.

@@ -36,7 +36,13 @@ The app is a small native program (Rust, with the system's own web view for its 
 
 ### First five minutes
 
-Create an **Example App** project and add a disposable credential. In **Settings → Agents**, enroll your coding tool with `read` and `inject`, select that project, and approve its project folder. Save the one-time token in a private file and follow [MCP setup](docs/AGENTS.md). Ask the agent to inject the chosen key into that folder's `.env`; check the application works without asking it to print the file.
+Create **Example App** and add a disposable credential, or choose **Import .env…** in the project to review new and existing keys. With VaultOS unlocked, run one command from the folder containing the VaultOS tools (on macOS, `/Applications/VaultOS.app/Contents/Helpers`).
+
+```sh
+./vaultos connect claude --project "Example App"   # use codex for Codex
+```
+
+In **Projects → Agent access requests**, check the agent and project, select the request and choose **Approve 1**. Restart the coding tool and ask it to call `whoami` and `list_projects`. VaultOS configured MCP and the agent CLI and saved the token privately. New agents get `read` and `inject`. To write a file, also approve a folder in **Settings → Agents**. See [agent setup](docs/AGENTS.md) for a preview, more projects and headless approval.
 
 Use **Lock** when finished. While the desktop is running, Lock, system sleep, screen lock, or 15 minutes without a privileged desktop action stop the local API and clear the decrypted application state. Closing the window locks the vault the same way. On macOS VaultOS then stays in the menu bar, locked, until you reopen it, unlock Quick Access, or choose **Quit VaultOS**; turn the menu bar item off in **Settings** to quit when the window closes. Optional opt-in settings change this posture: background access with the always-on service ([background access](docs/AGENTS.md#background-access)) keeps agents served after the window closes, until a Lock, screen lock, sleep or idle lock blocks it; a soft lock policy keeps agents served while the Mac is locked; autosync keeps [Git sync](docs/SYNC.md) running in the background, and on Macs with Touch ID **Settings → Touch ID** can unlock the window and confirm reveals, exports, approvals and agent changes with a fingerprint, falling back to the master password. Read [SECURITY.md](SECURITY.md) before enabling them.
 
@@ -50,12 +56,18 @@ Once you run `vaultos start` and `vaultos unlock`, you can add keys and change g
 
 ```sh
 vaultos projects
+vaultos import "Example App" /absolute/project/.env   # confirm the key names on the terminal
 vaultos add "Example App" API_KEY       # enter the value at the hidden prompt
 vaultos keys "Example App"              # metadata only
-vaultos agents grant NAME --add-project "Example App"
+vaultos connect codex --project "Example App"
+vaultos requests
+vaultos approve --all                   # review the agents and projects first
+vaultos agents grant codex --add-project "Another App"   # choose an existing project
 ```
 
-Repeat `--add-project` or `--remove-project` to edit individual grants. `--projects` replaces the entire list. Each change prints the resulting projects. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for enrollment, editing and removing keys, project management and pending approvals.
+`connect` requests additional projects and keeps existing grants. To edit an existing grant, repeat `--add-project` or `--remove-project` for individual projects. `--projects` replaces the entire list. Each change prints the resulting projects.
+
+`import` reads the file once and asks you to confirm the new and overwritten keys. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for noninteractive imports, key management and approvals.
 
 ### Secrets for programs and SSH
 
