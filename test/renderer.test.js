@@ -258,6 +258,43 @@ test("a remote alert opens only its new ID, even across a concurrent list refres
     assert.deepEqual(actions, [["decideRemote", newer.id, "once"]]);
 });
 
+test("a new popup defers an older review but never swaps an active password or Touch ID decision", async () => {
+    for (const confirming of [false, true]) {
+        const { context, actions } = remotePage();
+        const older = remoteRequest();
+        const newer = remoteRequest(false);
+        newer.id = "d".repeat(64);
+        context.window.vault.remoteApprovals = async () => [older, newer];
+        let shown;
+        context.openModal = modal => {
+            shown = modal;
+            return () => { shown = undefined; };
+        };
+        context.document.querySelector = selector => selector === ".modal" ? shown : null;
+        await context.refreshRemoteApprovals(older.id);
+        const original = shown;
+        const previous = original.querySelector(".remote-actions").children[0];
+        let finish;
+        context.human = (...args) => {
+            actions.push(args);
+            return new Promise(resolve => { finish = resolve; });
+        };
+        const pending = confirming ? previous.onclick() : undefined;
+        await context.refreshRemoteApprovals(newer.id);
+        if (confirming) {
+            assert.equal(shown, original);
+            finish();
+            await pending;
+            assert.deepEqual(actions, [["decideRemote", older.id, "once"]]);
+        } else {
+            assert.notEqual(shown, original);
+            assert.equal(shown.querySelector(".card-title").textContent, "Edit a key");
+            await previous.onclick();
+            assert.deepEqual(actions, []);
+        }
+    }
+});
+
 test("remote approvals stay blocked until the end while risky scopes and all projects stay in the summary", async () => {
     const { context, actions } = remotePage();
     const open = context.openModal;

@@ -173,7 +173,13 @@ function reviewRemote(request, more = 0) {
             announce("This request is no longer waiting.");
         }
     }
-    activeRemoteReview = { id: request.id, withdraw };
+    activeRemoteReview = {
+        id: request.id, withdraw, modal,
+        defer() {
+            // Never swap the operation under an active proof of presence.
+            if (!deciding) close();
+        }
+    };
     async function decide(choice) {
         if (deciding || closed) return;
         if (withdrawn || Date.now() >= request.expiresAt * 1000) return withdraw();
@@ -246,9 +252,12 @@ async function refreshRemoteApprovals(popup, target = document.querySelector(".r
             activeRemoteReview.withdraw();
         }
         if (target) renderRemoteApprovals(target, requests);
-        if (requested && !document.querySelector(".modal") &&
-            !document.activeElement?.matches("input, textarea, [contenteditable]")) {
-            reviewRemote(requested, requests.length - 1);
+        if (requested && !document.activeElement?.matches("input, textarea, [contenteditable]")) {
+            if (activeRemoteReview && activeRemoteReview.id !== requested.id &&
+                document.querySelector(".modal") === activeRemoteReview.modal) {
+                activeRemoteReview.defer();
+            }
+            if (!document.querySelector(".modal")) reviewRemote(requested, requests.length - 1);
         }
     } catch (e) {
         if (version !== remoteRevision) return;
