@@ -28,8 +28,42 @@ impl Store {
         keys: impl Iterator<Item = &'a str>,
         outcome: Outcome,
     ) -> Result<()> {
+        if action == "import" {
+            // Keep the original total, even when the names span many rows.
+            let keys: Vec<_> = keys.collect();
+            let evidence = format!("{project}: {} keys", keys.len());
+            return self.audit_keys_with_evidence(
+                action,
+                actor,
+                project,
+                keys.into_iter(),
+                outcome,
+                &evidence,
+            );
+        }
         AuditFields::for_keys(project, keys, outcome, |fields| {
             self.audit_event(action, actor, fields)
+        })
+    }
+
+    /// Preserve the original v4 evidence locally, including its full length
+    /// allowance. Only the typed names before the separator leave this file.
+    pub(super) fn audit_keys_with_evidence<'a>(
+        &mut self,
+        action: &str,
+        actor: &str,
+        project: &str,
+        keys: impl Iterator<Item = &'a str>,
+        outcome: Outcome,
+        evidence: &str,
+    ) -> Result<()> {
+        AuditFields::for_keys(project, keys, outcome, |fields| {
+            let detail = format!(
+                "{}{}{evidence}",
+                fields.encode(action)?,
+                audit::LOCAL_EVIDENCE
+            );
+            self.audit(action, &detail, actor)
         })
     }
 
@@ -132,6 +166,42 @@ impl Store {
         }))
     }
 
+    // A pause boundary belongs to one local v4 chain. A signed reset
+    // starts another at entry one, so a previous sequence must not suppress
+    // new activity. Replay only authenticated sharing changes on that chain.
+    fn sharing_floor(&self, after: u64) -> Result<u64> {
+        let floor = self
+            .settings()?
+            .get("activityAfter")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if floor <= after {
+            return Ok(after);
+        }
+        let mut restarted = false;
+        let mut resume = 0;
+        let mut paused = false;
+        let problem = self.visit_activity(|event, _| {
+            if event.seq == 1 {
+                restarted = event.action == audit::RESET;
+            }
+            match event.action.as_str() {
+                "pause_activity" => paused = true,
+                "share_activity" => {
+                    paused = false;
+                    resume = event.seq - 1;
+                }
+                _ => {}
+            }
+        })?;
+        if problem.is_some() || paused {
+            return Err(Error::Audit(
+                "Cannot verify the activity sharing boundary".into(),
+            ));
+        }
+        Ok(if restarted { resume.max(after) } else { floor })
+    }
+
     /// Sign only projections of verified entries. No caller-supplied event,
     /// hash, command or diagnostic is ever signed here.
     pub fn activity_batches(
@@ -142,12 +212,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<SignedBatch>> {
         let open = self.open()?;
-        let floor = self
-            .settings()?
-            .get("activityAfter")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(after.seq);
+        let floor = self.sharing_floor(after.seq)?;
         let current = self.activity_head()?;
         let mut found = current == *after;
         let mut previous = after.clone();

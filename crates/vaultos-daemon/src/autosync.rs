@@ -284,7 +284,7 @@ impl AutoSync {
         eprintln!("vaultosd: autosync halted ({state}): {error}");
         // Otherwise sync can stop for good with nothing saying why.
         shared.with_store(|store| {
-            let _ = store.audit("sync_halted", state, "autosync");
+            let _ = store.audit("sync_halted", &format!("{state}: {error}"), "autosync");
         });
     }
 

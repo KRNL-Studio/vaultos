@@ -46,6 +46,24 @@ fn signed_bytes(vault_id: &str, e: &Entry) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// The v4 writer strips control characters, so this separator cannot
+// occur in a legacy detail. JSON escapes it on disk. Keep the old
+// 1024-character limit independently for both metadata and evidence.
+pub(crate) const LOCAL_EVIDENCE: char = '\u{1f}';
+
+pub(crate) fn has_local_evidence(action: &str) -> bool {
+    matches!(action, "inject" | "resolve" | "run" | "import" | "reveal")
+}
+
+fn clean_detail(action: &str, detail: &str) -> String {
+    if has_local_evidence(action) {
+        if let Some((fields, evidence)) = detail.split_once(LOCAL_EVIDENCE) {
+            return format!("{}{LOCAL_EVIDENCE}{}", clean(fields), clean(evidence));
+        }
+    }
+    clean(detail)
+}
+
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -186,7 +204,7 @@ fn append_locked(
         at: now_iso(),
         actor: clean(actor),
         action: clean(action),
-        detail: clean(detail),
+        detail: clean_detail(action, detail),
         prev: after
             .as_ref()
             .map_or_else(|| GENESIS.to_owned(), |h| h.hash.clone()),

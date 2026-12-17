@@ -2,7 +2,7 @@
 //! and `run_with_secrets` give a command.
 
 use super::*;
-use crate::activity::{Fields as AuditFields, Outcome};
+use crate::activity::Outcome;
 use crate::refs::{SecretRef, MAX_REFS};
 use crate::totp::Totp;
 
@@ -48,7 +48,7 @@ impl Store {
     pub fn resolve_refs(
         &mut self,
         refs: &[SecretRef],
-        _purpose: &str,
+        purpose: &str,
         actor: &str,
     ) -> Result<Vec<Zeroizing<String>>> {
         if refs.len() > MAX_REFS {
@@ -57,6 +57,7 @@ impl Store {
             )));
         }
         let mut out = Vec::with_capacity(refs.len());
+        let mut local_refs = Vec::with_capacity(refs.len());
         let mut named = std::collections::BTreeMap::<String, Vec<String>>::new();
         let st = self.state()?;
         let k = &self.open()?.keys;
@@ -64,6 +65,7 @@ impl Store {
         for r in refs {
             match resolve_ref(st, k, r, actor) {
                 Ok((project, key, value)) => {
+                    local_refs.push(format!("{project}/{key}/{}", r.field));
                     named.entry(project).or_default().push(key);
                     out.push(value);
                 }
@@ -85,22 +87,28 @@ impl Store {
                 )))
             }
         }
+        local_refs.dedup();
+        let evidence = format!("{purpose}: {}", local_refs.join(", "));
+        if named.is_empty() {
+            named.insert(String::new(), Vec::new());
+        }
         for (project, mut keys) in named {
             keys.sort();
             keys.dedup();
-            self.audit_keys(
+            self.audit_keys_with_evidence(
                 "resolve",
                 actor,
                 &project,
                 keys.iter().map(String::as_str),
                 Outcome::Success,
+                &evidence,
             )?;
         }
         Ok(out)
     }
 
     /// A project's approved values, chosen as [`Store::inject`] chooses them, for a
-    /// program's environment. Keep approved agent command evidence local.
+    /// program's environment. Keep command evidence local.
     pub fn env_values(
         &mut self,
         project: &str,
@@ -109,18 +117,17 @@ impl Store {
         actor: &str,
     ) -> Result<EnvValues> {
         let values = self.approved_values(project, keys)?;
-        AuditFields::for_keys(
+        self.audit_keys_with_evidence(
+            "run",
+            actor,
             &values.project,
             values.pairs.iter().map(|(k, _)| k.as_str()),
             Outcome::Recorded,
-            |fields| {
-                let mut detail = fields.encode("run")?;
-                if is_agent(actor) {
-                    detail.push_str(": ");
-                    detail.push_str(purpose);
-                }
-                self.audit("run", &detail, actor)
-            },
+            &format!(
+                "{} ({} keys): {purpose}",
+                values.project,
+                values.pairs.len()
+            ),
         )?;
         Ok(values)
     }

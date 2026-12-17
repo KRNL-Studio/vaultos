@@ -190,6 +190,10 @@ fn a_large_action_preserves_all_names_and_splits_the_wire_at_both_limits() {
             Outcome::Success,
         )
         .expect("import");
+    let (_, raw) = store.verify_audit().expect("local evidence");
+    assert!(raw
+        .iter()
+        .all(|e| e.detail.ends_with("Example/App: 300 keys")));
     let rows = events(&store);
     assert!(rows.len() > 1);
     assert_eq!(
@@ -231,4 +235,29 @@ fn a_large_action_preserves_all_names_and_splits_the_wire_at_both_limits() {
         previous = signed.batch.last;
     }
     assert_eq!(store.activity_head().expect("end"), previous);
+}
+
+#[test]
+fn access_changes_use_plain_language_and_hide_control_records() {
+    let dir = tempfile::tempdir().expect("root");
+    let mut store = vault(dir.path());
+    for (action, phrase) in [
+        ("sync_discard", "discarded an undelivered access change"),
+        ("sync_cancel", "cancelled a pending access change"),
+        ("sync_dismiss", "dismissed an access change notice"),
+        ("sync_void", "invalidated an abandoned access change"),
+    ] {
+        store
+            .audit(
+                action,
+                r#"{"kind":"void","abandoned":"private-id"}"#,
+                "human",
+            )
+            .expect("audit");
+        let row = events(&store).pop().expect("row");
+        assert!(row.description().ends_with(phrase));
+        assert!(!serde_json::to_string(&row)
+            .expect("row")
+            .contains("private-id"));
+    }
 }

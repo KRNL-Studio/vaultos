@@ -126,8 +126,18 @@ impl Fields {
         use Outcome::*;
         let mut f = Self::default();
         let d = e.detail.as_str();
-        // New agent runs retain their existing local command evidence
-        // after the typed prefix. It is never projected or transmitted.
+        // Never parse the evidence suffix, including commands, target
+        // paths and ref purposes, even if it looks like metadata.
+        if crate::audit::has_local_evidence(&e.action) {
+            if let Some((header, _)) = d.split_once(crate::audit::LOCAL_EVIDENCE) {
+                return header
+                    .strip_prefix(PREFIX)
+                    .and_then(|s| serde_json::from_str::<Self>(s).ok())
+                    .filter(Self::valid)
+                    .unwrap_or_default();
+            }
+        }
+        // Earlier agent runs used a colon after the typed prefix.
         if let Some(fields) = d
             .strip_prefix(PREFIX)
             .filter(|_| {
@@ -184,6 +194,7 @@ impl Fields {
             | "sync_scope"
             | "sync_dismiss"
             | "sync_cancel"
+            | "sync_void"
             | "sync_role"
             | "sync_untrust" => Success,
             _ => Recorded,
@@ -328,7 +339,8 @@ impl Event {
             "sync_trust" => "verified a sync device".into(),
             "sync_verify_owner" => "verified an owner device".into(),
             "sync_confirm_removal" => "confirmed a device removal".into(),
-            "sync_discard" => "could not deliver an access change".into(),
+            "sync_discard" => "discarded an undelivered access change".into(),
+            "sync_void" => "invalidated an abandoned access change".into(),
             "sync_dismiss" => "dismissed an access change notice".into(),
             "sync_cancel" => "cancelled a pending access change".into(),
             "sync_role" => "changed a device role".into(),
@@ -362,6 +374,10 @@ impl Event {
 pub struct Problem {
     pub from: u64,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 impl Problem {
@@ -369,6 +385,8 @@ impl Problem {
         Self {
             from,
             message: message.into(),
+            at: None,
+            after: None,
         }
     }
 }

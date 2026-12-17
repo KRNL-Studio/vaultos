@@ -1428,12 +1428,17 @@ impl Store {
             held_for_approval: held,
         } = self.approved_values(project, keys)?;
         let shown = target.to_string_lossy().into_owned();
-        self.audit_keys(
+        self.audit_keys_with_evidence(
             "inject",
             actor,
             &pname,
             pairs.iter().map(|(k, _)| k.as_str()),
             crate::activity::Outcome::Recorded,
+            &format!(
+                "{pname} -> {shown} ({} keys, {})",
+                pairs.len(),
+                format.as_str()
+            ),
         )?;
         env::write_env(target, &pairs, format, merge)?;
         Ok(Injected {
@@ -1870,12 +1875,13 @@ impl Store {
             )
         };
         if project_name.contains('/') {
-            self.audit_keys(
+            self.audit_keys_with_evidence(
                 "reveal",
                 actor,
                 &project_name,
                 std::iter::once(revealed.key.as_str()),
                 crate::activity::Outcome::Success,
+                &format!("{project_name}/{}", revealed.key),
             )?;
         } else {
             self.audit("reveal", &format!("{project_name}/{}", revealed.key), actor)?;

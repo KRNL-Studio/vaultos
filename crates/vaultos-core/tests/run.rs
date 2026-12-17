@@ -195,10 +195,9 @@ fn environment_holds_unapproved_and_archived_keys() {
     let (_, entries) = st.verify_audit().unwrap();
     let last = entries.iter().rev().find(|e| e.action == "run").unwrap();
     assert!(last.detail.contains("Example App") && last.detail.contains("AGENT_TOKEN"));
-    assert!(
-        !last.detail.contains("npm"),
-        "human commands stay out of the audit log"
-    );
+    assert!(last.detail.ends_with(" keys): npm"));
+    st.visit_activity(|e, _| assert!(!serde_json::to_string(&e).unwrap().contains("npm")))
+        .unwrap();
 }
 
 #[test]
@@ -233,4 +232,74 @@ fn allowed_commands_match_word_for_word() {
         .is_err());
     let many: Vec<String> = (0..51).map(|i| format!("tool{i}")).collect();
     assert!(st.set_agent_run_commands(&issued.id, &many).is_err());
+}
+
+#[test]
+fn local_evidence_keeps_destinations_programs_and_fields_out_of_shared_events() {
+    let root = tempfile::tempdir().unwrap();
+    let mut st = store(&root.path().join("vault"));
+    let target = root.path().join("local-only.env");
+    let key = ["DB_URL".to_owned()];
+    st.inject(
+        "Example App",
+        &target,
+        vaultos_core::env::Format::Dotenv,
+        false,
+        Some(&key),
+        AGENT,
+    )
+    .unwrap();
+    st.resolve_refs(
+        &[r("vault://Example%20App/Example%20login/username")],
+        "local-only-reader",
+        "human",
+    )
+    .unwrap();
+    for actor in ["human", AGENT] {
+        st.env_values("Example App", Some(&key), "local-only-run --test", actor)
+            .unwrap();
+    }
+    let long = format!("local-only-{}tail", "x".repeat(980));
+    st.env_values("Example App", Some(&key), &long, "human")
+        .unwrap();
+    let (_, rows) = st.verify_audit().unwrap();
+    assert!(rows.iter().any(|e| e.action == "inject"
+        && e.detail.ends_with(&format!(
+            "Example App -> {} (1 keys, dotenv)",
+            target.display()
+        ))));
+    assert!(rows.iter().any(|e| e.action == "resolve"
+        && e.detail
+            .ends_with("local-only-reader: Example App/Example login/username")));
+    for actor in ["human", AGENT] {
+        assert!(rows.iter().any(|e| e.action == "run"
+            && e.actor == actor
+            && e.detail
+                .ends_with("Example App (1 keys): local-only-run --test")));
+    }
+    assert!(rows.last().unwrap().detail.ends_with(&long));
+    let mut projected = Vec::new();
+    assert!(st
+        .visit_activity(|e, _| projected.push(e))
+        .unwrap()
+        .is_none());
+    let after = vaultos_core::format::AuditHead {
+        seq: 0,
+        hash: "0".repeat(64),
+    };
+    let batches = st.activity_batches("group", "device", &after, 2).unwrap();
+    for serialized in [
+        serde_json::to_string(&projected).unwrap(),
+        serde_json::to_string(&batches).unwrap(),
+    ] {
+        assert!(!serialized.contains("local-only"));
+        assert!(!serialized.contains("synthetic-pass"));
+        assert!(!serialized.contains("/username"));
+        assert!(serialized.contains("DB_URL"));
+    }
+    for action in ["inject", "run", "resolve"] {
+        assert!(projected.iter().any(|e| e.action == action
+            && e.fields.project.as_deref() == Some("Example App")
+            && !e.fields.keys.is_empty()));
+    }
 }
