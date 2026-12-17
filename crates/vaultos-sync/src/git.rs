@@ -384,6 +384,13 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
+    /// A heartbeat identifies this device's snapshot. A peer's push or a
+    /// previous heartbeat must not, by itself, change that identifier.
+    pub(super) fn last_commit(&self, path: &str) -> Option<String> {
+        let r = self.git(&["log", "-1", "--format=%H", "--", path]);
+        (r.ok && !r.out.is_empty()).then_some(r.out)
+    }
+
     /// The files under these paths that Git tracks, committed or staged.
     pub fn tracked_paths(&self, paths: &[&str]) -> Result<BTreeSet<String>, String> {
         let mut args = vec!["ls-files", "-z", "--"];

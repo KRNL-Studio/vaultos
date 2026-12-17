@@ -213,6 +213,12 @@ run `vaultos sync auto on` and restart and unlock the vault process.
 **30 seconds**, including on servers. An unlocked device also syncs about
 1.5 seconds after unlocking and 5 seconds after local changes.
 
+An idle poll creates no data commit. VaultOS refreshes the signed heartbeat
+on the next push after its contents change, including a new or lost Tailscale
+address, or on the first round after **15 minutes**. A peer's last report
+can therefore be older than its most recent poll. Reports older than 48 hours
+still flag a stalled peer.
+
 After Git confirms delivery, VaultOS sends a **one-byte UDP nudge on port
 41739** to addresses learned from verified, paired devices' signed heartbeats.
 An unlocked device with autosync enabled listens only on its local Tailscale
@@ -229,7 +235,9 @@ a check and observe timing. The receiver coalesces requests, allows at most one
 nudge-triggered pull per five seconds and never replies. It fetches from the
 configured remote and verifies normally. It cannot unlock the vault, approve
 a device, accept conflicts, or trigger a reply push. The next scheduled round
-still runs. See the [threat model](../SECURITY.md#sync-format-4).
+still runs. A successful nudge pull updates received counts while preserving
+the last full sync time and any undelivered push warning.
+See the [threat model](../SECURITY.md#sync-format-4).
 
 ## Routine use
 

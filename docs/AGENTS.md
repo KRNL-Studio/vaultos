@@ -184,7 +184,9 @@ The human CLI needs exclusive access for `sync pair`, `sync role`, `sync scope`
 and [`sync migrate`](SYNC.md#upgrade-from-sync-format-2-or-3). Agent enrollment
 and grant changes can use the unlocked owner. With autosync enabled, a
 Tailscale hint prompts a verified pull and the service polls every 30 seconds
-by default. An agent token cannot initiate a round or change sync settings.
+by default. Idle devices refresh their signed heartbeat every 15 minutes.
+A pull prompted by a hint cannot clear an undelivered push warning.
+An agent token cannot initiate a round or change sync settings.
 
 ### Without the desktop
 

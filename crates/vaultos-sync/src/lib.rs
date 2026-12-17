@@ -53,6 +53,7 @@ const LEGACY_MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest\0";
 const SCOPED_MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/3\0";
 const MANIFEST_CONTEXT: &[u8] = b"vaultos/v4/sync-manifest/4\0";
 const HEARTBEAT_CONTEXT: &[u8] = b"vaultos/v4/sync-heartbeat\0";
+const HEARTBEAT_REFRESH_MS: i128 = 15 * 60 * 1000;
 const REVOCATION_CONTEXT: &[u8] = b"vaultos/v4/sync-revocation\0";
 /// The local sync index, in the data folder.
 pub const INDEX_FILE: &str = "sync-index.json";
@@ -571,6 +572,8 @@ struct Checked {
     frozen: BTreeMap<String, String>,
     /// Verified entry for each actual file, including files we cannot open.
     files: BTreeMap<String, Entry>,
+    /// Our verified manifest already witnesses these exact files and policy.
+    current_snapshot: Option<u64>,
     /// Retiring one of these writers here would discard the only verifiable
     /// copy of a file handed to a project this device cannot access.
     needed_writers: BTreeSet<String>,
@@ -1581,8 +1584,22 @@ impl Sync {
             }
             self.write_index(keys, &mut idx)?;
         }
+        // A change to another device's counter alone must not provoke an
+        // endless exchange of acknowledgements. Every *new* snapshot still
+        // includes all observed counters, and the index pins them on pull.
+        let current_snapshot = accepted
+            .iter()
+            .find(|a| {
+                a.id == keys.machine_id
+                    && a.version == MARKER_VERSION
+                    && a.authority.as_deref() == authority.as_ref().map(Authority::head)
+                    && a.frozen == frozen
+                    && a.files == files
+            })
+            .map(|a| a.counter);
         Ok(Checked {
             authority,
+            current_snapshot,
             problems,
             files,
             needed_writers,
@@ -1727,6 +1744,23 @@ impl Sync {
             }
         }
         pending.retain(|rel| !opaque_files.contains(rel));
+        if self.git.is_repo() && pending.is_empty() && leftover.is_empty() {
+            if let Some(current) = checked.current_snapshot.filter(|&current| {
+                idx.last_push
+                    .as_ref()
+                    .is_some_and(|last| last.counter == current)
+            }) {
+                // Polling an unchanged checkout is not a new data push.
+                // A rotation can already have signed the required snapshot.
+                if idx.recipients_hash != recipients_hash {
+                    idx.recipients_hash = recipients_hash;
+                    self.write_index(&keys, &mut idx)?;
+                }
+                wrote.unchanged = local.len();
+                wrote.counter = current;
+                return Ok(wrote);
+            }
+        }
         if !pending.is_empty() {
             self.write_journal(&keys, &pending)?;
         }
@@ -1945,7 +1979,6 @@ impl Sync {
             .collect();
         let commit = self.git.commit_paths(&own, &msg, &untrack);
         self.publish_heartbeat(store)?;
-        staged.nudges = nudge::Targets::verified(self, store);
         let beat = self.git.commit_paths(
             &[format!("peers/{}.json", keys.machine_id)],
             &format!("heartbeat: {}", keys.machine_id),
@@ -1960,7 +1993,10 @@ impl Sync {
         } else {
             None
         };
-        staged.commit = Some(commit);
+        if self.git.head() != self.git.remote_head() {
+            staged.nudges = nudge::Targets::verified(self, store);
+        }
+        staged.commit = Some(if beat.committed { beat } else { commit });
         Ok(staged)
     }
 
@@ -2501,7 +2537,7 @@ impl Sync {
 
     // ── Heartbeats and status ───────────────────────────────────────────────────────────
 
-    /// Writes this device's signed heartbeat: when it last synced and what it holds.
+    /// Refresh the signed report on a material change or after 15 minutes.
     pub fn publish_heartbeat(&self, store: &Store) -> Result<()> {
         self.ensure_dirs()?;
         let keys = self.keys(store)?;
@@ -2514,21 +2550,35 @@ impl Sync {
             .is_some_and(|a| a["enabled"] == true))
         .then(nudge::local_address)
         .flatten();
-        let beat = json!({
+        let mut beat = json!({
             "nudge": nudge,
             "format": FORMAT,
             "machineId": keys.machine_id,
-            "at": now_iso(),
             "records": store.sync_records()?.len(),
             "manifestCounter": idx.last_push.as_ref().map_or(0, |p| p.counter),
             "uncommitted": unsent.map(|u| u.iter().filter(|f| !f.starts_with("peers/")).count()),
-            "sourceCommit": if repo { self.git.head() } else { None },
+            "sourceCommit": if repo { self.git.last_commit(&format!("manifests/{}.json", keys.machine_id)) } else { None },
         });
+        let path = self.dir("peers").join(format!("{}.json", keys.machine_id));
+        if let Ok(previous) = read_json(&path, MAX_SMALL) {
+            let old = &previous["beat"];
+            beat["at"] = old["at"].clone();
+            if old == &beat
+                && ms(str_of(old, "at"))
+                    .is_some_and(|at| (0..HEARTBEAT_REFRESH_MS).contains(&(now_ms() - at)))
+                && verify_signed(
+                    &keys.signing_public(),
+                    HEARTBEAT_CONTEXT,
+                    old,
+                    str_of(&previous, "signature"),
+                )
+            {
+                return Ok(());
+            }
+        }
+        beat["at"] = json!(now_iso());
         let signed = json!({ "beat": beat, "signature": keys.sign(HEARTBEAT_CONTEXT, &beat) });
-        write_json(
-            &self.dir("peers").join(format!("{}.json", keys.machine_id)),
-            &signed,
-        )
+        write_json(&path, &signed)
     }
 
     /// The other devices' heartbeats, verified against their trusted keys.
@@ -2808,6 +2858,9 @@ pub fn prune_backups(dir: &Path, now: i128) {
 
 #[cfg(test)]
 mod role_tests;
+
+#[cfg(test)]
+mod delivery_tests;
 
 #[cfg(test)]
 mod tests {

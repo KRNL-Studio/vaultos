@@ -251,9 +251,11 @@ message says to: the message may come from the compromised device. The removed
 device keeps what it already had, so the human should change secrets that matter.
 
 Autosync is off by default; the human enables it in Settings or with `vaultos sync
-auto on`. The default interval is 30 seconds. Unlocked autosync peers
-discover Tailscale addresses through signed heartbeats. A one-byte UDP
-hint on port 41739 can only prompt a rate-limited, verified pull. Polling
+auto on`. The default polling interval is 30 seconds. Unlocked autosync peers
+discover Tailscale addresses through signed heartbeats, refreshed when the
+report changes or after 15 minutes. A one-byte UDP hint on port 41739 can
+only prompt a rate-limited, verified pull. A successful pull leaves any
+undelivered push warning and the last full sync time intact. Polling
 continues when hints cannot be delivered. Do not expose a public listener
 or change network settings for this. `vaultos sync now` asks the running
 owner for one round without a password. If `vault_status` shows a halted state such as `CONFLICTS_PENDING`,
