@@ -1,7 +1,8 @@
 //! These tests use a throwaway bare remote. Move only its branch reference,
 //! as an untrusted Git host could; do not roll the device's local pins back.
 use super::{pair, tests, Peer};
-use crate::approvals::{Choice, Command, Description, Field, Inbox, Packet};
+use crate::approvals::{Choice, Command, Description, Field, Inbox, Packet, Sent};
+use crate::Role;
 use std::path::Path;
 
 fn advertise(root: &Path, head: &str) {
@@ -30,15 +31,11 @@ fn send(peer: &Peer, messages: &[Packet]) -> String {
     peer.sync.git.head().expect("published")
 }
 
-#[test]
-fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request() {
-    let root = tempfile::tempdir().expect("home");
-    let (mut owner, mut server) = pair(root.path());
-    let channel = server
+fn add_request(server: &Peer) -> Sent {
+    server
         .sync
         .approval_channel(&server.store)
-        .expect("channel");
-    let sent = channel
+        .expect("channel")
         .request(
             Description {
                 command: Command::Add,
@@ -46,7 +43,90 @@ fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request(
             },
             "a".repeat(64),
         )
-        .expect("request");
+        .expect("request")
+}
+
+#[test]
+fn signing_as_an_owner_is_insufficient_after_demotion_or_removal() {
+    for remove in [false, true] {
+        let root = tempfile::tempdir().expect("home");
+        let (mut owner, mut server) = pair(root.path());
+        let mut backup = Peer::new(root.path(), "Backup");
+        backup.request(&owner);
+        owner.pull();
+        owner
+            .sync
+            .approve_role(&mut owner.store, &backup.id, &backup.code, Role::Owner)
+            .expect("admit second owner");
+        owner.push();
+        backup.pull();
+        backup.push();
+        server.pull();
+        server.push();
+        owner.pull();
+
+        let sent = add_request(&server);
+        send(&server, std::slice::from_ref(sent.packet()));
+        let review = inbox(&mut backup)
+            .expect("review")
+            .reviews
+            .pop()
+            .expect("request");
+        let vote = backup
+            .sync
+            .approval_channel(&backup.store)
+            .expect("second owner")
+            .decide(&review, Choice::Once)
+            .expect("sign while still an owner");
+        send(&backup, std::slice::from_ref(vote.packet()));
+
+        // The server was offline. A different owner has already changed
+        // membership by the time it sees the genuine signed answer.
+        owner.pull();
+        if remove {
+            let change = owner
+                .sync
+                .untrust_remote(&mut owner.store, &backup.id)
+                .expect("remove");
+            assert_eq!(change["delivered"], true);
+            server.sync.fetch().expect("fetch removal");
+            let halted = server
+                .sync
+                .reload_and_pull(&mut server.store, false)
+                .expect_err("must confirm removal");
+            assert!(halted.message.contains("removed from sync"));
+            server
+                .sync
+                .untrust(&mut server.store, &backup.id)
+                .expect("confirm removal");
+        } else {
+            let change = owner
+                .sync
+                .set_role(&mut owner.store, &backup.id, Role::AgentServer)
+                .expect("demote");
+            assert_eq!(change["delivered"], true);
+            backup.pull();
+            assert!(backup
+                .sync
+                .approval_channel(&backup.store)
+                .expect("demoted")
+                .decide(&review, Choice::Once)
+                .is_err());
+        }
+        assert!(inbox(&mut server).expect("current tip").answers.is_empty());
+        assert!(!server
+            .sync
+            .approval_channel(&server.store)
+            .expect("verified history")
+            .current(sent.packet()));
+    }
+}
+
+#[test]
+fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request() {
+    let root = tempfile::tempdir().expect("home");
+    let (mut owner, mut server) = pair(root.path());
+    let sent = add_request(&server);
     let messages = std::slice::from_ref(sent.packet());
     let ask = send(&server, messages);
     assert_eq!(
