@@ -87,6 +87,23 @@ the old review.
 
 `extension/` is a Manifest V3 extension with no build step. `background.js`, the service worker, is the only part that talks to VaultOS: through `chrome.runtime.sendNativeMessage` (or a port while a pairing waits for the human) to `vaultos-browser`, which the browser starts with the extension's origin. It keeps the pairing key in the extension's IndexedDB, takes each page's address from the message sender, and accepts the popup's operations only from the popup and page operations only from content scripts. `content.js` runs in every frame of HTTPS and localhost pages: it shows the fill button and menu in a closed shadow root, types the chosen login with input events, and reports submitted logins for the save offer, which the worker keeps in session storage. `shared.js` holds its DOM-free helpers. The extension's ID is fixed by the public key in `manifest.json`, which the helper's manifest names as its only allowed origin. `safari/` holds the Safari app extension: `SafariWebExtensionHandler.swift` receives the extension's native messages and runs the bundled `vaultos-browser` with Safari's fixed origin, under the sandbox in `extension.entitlements`; `scripts/package-mac.mjs` builds it with `swiftc` into `Contents/PlugIns/VaultOS Safari.appex`, with the extension and a Safari manifest in its resources. In Safari `content.js` shows no in-page controls, since it cannot check they are uncovered. For passkeys, `passkeys.js` runs in the page's own world at document start, in top frames, and replaces `navigator.credentials.create` and `get` with calls that `content.js` relays to the service worker. The worker opens `passkey.html`, the extension's window, and after the human's choice asks the owner, whose `/browser/passkey*` routes ask for Touch ID when the site wants the human verified and call `vaultos-core`'s `webauthn` module (ES256 keys, "none" attestation, client data from the page's origin) and `store/passkeys.rs` (passkeys as fields of login items). `scripts/package-mac.mjs` leaves the passkey files out of Safari's copy.
 
+## Project values and render watches
+
+`vaultos-core/src/store/values.rs` selects a value and its origin from
+metadata before opening a secret. `store/links.rs` checks a single hop by
+project ID, item ID and matching approval in both projects. A linked or named
+selection returns only the value. `agents/environments.rs` binds named grants
+to the project's environment IDs. Owner API requests intersect that selection
+with existing scopes. The desktop uses `project_values.rs` for privileged
+operations and `renderer/environments.js` for controls and review.
+
+`vaultos-daemon/src/server/watch.rs` holds bounded, expiring authorizations in
+memory. Polls do not extend idle time. The owner remembers the references and
+rechecks their identities under the store lock. The CLI freezes its template,
+debounces changes, stages a private file in the original directory and checks
+the owner again before rename. Reloads use the existing masked process
+supervisor. [The user guide](PROJECT-VALUES.md) covers stopping and recovery.
+
 ## Vault format v4
 
 ```text

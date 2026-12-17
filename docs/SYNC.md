@@ -302,6 +302,35 @@ backup or start a new group with new vaults. Losing the last owner requires
 a trusted backup or a new group. Change exposed credentials. Git history
 and existing copies remain readable to their old recipients.
 
+## Environments and links
+
+**Device sharing is per project.** Every recipient of a project can decrypt
+its environments and all its values. A protected environment enforces strict
+lookup and explicit agent grants. To keep production values off a device, put
+them in a separate project and restrict its recipients before sharing it.
+
+Linking from App to Shared leaves both device lists alone. App receives an
+opaque pointer, and Shared approves the specific alias and its matching
+environments. A device needs both projects to resolve the value. A fresh
+device with only App sees an unavailable link. Once a pull applies an
+exclusion, a previous local copy of Shared no longer supplies the alias.
+Scope changes still cannot recall previously decrypted data.
+
+Update every participant before enabling [environments or links](PROJECT-VALUES.md).
+Existing format 4 vaults and ordinary records stay compatible. The first use
+adds an authenticated `requiresProjectValuesV1` field to the local vault and
+requires a signed `syncVersion` of `"4.1"` on manifests carrying the extension.
+The repository marker remains 4. Older clients refuse that vault or report
+`Unsupported sync manifest version` before applying or publishing changes.
+Upgrade the client and retry. Do not edit the marker, manifests or vault.
+
+An environment catalog uses its own encrypted record. Overrides travel with
+their key. Each half of a link travels with the key in its own project. The
+existing signatures, counters, encryption and conflict rules cover all of
+them. Different edits to the same key, even across environments, can need
+conflict review. A link without a matching approval fails closed. Review and
+replace it from a device with both projects.
+
 ## What it stores
 
 Private age X25519 and Ed25519 keys and the group pin live in the encrypted

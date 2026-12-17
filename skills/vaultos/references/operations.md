@@ -64,6 +64,39 @@ Items the human archived or moved to the Trash are absent for agents, so a key
 that disappeared may be there: ask the human rather than recreating it. Concealed
 and one-time code custom fields are never sent to agents.
 
+## Selecting environments and using links
+
+Check `whoami` first. `environmentGrants` is keyed by project ID. If a granted
+project has no entry, use only its normal values. An all-projects grant, a
+connection approval and a temporary access request do not include new
+environments. The human can choose **Settings → Agents → Environments…** or
+use `vaultos agents grant Builder --environments App=normal,dev`. Only the
+human can grant production or change which environments are protected.
+
+Use `environment` on `list_projects`, `list_secrets`, `list_pending`, `search`,
+`set_secret`, `import_env`, `delete_secret`, `inject_secrets`, `compare`,
+`reveal_secret`, `run_with_secrets` and `start_job`. Use `strict: true` with
+`list_secrets`, `inject_secrets`, `compare`, `reveal_secret` or either run tool
+to require overrides. For example, pass
+`{"project":"App","environment":"dev","strict":true}` to `list_secrets`.
+In the shell, use `vaultos-agent keys App --env dev --strict` or
+`vaultos-agent run App --env dev --keys API_KEY -- npm test`.
+
+- A named write, import or deletion targets that override alone. Key metadata
+  stays shared. New agent-created keys still need approval for injection.
+- Check `source`, `origin` or `origins`. `fallback` means a normal value was
+  used. Without Normal permission or in a protected environment, a missing
+  override fails. Do not retry without the requested environment or relax
+  strictness to make a failed deployment run.
+- `linked: true` means the owner shares one value under this key. Use the
+  local name. If unavailable, ask the owner to review the link on a device
+  with both projects. Never widen sharing or copy the source as a workaround.
+- Only the human can create a link with `vaultos link App ALIAS Shared KEY`
+  or authorize `vaultos render service.tmpl -o service.conf --watch`. The
+  latter keeps a plaintext file after it stops. A watched reference can use
+  `{{ vault://App/API_KEY?env=prod }}`. Agents can still inject once or use
+  supervised jobs within existing grants.
+
 ## Shell client
 
 Agents without MCP can run `vaultos-agent`, which ships next to `vaultos-mcp` in

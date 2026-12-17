@@ -105,7 +105,11 @@ separate human decision. For a new server, the human uses a separate vault
 and `vaultos sync pair` to verify an existing owner. The owner compares the
 server's code, chooses **agent server** and reviews open projects before
 approving it. Every new project goes to every device by default. Restrict
-private projects before sharing data. Never grant a server owner status or
+private projects before sharing data. Device access covers all environments
+in a project. Links need both projects on that device. Update every client
+before using either feature. Existing agent grants cover Normal only. See
+[environment access](operations.md#selecting-environments-and-using-links).
+Never grant a server owner status or
 turn on autosync as part of MCP setup. For a running Linux unit, see the
 [service instructions](https://github.com/KRNL-Studio/vaultos/blob/main/docs/LINUX-SERVER.md#sync-with-a-running-service).
 

@@ -69,6 +69,20 @@ vaultos agents grant codex --add-project "Another App"   # choose an existing pr
 
 `import` reads the file once and asks you to confirm the new and overwritten keys. See the [human CLI guide](docs/AGENTS.md#human-cli-vaultos) for noninteractive imports, key management and approvals.
 
+### Environments and shared keys
+
+Choose **New environment…** in a project or run `vaultos env create App dev`.
+Set an override with `vaultos edit App API_KEY --env dev`. A missing override
+falls back to Normal unless you pass `--strict` or protect the environment.
+`prod` starts protected. Existing agent grants cover Normal only. Device
+sharing covers the whole project.
+
+Use **Link key…** or `vaultos link App API_KEY Shared API_KEY` to maintain
+one value across two projects. For a file that follows local and synced
+changes, use `vaultos render config.tmpl -o config.yml --watch` with an
+unlocked owner. See [environments, linked keys and watched files](docs/PROJECT-VALUES.md)
+for access controls and examples.
+
 ### Secrets for programs and SSH
 
 Agents with `run` permission can use `run_with_secrets` or `vaultos-agent run` for up to ten minutes. For longer builds or live output, [start a supervised job](docs/AGENTS.md#supervised-jobs) with `start_job` or `vaultos-agent job start`. The owner masks the output and stops the job if access ends or the vault locks. Use `vaultos job list` to check your agents' jobs.

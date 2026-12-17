@@ -101,6 +101,13 @@ v, vaultId, kdf {alg, m, t, p, salt}, secretKey ({id} or null), vaultKey, auditK
 meta, projects [{id, key, meta, items [{id, rev, meta, secret}]}], history
 ```
 
+Once a vault uses project environments or linked keys, C includes
+`"requiresProjectValuesV1":true` immediately after `v`. The requirement stays
+set even if the data persists only in encrypted history. Older v4 readers
+reject unknown outer fields. The environment catalog is sealed in project
+metadata. Link pointers, source approvals and override IDs are sealed in item
+metadata. Override values are inside the item secret box.
+
 Each box is `{"n", "c"}`. VaultOS writes C followed by `,"mac":"…"` before the closing brace.
 Because the MAC covers C rather than the bytes read, the same values with other whitespace or
 field order still verify. It is verified after VK is unwrapped and before anything else is
@@ -191,6 +198,16 @@ the encrypted reference against the path and the signed project tag, just
 as it does on pull. A retired writer's entry needs a signed copy from a
 project recipient and a counter within the signed retirement bound.
 See [the sync guide](../SYNC.md#limit-a-server-to-one-project).
+
+A format 4 manifest can require the project-values extension by signing
+`"syncVersion":"4.1"` with the format 4 context. The repository marker and
+device history remain at 4. A reader that cannot process the extension must
+refuse the signed manifest. Writers propagate the requirement from accepted
+manifests. The optional record hash fields are `overrides`, `link`, `shares` and
+`environmentCatalog`. They are omitted on ordinary records. Each environment
+catalog travels as a separate revisioned record with the reserved item ID
+`vaultos-environments-v1`. An alias and its source-side approval travel under
+their respective project recipients. See [environments and links](../SYNC.md#environments-and-links).
 
 The local `sync-index.json` keys record hashes with HMAC-SHA256 under
 HKDF(seed, machine id, `"vaultos/v4/sync-index/hash"`). The MAC over the

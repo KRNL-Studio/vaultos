@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [Project environments](docs/PROJECT-VALUES.md) support per-key overrides, strict lookup, protected production values, value-free comparisons and explicit per-agent grants. Existing grants keep normal access only.
+- Link an approved value between projects with `vaultos link` or **Link key…**. A device needs both projects to use a link. Upgrade all clients before using environments or links.
+- `vaultos render --watch` updates a 0600 config atomically after local or synced changes, keeps the last good file on error and can run a masked reload command. Watches expire and end on lock or revocation.
+
 - `vaultos connect claude` and `vaultos connect codex` set up MCP and the agent CLI, save a private token and request access to each `--project`. Preview changes with `--dry-run`. Reconnecting preserves the credential and backs up any config it changes. Safe symlinks stay in place, config errors identify the path and `.claude.json` can be up to 64 MiB.
 - Review each agent's projects and permissions in **Projects** or with `vaultos requests`. Select several requests in the desktop, or use `vaultos approve ID...` or `vaultos approve --all`. The CLI displays the selection before acting. `--all` requires terminal confirmation. With `--password-stdin`, supply explicit IDs. New desktop enrollments and their grants take one decision.
 - Import a `.env` without stopping the owner. **Import .env…** and `vaultos import PROJECT /absolute/file.env` show new and overwritten key names without values and save the reviewed snapshot after confirmation. With `--password-stdin`, use `--expect DIGEST` from a dry run or list the exact replacements with `--overwrite KEY,...`.

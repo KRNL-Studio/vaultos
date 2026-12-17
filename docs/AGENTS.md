@@ -134,6 +134,45 @@ A human must approve enrollment and permanent grant changes. Agent credentials d
 
 `set_secret` takes optional `kind` (`login`, `api_key`, `note`, `ssh_key`, `database`, `server` or `certificate`) and `tags`. `delete_secret` moves the record to the Trash, where the human can restore it for 30 days. Items the human archives or moves to the Trash are absent for agents: listing, search, injection and reveal leave them out. Custom fields of kind concealed or one-time code are never sent to agents, even with `reveal`; favorites, attachments, versions, Watchtower and imports from other password managers are desktop and `vaultos` features.
 
+### Environment access
+
+Existing enrollments, new connection approvals, **All projects** and temporary
+access cover normal values only. In **Settings → Agents → Environments…**, the
+owner can replace the selection for an approved project. The CLI equivalent
+is `vaultos agents grant Builder --environments App=normal,dev`. Repeat
+`--environments` for another project. `App=prod` grants only prod and
+`App=normal` returns to the original behavior. Grants bind both name and ID.
+Removing a project drops its environment choices. A later environment needs
+a new decision, including on a project already approved for the agent.
+
+Use `whoami` to inspect `environmentGrants` by project ID. A missing entry
+means Normal only for that granted project. A named selection still requires
+the usual scopes, project access, command allowlist, approved keys and folder
+rules. Without Normal, a missing override fails. A protected environment always
+requires an override even with Normal. The following examples select dev.
+
+```sh
+vaultos-agent keys App --env dev
+vaultos-agent import App "$PWD/dev.env" --env dev
+vaultos-agent inject App "$PWD/.env" --env dev --strict --keys API_KEY
+vaultos-agent run App --env dev --keys API_KEY -- npm test
+```
+
+| MCP tools | Optional selection arguments |
+| --- | --- |
+| `list_projects`, `list_pending`, `search` | `environment` filters granted projects |
+| `list_secrets`, `reveal_secret`, `compare`, `inject_secrets`, `run_with_secrets`, `start_job` | `environment` and `strict` |
+| `set_secret`, `import_env`, `delete_secret` | `environment` writes or removes only that override |
+
+For example, `list_secrets` accepts `{"project":"App","environment":"dev","strict":true}`.
+Look for `source`, `origin` or `origins` in results. `fallback` means the normal
+value was used. A linked key exposes just the selected value under its local
+name. The source project's other names, fields and link settings remain private.
+Only a human can create environments, change links or delete an entire shared
+or multi-environment key. Supervised jobs stop if they lose the permission
+needed for their selected values. Watched rendering is a human operation.
+See the [project guide](PROJECT-VALUES.md) for references and link behavior.
+
 ### Running commands with secrets
 
 Use `run_with_secrets` when you can wait for a command to finish within **ten minutes**. Use [a supervised job](#supervised-jobs) for longer work, live output or a client that may disconnect sooner.
@@ -225,7 +264,7 @@ An agent that needs more than it was enrolled with can ask instead of failing: `
 
 ### All-access grants
 
-Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
+Project and folder grants are deny-by-default: empty lists mean nothing. A human can instead tick **All projects, including future ones** (`allProjects`) or **Any folder** (`anyRoot`) in Settings → Agents, or use `--all-projects` / `--any-root` on a CLI enrollment or grant that the human authorizes. Both default off and require human approval. `allProjects` covers every current and future project within the agent's scopes. Named environments still require [explicit grants](#environment-access). `anyRoot` allows reading `.env` files from and injecting into any absolute path the account can write, except the vault data directory (checked after resolving symlinks); the final path component must not be a symlink. Prefer explicit grants.
 
 `inject_secrets` supports dotenv, JSON, and shell formats. JSON merge preserves unrelated object keys. Dotenv merge preserves unrelated variables but rewrites formatting/comments. Shell output requires `merge:false` and must be sourced deliberately by the target program. An explicitly empty key list requests no keys. Omit `keys` to request all approved records, with pending keys listed in `heldForApproval`.
 
@@ -333,6 +372,9 @@ A pull prompted by a hint cannot clear an undelivered push warning.
 If a peer pushes first during an access change, `REMOTE_CHANGED` means the
 human needs to pull, review and repeat the change. Preserve the sync index.
 An agent token cannot initiate a round or change sync settings.
+
+See [environments and linked keys](PROJECT-VALUES.md) for `--env`, `--strict`,
+`vaultos link` and `vaultos render --watch`. Normal values remain the default.
 
 ### Import a .env file
 
