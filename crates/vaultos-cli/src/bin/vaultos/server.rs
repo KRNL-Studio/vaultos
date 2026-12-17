@@ -1,9 +1,13 @@
-//! Linux user-unit configuration. Never start or stop a service implicitly.
-use super::{prompt, say, Ctx, Fail, Process, Result, Stdio};
+//! Linux user-unit configuration and guided setup.
+#[path = "service_command.rs"]
+mod service_command;
+#[path = "setup.rs"]
+mod setup;
+use super::{prompt, say, Ctx, Fail, Result};
 use clap::Subcommand;
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use std::fs;
-use std::io::{ErrorKind, IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use vaultos_core::{fs_safe, session, SecretString};
@@ -14,6 +18,8 @@ const PLAINTEXT: &str = "vaultos-password";
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
+    /// Check this server, create or reuse its vault, start the service and pair
+    Setup(setup::Options),
     /// Configure one startup unlock. Reload systemd and restart vaultosd to apply
     #[command(subcommand)]
     AutoUnlock(AutoUnlock),
@@ -47,26 +53,14 @@ fn config_home() -> Result<PathBuf> {
 }
 
 fn encrypt(password: &SecretString) -> Result<Vec<u8>> {
-    let failed = || {
-        Fail::new("Cannot encrypt a systemd user credential. Check systemd-creds --user support and the host credential service")
-    };
-    let mut child = Process::new("systemd-creds")
-        .args(["encrypt", "--user", "--name=vaultos-password", "-", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| failed())?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(failed)?
-        .write_all(password.expose().as_bytes());
-    let out = child.wait_with_output().map_err(|_| failed())?;
-    if written.is_err() || !out.status.success() || out.stdout.is_empty() {
-        return Err(failed());
-    }
-    Ok(out.stdout)
+    service_command::output(
+        "systemd-creds",
+        &["encrypt", "--user", "--name=vaultos-password", "-", "-"],
+        Some(password),
+        std::time::Duration::from_secs(30),
+    )
+    .filter(|out| !out.is_empty())
+    .ok_or_else(|| Fail::new("Cannot encrypt a systemd user credential. Check systemd-creds --user support and the host credential service"))
 }
 
 fn verified_password(ctx: &Ctx) -> Result<SecretString> {
@@ -79,13 +73,19 @@ fn verified_password(ctx: &Ctx) -> Result<SecretString> {
     let password = if std::io::stdin().is_terminal() {
         prompt("Master password: ")?
     } else {
-        let input = vaultos_cli::read_stdin(8192, "Password input too long")?;
-        let line = input.strip_suffix('\n').unwrap_or(&input);
-        SecretString::new(line.strip_suffix('\r').unwrap_or(line))
+        stdin_password()?
     };
     check_line(&password)?;
     store.unlock(&password, None)?;
     store.lock();
+    Ok(password)
+}
+
+fn stdin_password() -> Result<SecretString> {
+    let input = vaultos_cli::read_stdin(8192, "Password input too long")?;
+    let line = input.strip_suffix('\n').unwrap_or(&input);
+    let password = SecretString::new(line.strip_suffix('\r').unwrap_or(line));
+    check_line(&password)?;
     Ok(password)
 }
 
@@ -119,11 +119,34 @@ fn remove(path: &Path) -> Result<()> {
 pub(super) struct DeferredSignals(Option<SigSet>);
 
 impl DeferredSignals {
+    fn signals() -> SigSet {
+        SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP])
+    }
+
+    /// During a service restart, stop doing optional work as soon as the
+    /// current step returns. The caller restores the service before exiting.
+    fn check_interrupted() -> Result<()> {
+        use nix::sys::signalfd::{SfdFlags, SignalFd};
+        let pending = SignalFd::with_flags(
+            &Self::signals(),
+            SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC,
+        )
+        .and_then(|fd| fd.read_signal())
+        .map_err(|_| Fail::new("Cannot check for a setup interruption."))?;
+        if let Some(info) = pending {
+            return Err(Fail {
+                code: 128 + info.ssi_signo as u8,
+                message: "Setup interrupted.".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn block(&mut self) -> Result<()> {
         if self.0.is_some() {
             return Ok(());
         }
-        let signals = SigSet::from_iter([Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP]);
+        let signals = Self::signals();
         let previous = signals
             .thread_swap_mask(SigmaskHow::SIG_BLOCK)
             .map_err(|_| Fail::new("Cannot defer signals while updating auto-unlock"))?;
@@ -248,6 +271,51 @@ impl Config {
             .ok_or_else(|| Fail::new("Unrecognized auto-unlock drop-in"))
     }
 
+    fn installed(&self, start: &str) -> Result<Method> {
+        let method = self.method(start)?;
+        fs_safe::open_unlock_file(&self.secrets.join(method.file()), false)?;
+        Ok(method)
+    }
+
+    /// Caller holds configure.lock and owner.lock. Publish the credential
+    /// before the drop-in, so a half-installed service can still start locked.
+    fn install(
+        &self,
+        method: Method,
+        start: &str,
+        password: &SecretString,
+        signals: &mut DeferredSignals,
+    ) -> Result<()> {
+        fs_safe::private_dir(&self.overrides)?;
+        let file = self.secrets.join(method.file());
+        let drop_in = self.overrides.join(DROP_IN);
+        let snapshot = || -> Result<_> {
+            Ok((
+                fs_safe::file_id(&self.unit)?,
+                fs_safe::file_id(&file)?,
+                fs_safe::file_id(&drop_in)?,
+            ))
+        };
+        let before = snapshot()?;
+        let credential = method.stage(&file, password, signals)?;
+        let config = fs_safe::StagedWrite::new(&drop_in, method.drop_in(start).as_bytes())?;
+        // Encryption may take time. An editor outside configure.lock can
+        // create or change either target while the helper is running.
+        if snapshot()? != before {
+            return Err(Fail::new("The user unit or credential configuration changed during encryption. Review it and retry."));
+        }
+        credential.commit()?;
+        if let Err(e) = config.commit() {
+            // A failed directory flush leaves the new drop-in in place.
+            // Never remove a credential it might now reference.
+            if before.1.is_none() && !matches!(e, vaultos_core::Error::Unconfirmed(_)) {
+                remove(&file)?;
+            }
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
     /// All managed credential writers hold this lock, so any staged file we
     /// find here was abandoned by a previous process (e.g. after SIGKILL).
     fn claim(&self) -> Result<fs_safe::LockFile> {
@@ -345,7 +413,11 @@ impl Rotation {
     }
 }
 
-pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()> {
+pub(super) fn run(ctx: &Ctx, command: Command) -> Result<()> {
+    let command = match command {
+        Command::Setup(options) => return setup::run(ctx, options),
+        Command::AutoUnlock(command) => command,
+    };
     let config = Config::new()?;
     let drop_in = config.overrides.join(DROP_IN);
     let start = || {
@@ -357,8 +429,7 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
         if fs_safe::regular_file(&drop_in, true, 16384)?.is_none() {
             return say("disabled");
         }
-        let method = config.method(&start()?)?;
-        fs_safe::open_unlock_file(&config.secrets.join(method.file()), false)?;
+        let method = config.installed(&start()?)?;
         return say(match method {
             Method::Systemd => "enabled (systemd user credential)",
             Method::Plaintext => "enabled (plaintext file)",
@@ -370,7 +441,6 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
     let _lock = config.claim()?;
     if let AutoUnlock::Enable { plaintext_file } = command {
         let start = start()?;
-        fs_safe::private_dir(&config.overrides)?;
         let _owner = ctx.own()?;
         let password = verified_password(ctx)?;
         let (method, obsolete) = if plaintext_file {
@@ -378,13 +448,14 @@ pub(super) fn run(ctx: &Ctx, Command::AutoUnlock(command): Command) -> Result<()
         } else {
             (Method::Systemd, PLAINTEXT)
         };
-        let file = config.secrets.join(method.file());
-        method.stage(&file, &password, &mut signals)?.commit()?;
-        drop(password);
-        if let Err(e) = fs_safe::atomic_write(&drop_in, method.drop_in(&start).as_bytes()) {
-            remove(&file)?;
-            return Err(e.into());
+        if std::io::stdin().is_terminal() {
+            crate::confirmation::Confirm::Password(&password).change(&serde_json::json!({
+                "enableUnattendedUnlock": method.file(),
+                "risk": "The service account and host administrators can recover this password."
+            }))?;
         }
+        config.install(method, &start, &password, &mut signals)?;
+        drop(password);
         remove(&config.secrets.join(obsolete))?;
     } else {
         signals.block()?;

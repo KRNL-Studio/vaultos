@@ -8,6 +8,12 @@
 mod conflicts;
 #[path = "vaultos/audit.rs"]
 mod audit;
+#[path = "vaultos/admin.rs"]
+mod admin;
+#[path = "vaultos/authorization.rs"]
+mod authorization;
+#[path = "vaultos/confirmation.rs"]
+mod confirmation;
 #[path = "vaultos/connect.rs"]
 mod connect;
 #[path = "vaultos/environments.rs"]
@@ -21,14 +27,14 @@ use vaultos_core::environments::Lookup;
 mod health;
 #[path = "vaultos/pair.rs"]
 mod pair;
-#[cfg(unix)]
-#[path = "vaultos/password.rs"]
-mod password;
+use authorization::Owner as AdminOwner;
 #[path = "vaultos/pending.rs"]
 mod pending;
 #[cfg(target_os = "linux")]
 #[path = "vaultos/server.rs"]
 mod server;
+#[path = "vaultos/session.rs"]
+mod session;
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -37,6 +43,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
+use vaultos_cli::terminal_output as visible;
 use vaultos_cli::{
     emit, list, prepare_private_file, read_stdin, remote, say, unsaved_token, write_token, Access,
     Enroll, Fail, Result,
@@ -90,6 +97,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Manage projects, keys and agents with one password until exit, lock or timeout
+    Admin(session::Options),
     /// Create a new vault
     Init {
         /// Also require a new Secret Key, written to this file (mode 0600). Without it the
@@ -345,6 +354,9 @@ struct SetItem {
     note: Option<String>,
     #[arg(long)]
     provider: Option<String>,
+    /// In an admin batch, take one further line of stdin for this key
+    #[arg(long)]
+    value_stdin: bool,
     /// Caught so that a value passed by mistake is refused, never echoed.
     #[arg(hide = true, num_args = 0.., allow_hyphen_values = true)]
     extra: Vec<String>,
@@ -603,15 +615,6 @@ struct Ctx {
     stop_backend: bool,
 }
 
-enum AdminOwner {
-    Direct(LockFile),
-    Running {
-        client: Client,
-        secret_key: bool,
-        desktop_enrollment: bool,
-    },
-}
-
 /// A vault this process has to itself, unlocked.
 struct Open {
     store: Store,
@@ -627,12 +630,7 @@ impl Drop for Open {
 }
 
 fn prompt(label: &str) -> Result<SecretString> {
-    #[cfg(unix)]
-    let _tty = password::hide_input()
-        .map_err(|_| Fail::new("cannot read the password from the terminal"))?;
-    rpassword::prompt_password(label)
-        .map(SecretString::new)
-        .map_err(|_| Fail::new("cannot read the password from the terminal"))
+    session::secret(label)
 }
 
 /// Writes a new Secret Key to a file that must not exist yet, so a key belonging to another
@@ -873,56 +871,19 @@ impl Ctx {
         Ok(open)
     }
 
-    /// Decide once, before sending any credentials or changes. Never replay a
-    /// request locally if the owner disconnects or refuses it.
-    fn admin_owner(&self) -> Result<AdminOwner> {
-        fs_safe::private_dir(&self.data_dir)?;
-        if self.stop_backend {
-            return Ok(AdminOwner::Direct(self.own()?));
-        }
-        match fs_safe::claim(&self.data_dir, "owner.lock") {
-            Ok(lock) => Ok(AdminOwner::Direct(lock)),
-            Err(Error::Busy) => {
-                let client = self.owner_client();
-                let info = if self.remote.remote {
-                    client
-                        .owner_within("GET", "/human/admin", None, remote::STATUS_TIMEOUT)
-                        .map_err(|e| remote::unavailable(&e.message))?
-                } else {
-                    client.owner("GET", "/human/admin", None)?
-                };
-                Ok(AdminOwner::Running {
-                    client,
-                    secret_key: info["secretKeyRequired"] == true,
-                    desktop_enrollment: info["desktopEnrollment"] == true,
-                })
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn remote<'a>(&self, owner: &'a AdminOwner) -> Result<Option<remote::Wait<'a>>> {
-        if self.password_stdin || self.stop_backend {
-            return Ok(None);
-        }
-        let client = match owner {
-            AdminOwner::Running {
-                desktop_enrollment: true,
-                ..
-            } if !self.remote.remote => return Ok(None),
-            AdminOwner::Running { client, .. } => Some(client),
-            AdminOwner::Direct(_) => None,
-        };
-        self.remote.prepare(client)
-    }
-
     fn admin(&self, command: Admin) -> Result<()> {
-        let owner = self.admin_owner()?;
-        if command.changes_store() && !matches!(command, Admin::Deny { .. }) {
-            emit(&self.execute(owner, None, || Ok(command))?)
-        } else {
-            emit(&self.with_admin(owner, None, |send| send(command))?)
-        }
+        let mut auth = self.authorize(self.admin_owner()?, None)?;
+        emit(&auth.send(command)?)
+    }
+
+    fn with_admin(
+        &self,
+        owner: AdminOwner,
+        password: Option<SecretString>,
+        operation: impl FnOnce(&mut dyn FnMut(Admin) -> Result<Value>) -> Result<Value>,
+    ) -> Result<Value> {
+        let mut auth = self.authorize(owner, password)?;
+        operation(&mut |command| auth.send(command))
     }
 
     fn approvals(&self, cmd: ApprovalsCommand) -> Result<()> {
@@ -968,92 +929,13 @@ impl Ctx {
         })?)
     }
 
-    fn execute(
-        &self,
-        owner: AdminOwner,
-        password: Option<SecretString>,
-        build: impl FnOnce() -> Result<Admin>,
-    ) -> Result<Value> {
-        if let Some(wait) = self.remote(&owner)? {
-            let command = build()?;
-            if let Some(reply) = wait.command(&command, None)? {
-                return Ok(reply);
-            }
-            return self.with_admin(owner, password, |send| send(command));
-        }
-        self.with_admin(owner, password, |send| send(build()?))
-    }
-
-    /// Ask for credentials once for preview and commit. The owner verifies
-    /// each POST independently.
-    fn with_admin(
-        &self,
-        owner: AdminOwner,
-        password: Option<SecretString>,
-        operation: impl FnOnce(&mut dyn FnMut(Admin) -> Result<Value>) -> Result<Value>,
-    ) -> Result<Value> {
-        match owner {
-            AdminOwner::Direct(lock) => {
-                let mut open = self.unlock_owned(self.store()?, lock, password)?;
-                let mut first = true;
-                operation(&mut |command| {
-                    // Reading evidence must never trigger a save or reset a damaged log.
-                    if let Admin::Activity(query) = command {
-                        return Ok(json!(vaultos_sync::activity::read(&open.store, &query)?));
-                    }
-                    // Preserve the usual human-unlock cleanup, except for previews.
-                    if first
-                        && !matches!(
-                            &command,
-                            Admin::Connect { dry_run: true, .. }
-                                | Admin::Pending
-                                | Admin::Reviews
-                                | Admin::ImportEnv { expect: None, .. }
-                                | Admin::ProjectValues(ProjectValues::RemoveEnvironment {
-                                    expect: None,
-                                    ..
-                                })
-                        )
-                    {
-                        let _ = open.store.purge_expired_trash(HUMAN);
-                    }
-                    first = false;
-                    Ok(command.execute(&mut open.store)?)
-                })
-            }
-            AdminOwner::Running {
-                client, secret_key, ..
-            } => {
-                let password = match password {
-                    Some(p) => p,
-                    None => self.passwords(1, false)?.remove(0),
-                };
-                let key = self
-                    .read_secret_key(secret_key)?
-                    .map(|k| k.display())
-                    .unwrap_or_default();
-                operation(&mut |command| {
-                    let request = AdminRequest {
-                        password: password.clone(),
-                        secret_key: key.clone(),
-                        command,
-                    };
-                    let mut body = json!(request);
-                    let reply = client.owner("POST", "/human/admin", Some(&body));
-                    vaultos_core::secret::scrub_json(&mut body);
-                    Ok(reply?)
-                })
-            }
-        }
-    }
-
     /// Callers must check the explicit selection before a noninteractive review.
     /// Keep both the interactive question and its answer on the controlling
     /// terminal, even when a parent redirects stdin, stdout or stderr.
     fn confirm_review(&self, details: &impl serde::Serialize, question: &str) -> Result<()> {
         let details = serde_json::to_string_pretty(details)
             .map_err(|_| Fail::new("Cannot encode the review"))?;
-        self.confirm_summary(&details, question)
+        self.confirm_summary(&visible::json(&details), question)
     }
 
     fn confirm_summary(&self, details: &str, question: &str) -> Result<()> {
@@ -1077,126 +959,6 @@ impl Ctx {
             return Err(Fail::new("Canceled. Nothing changed."));
         }
         Ok(())
-    }
-
-    fn import_env(
-        &self,
-        project: String,
-        file: &Path,
-        dry_run: bool,
-        mut overwrite: Vec<String>,
-        expect: Option<String>,
-    ) -> Result<()> {
-        #[derive(serde::Deserialize, serde::Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Review {
-            project: String,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            environment: Option<String>,
-            created_project: bool,
-            new_keys: Vec<String>,
-            overwritten_keys: Vec<String>,
-            #[serde(skip_serializing)]
-            digest: String,
-        }
-
-        if !file.is_absolute() {
-            return Err(Fail::usage("Specify an absolute file path"));
-        }
-        let contents = vaultos_core::env::read_import(file)?;
-        let owner = self.admin_owner()?;
-        if !dry_run {
-            if let Some(wait) = self.remote(&owner)? {
-                let command = Admin::ImportEnv {
-                    project: project.clone(),
-                    contents: contents.clone(),
-                    expect: expect.clone(),
-                };
-                if let Some(reply) =
-                    wait.command(&command, (!overwrite.is_empty()).then_some(&overwrite))?
-                {
-                    return emit(&reply);
-                }
-            }
-        }
-        let result = self.with_admin(owner, None, |send| {
-            let preview = send(Admin::ImportEnv {
-                environment: self.lookup.environment.clone(),
-                project: project.clone(),
-                contents: contents.clone(),
-                expect: None,
-            })?;
-            if dry_run {
-                return Ok(preview);
-            }
-            if self.password_stdin && overwrite.is_empty() && expect.is_none() {
-                emit(&preview)?;
-                return Err(Fail::usage(
-                    "Nothing imported. With --password-stdin, use --expect DIGEST from a dry run or --overwrite KEY,... for the exact replacements.",
-                ));
-            }
-            let review: Review = serde_json::from_value(preview)
-                .map_err(|_| Fail::new("Invalid import review from the owner"))?;
-            if expect.is_some_and(|digest| digest != review.digest) {
-                return Err(Fail::new(
-                    "The file or target differs from --expect. Review the import again.",
-                ));
-            }
-            if !overwrite.is_empty() {
-                let mut actual = review.overwritten_keys.clone();
-                actual.sort_unstable();
-                overwrite.sort_unstable();
-                if overwrite != actual {
-                    return Err(Fail::new(
-                        "Nothing imported. --overwrite must match overwrittenKeys exactly. Check with --dry-run.",
-                    ));
-                }
-            }
-            self.confirm_review(&review, "Import these keys?")?;
-            // Never reopen the path after review. The owner rechecks this
-            // snapshot against the current project under its store lock.
-            send(Admin::ImportEnv {
-                environment: self.lookup.environment.clone(),
-                project,
-                contents,
-                expect: Some(review.digest),
-            })
-        })?;
-        emit(&result)
-    }
-
-    fn set_item(&self, item: SetItem, edit: bool) -> Result<()> {
-        let SetItem {
-            project,
-            key,
-            note,
-            provider,
-            extra,
-        } = item;
-        if !extra.is_empty() {
-            return Err(Fail::usage(
-                "The value is read from stdin or a hidden prompt; never pass it as an argument",
-            ));
-        }
-        let (password, value) = self.add_input()?;
-        emit(&self.execute(self.admin_owner()?, password, || {
-            let value = match value {
-                Some(v) => v,
-                None => prompt("Value: ")?,
-            };
-            if value.is_empty() {
-                return Err(Fail::usage("No value was received"));
-            }
-            Ok(Admin::Set {
-                environment: self.lookup.environment.clone(),
-                project,
-                key,
-                value,
-                note,
-                provider,
-                edit,
-            })
-        })?)
     }
 
     fn unlock_owned(
@@ -1291,19 +1053,36 @@ impl Ctx {
         let store = self.store()?;
         let password = self.passwords(1, false)?.remove(0);
         let secret_key = self.secret_key(&store)?;
+        emit(&Self::unlock_client(
+            &client,
+            None,
+            &password,
+            secret_key.as_ref(),
+        )?)
+    }
+
+    fn unlock_client(
+        client: &Client,
+        session: Option<&vaultos_core::session::Session>,
+        password: &SecretString,
+        key: Option<&SecretKey>,
+    ) -> Result<Value> {
         let mut body = json!({ "password": password.expose() });
-        if let Some(k) = &secret_key {
+        if let Some(k) = key {
             body["secretKey"] = json!(k.display().expose());
         }
-        let reply = client.owner("POST", "/unlock", Some(&body));
-        if let Some(o) = body.as_object_mut() {
-            for v in o.values_mut() {
-                if let Value::String(s) = v {
-                    zeroize::Zeroize::zeroize(s);
-                }
-            }
-        }
-        emit(&reply?)
+        let reply = match session {
+            Some(current) => client.owner_if_current(
+                current,
+                "POST",
+                "/unlock",
+                Some(&body),
+                Duration::from_secs(30),
+            ),
+            None => client.owner("POST", "/unlock", Some(&body)),
+        };
+        vaultos_core::secret::scrub_json(&mut body);
+        Ok(reply?)
     }
 
     fn owner_route(&self, route: &str) -> Result<()> {
@@ -1472,104 +1251,6 @@ impl Ctx {
     }
 }
 
-/// An omitted dimension keeps the current grant. Resolve it only under the store lock.
-fn selection(values: &[String], all: bool, none: bool, usage: &str) -> Result<Option<Selection>> {
-    match (all, !values.is_empty() || none) {
-        (true, true) => Err(Fail::usage(usage)),
-        (true, false) => Ok(Some(Selection::All)),
-        (false, true) => Ok(Some(Selection::Only(list(values)))),
-        (false, false) => Ok(None),
-    }
-}
-
-fn agents(ctx: &Ctx, cmd: AgentsCommand) -> Result<()> {
-    match cmd {
-        AgentsCommand::List => ctx.admin(Admin::Agents),
-        AgentsCommand::Enroll(enroll) => enroll_agent(ctx, enroll),
-        AgentsCommand::Grant {
-            name,
-            scopes,
-            access,
-            add_projects,
-            remove_projects,
-            environments,
-            no_projects,
-            no_roots,
-            run_commands,
-            no_run_commands,
-        } => {
-            let scopes = scopes.map(|s| list(&[s]));
-            let projects = if add_projects.is_empty() && remove_projects.is_empty() {
-                selection(
-                    &access.projects,
-                    access.all_projects,
-                    no_projects,
-                    "Use either --all-projects or --projects/--no-projects",
-                )?
-                .map(ProjectChange::Replace)
-            } else {
-                Some(ProjectChange::Edit {
-                    add: add_projects,
-                    remove: remove_projects,
-                })
-            };
-            let roots = selection(
-                &access.roots,
-                access.any_root,
-                no_roots,
-                "Use either --any-root or --roots/--no-roots",
-            )?;
-            let commands = (no_run_commands || !run_commands.is_empty()).then_some(run_commands);
-            let environments = environments::grants(&environments)?;
-            if projects.is_none()
-                && roots.is_none()
-                && scopes.is_none()
-                && commands.is_none()
-                && environments.is_empty()
-            {
-                return Err(Fail::usage(
-                    "Specify --scopes, --environments, --add-project/--remove-project, --projects/--all-projects/--no-projects, --roots/--any-root/--no-roots or --run-command/--no-run-commands",
-                ));
-            }
-            ctx.admin(Admin::Grant {
-                name,
-                environments,
-                scopes,
-                projects,
-                roots,
-                commands,
-            })
-        }
-        AgentsCommand::Revoke { name } => ctx.admin(Admin::Revoke { name }),
-    }
-}
-
-fn enroll_agent(ctx: &Ctx, enroll: Enroll) -> Result<()> {
-    let (request, file) = enroll.prepare(&ctx.data_dir)?;
-    let owner = ctx.admin_owner()?;
-    if let AdminOwner::Running {
-        client,
-        desktop_enrollment: true,
-        ..
-    } = &owner
-    {
-        if ctx.remote.remote {
-            return Err(Fail::usage("Request remote approval on an agent server"));
-        }
-        return vaultos_cli::enroll_live(client, &request, &file);
-    }
-    let reply = ctx.execute(owner, None, || Ok(Admin::Enroll(request)))?;
-    let (token, mut out) = Client::take_enrollment(reply)?;
-    write_token(&file, &token).map_err(unsaved_token)?;
-    let reissued = out
-        .as_object_mut()
-        .and_then(|obj| obj.shift_remove("reissued"))
-        .ok_or_else(|| Fail::new("The enrollment summary is incomplete"))?;
-    out["tokenFile"] = json!(file);
-    out["reissued"] = reissued;
-    emit(&out)
-}
-
 fn approver(ctx: &Ctx, cmd: ApproverCommand) -> Result<()> {
     if let ApproverCommand::Set { token_file } = &cmd {
         prepare_private_file(token_file, "--token-file")?;
@@ -1635,6 +1316,23 @@ fn secret_key(ctx: &Ctx, cmd: SecretKeyCommand) -> Result<()> {
     }
 }
 
+fn set_auto_sync(store: &mut Store, enabled: bool, interval: Option<u64>) -> Result<Value> {
+    let mut auto = store
+        .settings()?
+        .get("autoSync")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    auto.insert("enabled".into(), json!(enabled));
+    if let Some(i) = interval {
+        auto.insert("intervalSeconds".into(), json!(i));
+    }
+    let mut patch = serde_json::Map::new();
+    patch.insert("autoSync".into(), Value::Object(auto.clone()));
+    store.update_settings(patch, HUMAN)?;
+    Ok(json!({ "ok": true, "autoSync": auto }))
+}
+
 fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
     let exit = |ok: bool| if ok { Ok(()) } else { Err(Fail::quiet(2)) };
     if let SyncCommand::Now = cmd {
@@ -1653,6 +1351,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
     } else {
         ctx.open()?
     };
+    let password = (!ctx.password_stdin).then_some(&open.password);
     let store = &mut open.store;
     let engine = vaultos_sync::Sync::new(&ctx.data_dir, &repo);
     match cmd {
@@ -1672,16 +1371,24 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&engine.pending(store)?)
         }
         SyncCommand::Pair(args) => {
-            let out = pair::run(&engine, store, args)?;
+            let out = pair::run(&engine, store, args, password)?;
             emit(&out)?;
             exit(out["delivered"] == true)
         }
         SyncCommand::Role { id, role } => {
+            if let (Some(password), Role::Owner) = (password, role) {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"promoteDevice": id, "role": role}))?;
+            }
             let out = engine.set_role(store, &id, role)?;
             emit(&out)?;
             exit(out["delivered"] == true)
         }
         SyncCommand::Approve { id, code, role } => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"approveDevice": id, "role": role}))?;
+            }
             let approval = engine.approve_role(store, &id, &code, role)?;
             emit(&approval)?;
             exit(approval["delivered"] == true)
@@ -1690,6 +1397,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             let bytes = fs_safe::read_regular(&file, 16 * 1024)?;
             let identity: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Fail::new("The identity file is not JSON"))?;
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"trustDevice": identity["id"], "role": role}))?;
+            }
             let approval = engine.trust(store, &identity, &code, role)?;
             emit(&approval)?;
             exit(approval["delivered"] == true)
@@ -1699,6 +1410,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&engine.scope_show(store, &project)?)
         }
         SyncCommand::Scope(ScopeCommand::Set { project, devices }) => {
+            if let Some(password) = password {
+                confirmation::Confirm::Password(password)
+                    .change(&json!({"shareProject": project, "devices": devices}))?;
+            }
             let pushed = engine.scope_set(store, &project, &devices)?;
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
@@ -1771,20 +1486,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         SyncCommand::Resolve(args) => conflicts::resolve(&engine, store, args, ctx.password_stdin),
         SyncCommand::AcceptConflicts => emit(&engine.pull_remote(store, true)?),
         SyncCommand::Auto { state, interval } => {
-            let mut auto = store
-                .settings()?
-                .get("autoSync")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            auto.insert("enabled".into(), json!(state == "on"));
-            if let Some(i) = interval {
-                auto.insert("intervalSeconds".into(), json!(i));
-            }
-            let mut patch = serde_json::Map::new();
-            patch.insert("autoSync".into(), Value::Object(auto.clone()));
-            store.update_settings(patch, HUMAN)?;
-            emit(&json!({ "ok": true, "autoSync": auto }))
+            emit(&set_auto_sync(store, state == "on", interval)?)
         }
         SyncCommand::Now => Ok(()),
     }
@@ -1848,32 +1550,11 @@ fn run(cli: Cli) -> Result<()> {
         Command::Unlock => ctx.unlock(),
         Command::Lock => ctx.owner_route("/lock"),
         Command::Stop => ctx.stop(),
-        Command::Watch(command) => watch::admin(&ctx, command),
-        Command::Job(command) => {
-            if ctx.stop_backend {
-                return Err(Fail::usage(
-                    "Jobs require the running owner. Omit --stop-backend",
-                ));
-            }
-            let owner = ctx.admin_owner()?;
-            if matches!(owner, AdminOwner::Direct(_)) {
-                return Err(Fail::new("Jobs require a running VaultOS owner"));
-            }
-            emit(&ctx.with_admin(owner, None, |send| send(Admin::Job(command.into())))?)
-        }
+        Command::Admin(options) => session::run(&ctx, options),
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
+        Command::Watch(command) => watch::admin(&ctx, command),
         Command::Audit(args) => audit::run(&ctx, args),
-        Command::Projects => ctx.admin(Admin::Projects),
-        Command::Project(command) => ctx.admin(match command {
-            ProjectCommand::Show { project } => Admin::Project { project },
-            ProjectCommand::Create { name } => Admin::CreateProject { name },
-            ProjectCommand::Rename { project, name } => Admin::RenameProject { project, name },
-            ProjectCommand::Delete { project, yes } => Admin::DeleteProject {
-                project,
-                confirmed: yes,
-            },
-        }),
         Command::Env(command) => command.run(&ctx),
         Command::Link {
             project,
@@ -1895,30 +1576,6 @@ fn run(cli: Cli) -> Result<()> {
                 name,
             }))
         }
-        Command::Keys { project } => ctx.admin(Admin::Keys {
-            project,
-            lookup: ctx.lookup.clone(),
-        }),
-        Command::Show { project, key } => ctx.admin(Admin::Show {
-            project,
-            key,
-            lookup: ctx.lookup.clone(),
-        }),
-        Command::Add(item) => ctx.set_item(item, false),
-        Command::Edit(item) => ctx.set_item(item, true),
-        Command::Remove { project, key, yes } => ctx.admin(Admin::Remove {
-            project,
-            key,
-            environment: ctx.lookup.environment.clone(),
-            confirmed: yes,
-        }),
-        Command::Import {
-            project,
-            file,
-            dry_run,
-            overwrite,
-            expect,
-        } => ctx.import_env(project, &file, dry_run, overwrite, expect),
         Command::Inject {
             project,
             file,
@@ -2044,18 +1701,13 @@ fn run(cli: Cli) -> Result<()> {
             };
             say(generate(&recipe)?.value.expose())
         }
-        Command::Agents(c) => agents(&ctx, c),
-        Command::Connect(c) => connect::run(&ctx, c),
         Command::Approvals(c) => ctx.approvals(c),
-        Command::Requests => ctx.admin(Admin::AccessRequests),
-        Command::Approve { ids, all } => connect::decide(&ctx, ids, all, true),
-        Command::Deny { ids } => connect::decide(&ctx, ids, false, false),
-        Command::Pending { command } => pending::run(&ctx, command),
         Command::Approver(c) => approver(&ctx, c),
         Command::SecretKey(c) => secret_key(&ctx, c),
         Command::Sync(c) => sync(&ctx, c),
         Command::Ssh(c) => ssh(&ctx, c),
         Command::Browser(c) => browser(c),
+        command => admin::once(&ctx, command),
     }
 }
 
@@ -2632,7 +2284,24 @@ impl Ctx {
 
 fn main() -> ExitCode {
     vaultos_core::hardening::harden_process();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // Clap diagnostics can quote an untrusted option or argument. Use
+        // its usual help and layout unless an argument needs escaping.
+        Err(error)
+            if error.use_stderr()
+                && std::env::args_os().any(|arg| {
+                    matches!(
+                        visible::text(&arg.to_string_lossy()),
+                        std::borrow::Cow::Owned(_)
+                    )
+                }) =>
+        {
+            eprintln!("{}", visible::text(&error.to_string()));
+            return ExitCode::from(2);
+        }
+        Err(error) => error.exit(),
+    };
     let remote = cli.remote.remote;
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
@@ -2640,7 +2309,7 @@ fn main() -> ExitCode {
             if remote {
                 remote::error(&f);
             } else if !f.message.is_empty() {
-                eprintln!("vaultos: {}", f.message);
+                eprintln!("vaultos: {}", visible::text(&f.message));
             }
             ExitCode::from(f.code)
         }

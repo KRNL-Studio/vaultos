@@ -51,12 +51,19 @@ pub(super) fn compare(expected: &str, confirmed: &str) -> Result<()> {
 
 impl Sync {
     pub fn init(&self, store: &mut Store, label: &str) -> Result<Value> {
+        self.init_group(store, label, false)
+    }
+
+    fn init_group(&self, store: &mut Store, label: &str, require_group: bool) -> Result<Value> {
         let _held = self.try_hold()?;
         validate::text(label, "machine label", 100, false)?;
         if label.contains(char::is_control) {
             return Err(SyncError::plain("Invalid machine label"));
         }
         let fresh = !self.dir(MARKER).exists();
+        if require_group && fresh {
+            return Err(SyncError::plain("Expected an existing sync repository"));
+        }
         self.ensure_dirs()?;
         if store.sync_keys()?.is_some() {
             let keys = self.keys(store)?;
@@ -160,6 +167,62 @@ impl Sync {
         Ok(out)
     }
 
+    /// Local, verified progress for the headless setup command. An admission
+    /// pin alone is insufficient. The first verified pull also records the
+    /// recipient list in the authenticated index.
+    pub fn server_info(&self, store: &Store) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let mut info = json!({
+            "repo": self.repo,
+            "autoSync": store.settings()?.get("autoSync").is_some_and(|a| a["enabled"] == true),
+        });
+        if store.sync_keys()?.is_some() {
+            let keys = self.keys(store)?;
+            info["identity"] = self.identity(store)?;
+            info["needsSponsor"] = json!(keys.anchor.is_none());
+            info["synced"] = json!(self.read_index(&keys)?.recipients_hash.is_some());
+        }
+        Ok(info)
+    }
+
+    /// Resume between cloning an existing group and saving our identity.
+    /// Never repoint a checkout or bootstrap an owner on the server.
+    pub fn join_server(&self, store: &mut Store, url: &str, label: &str) -> Result<()> {
+        if !self.git.is_repo() {
+            self.prepare_pairing(store, url, label, true)?;
+        } else {
+            let url = git::validate_url(url).map_err(SyncError::plain)?;
+            if !self.git.matches_origin(url) || !self.dir(MARKER).is_file() {
+                return Err(SyncError::plain(
+                    "Expected the existing sync group at the same Git address",
+                ));
+            }
+            self.git.ensure_author().map_err(SyncError::plain)?;
+            self.init_group(store, label, true)?;
+        }
+        Ok(())
+    }
+
+    /// init saves the secret keys before writing the signed public request.
+    /// Recover just that missing file after interruption, never an existing
+    /// request, a retired device, or a member of the group.
+    pub fn resume_request(&self, store: &Store) -> Result<()> {
+        let _held = self.try_hold()?;
+        let keys = self.keys(store)?;
+        let file = self.machine(&keys.machine_id);
+        if regular_file(&file, true, MAX_SMALL)?.is_none() {
+            let auth = self.read_history()?;
+            if keys.group.as_deref() != Some(auth.root())
+                || auth.retired.contains_key(&keys.machine_id)
+                || auth.devices.contains_key(&keys.machine_id)
+            {
+                return Err(SyncError::plain("This device cannot request pairing"));
+            }
+            write_json(&file, &keys.request())?;
+        }
+        Ok(())
+    }
+
     pub fn setup(&self, store: &mut Store, url: &str, label: &str) -> Result<Value> {
         self.prepare_pairing(store, url, label, false)
     }
@@ -178,10 +241,7 @@ impl Sync {
             return Err(SyncError::plain("This vault already has a sync identity"));
         }
         let joined = git::prepare(&self.repo, url, require_group).map_err(SyncError::plain)?;
-        if joined && !self.dir(MARKER).exists() {
-            return Err(SyncError::plain("Expected an existing sync repository"));
-        }
-        let identity = self.init(store, label)?;
+        let identity = self.init_group(store, label, joined || require_group)?;
         Ok(json!({ "joined": joined, "identity": identity }))
     }
 
@@ -222,6 +282,18 @@ impl Sync {
         }
         Ok(json!({ "pending": out, "joining": joining,
             "awaitingApproval": !joining && !auth.devices.contains_key(&keys.machine_id) }))
+    }
+
+    /// A guided server setup collects the code before stopping the service.
+    /// Use it to select a unique sponsor without prompting while stopped.
+    /// approve_role verifies the code against the current signed record again.
+    pub fn sponsor_for_code(waiting: &Value, confirmed: &str) -> Option<String> {
+        let mut matches = waiting["pending"].as_array()?.iter().filter_map(|device| {
+            compare(device["code"].as_str()?, confirmed).ok()?;
+            device["id"].as_str()
+        });
+        let id = matches.next()?;
+        matches.next().is_none().then(|| id.to_owned())
     }
 
     /// Check the request before offering any scope changes. Admission

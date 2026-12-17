@@ -4,11 +4,7 @@
 
 #![allow(clippy::unwrap_used, reason = "test")]
 
-#[path = "support/terminal.rs"]
-mod terminal;
-
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -94,23 +90,9 @@ impl Env {
             .env_remove("VAULTOS_SYNC_REPO")
             .env_remove("VAULTOS_AGENT_TOKEN")
             .env_remove("VAULTOS_AGENT_TOKEN_FILE")
-            .env_remove("VAULTOS_AGENT")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env_remove("VAULTOS_AGENT");
         cmd.envs(vars.iter().copied());
-        let mut child = cmd.spawn().unwrap();
-        // A command that does not read stdin may have exited already; its result tells.
-        let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        if let Err(e) = written {
-            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-        }
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(out.stdout).unwrap(),
-            stderr: String::from_utf8(out.stderr).unwrap(),
-        }
+        terminal::piped(&mut cmd, stdin)
     }
 
     fn human(&self, args: &[&str], stdin: &str) -> Out {
@@ -1888,6 +1870,7 @@ fn interrupt_during_rotation_waits_for_both_replacements_and_cleanup() {
     use nix::sys::signal::{kill, Signal};
     use nix::unistd::Pid;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::process::ExitStatusExt;
     use vaultos_core::fs_safe;
     let env = Env::with_vault();
@@ -2332,3 +2315,11 @@ mod onboarding;
 mod remote;
 #[path = "cli/activity.rs"]
 mod activity;
+#[path = "cli/sessions.rs"]
+mod sessions;
+#[path = "cli/terminal.rs"]
+mod terminal;
+
+#[cfg(target_os = "linux")]
+#[path = "cli/setup.rs"]
+mod setup;

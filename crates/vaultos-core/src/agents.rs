@@ -259,6 +259,54 @@ pub(crate) fn check_commands(commands: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+fn grant_roots(data_dir: &Path, roots: &[String]) -> Result<Vec<String>> {
+    if roots.len() > 100 {
+        return Err(Error::invalid("Invalid agent access"));
+    }
+    let data =
+        std::fs::canonicalize(data_dir).map_err(Error::io("cannot resolve the data directory"))?;
+    let mut folders: Vec<String> = Vec::new();
+    for r in roots {
+        let choose = || Error::invalid("Choose an existing absolute folder");
+        let path = Path::new(r);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(choose());
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| choose())?;
+        if canonical.parent().is_none() || data == canonical || data.starts_with(&canonical) {
+            return Err(Error::invalid(
+                "Choose a project folder, not a folder containing the vault",
+            ));
+        }
+        let s = canonical.to_string_lossy().into_owned();
+        if !folders.contains(&s) {
+            folders.push(s);
+        }
+    }
+    Ok(folders)
+}
+
+/// Validate the parts of a grant that need no unlocked state. A batch can
+/// create projects and agents before granting them. Resolve those under the
+/// store lock at execution, which also repeats these checks.
+pub fn validate_grant_options(
+    data_dir: &Path,
+    scopes: Option<&[String]>,
+    roots: Option<&Selection>,
+    commands: Option<&[String]>,
+) -> Result<()> {
+    if let Some(scopes) = scopes {
+        check_scopes(scopes)?;
+    }
+    if let Some(Selection::Only(roots)) = roots {
+        grant_roots(data_dir, roots)?;
+    }
+    if let Some(commands) = commands {
+        check_commands(commands)?;
+    }
+    Ok(())
+}
+
 fn not_found() -> Error {
     Error::not_found("Agent not found")
 }
@@ -344,30 +392,8 @@ impl Store {
         projects: &[String],
         roots: &[String],
     ) -> Result<(Vec<String>, Vec<String>)> {
-        if roots.len() > 100 {
-            return Err(Error::invalid("Invalid agent access"));
-        }
         let ids = self.grant_project_ids(projects)?;
-        let data = std::fs::canonicalize(self.data_dir())
-            .map_err(Error::io("cannot resolve the data directory"))?;
-        let mut folders: Vec<String> = Vec::new();
-        for r in roots {
-            let choose = || Error::invalid("Choose an existing absolute folder");
-            let path = Path::new(r);
-            if !path.is_absolute() || !path.is_dir() {
-                return Err(choose());
-            }
-            let canonical = std::fs::canonicalize(path).map_err(|_| choose())?;
-            if canonical.parent().is_none() || data == canonical || data.starts_with(&canonical) {
-                return Err(Error::invalid(
-                    "Choose a project folder, not a folder containing the vault",
-                ));
-            }
-            let s = canonical.to_string_lossy().into_owned();
-            if !folders.contains(&s) {
-                folders.push(s);
-            }
-        }
+        let folders = grant_roots(self.data_dir(), roots)?;
         Ok((ids, folders))
     }
 

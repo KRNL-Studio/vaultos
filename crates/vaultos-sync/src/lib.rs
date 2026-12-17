@@ -21,7 +21,7 @@ use authority::{Authority, Change, Device, History, AUTHORITY};
 pub use conflicts::{
     Choice, Conflict, ConflictChoice, ConflictReview, ConflictSide, Resolution, Side,
 };
-pub use git::GitRepo;
+pub use git::{validate_url, GitRepo};
 pub use scope::MigrationReview;
 use scope::{project_tag, scope_error, Scopes, Transition};
 

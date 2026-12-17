@@ -254,6 +254,10 @@ impl AutoSync {
         self.wake.notify_one();
     }
 
+    pub(crate) fn server_info(&self, store: &Store) -> Result<Value, SyncError> {
+        Sync::new(store.data_dir(), &self.repo).server_info(store)
+    }
+
     /// Everything, for the owner.
     pub fn status(&self) -> Value {
         let s = self.st();

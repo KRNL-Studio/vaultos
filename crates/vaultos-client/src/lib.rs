@@ -541,6 +541,24 @@ impl Client {
         )
     }
 
+    /// Bind a multi-step human operation to the original owner.
+    pub fn owner_if_current(
+        &self,
+        original: &Session,
+        method: &str,
+        route: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        if Session::read(&self.data_dir).as_ref() != Some(original) {
+            return Err(ClientError::new(
+                Code::NotRunning,
+                "The VaultOS owner changed or stopped",
+            ));
+        }
+        send(original, method, route, body, None, timeout)
+    }
+
     /// Ask the desktop to review enrollment without sending any agent credential.
     /// Take the new token out of the JSON before returning the public summary.
     pub fn request_enrollment(&self, enrollment: &Enrollment) -> Result<(SecretString, Value)> {
@@ -669,7 +687,7 @@ fn send_with(
     let mut headers = vec![("Authorization", bearer.as_str())];
     headers.extend_from_slice(extra);
     let payload = body
-        .map(|b| serde_json::to_vec(b).map(Zeroizing::new))
+        .map(vaultos_core::secret::encode_json)
         .transpose()
         .map_err(|_| ClientError::new(Code::Refused, "The request could not be encoded"))?;
     let r = http::request(

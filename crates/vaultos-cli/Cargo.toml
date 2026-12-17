@@ -14,8 +14,10 @@ workspace = true
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
-nix = { version = "0.32", features = ["signal", "term", "fs"] }
-rpassword = "7"
+# Terminal readiness, suspend-aware clocks and signal handling.
+nix = { version = "0.32", features = ["fs", "signal", "term", "poll", "time"] }
+# Quote-aware splitting only. Never execute a session line in a shell.
+shlex = "2"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 # Preserve unrelated Codex settings and comments when registering VaultOS.

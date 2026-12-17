@@ -13,8 +13,13 @@ use vaultos_core::agents::AccessReview;
 use vaultos_daemon::enrollment::Review;
 use vaultos_daemon::server::{run_embedded, Config, Handle};
 
-fn fixture() -> Env {
+pub(super) fn fixture() -> Env {
     let env = Env::with_vault();
+    install_tools(&env);
+    env
+}
+
+pub(super) fn install_tools(env: &Env) {
     let bin = env.root.join("tools with spaces");
     fs::create_dir(&bin).unwrap();
     let cli = env!("CARGO_BIN_EXE_vaultos");
@@ -22,22 +27,17 @@ fn fixture() -> Env {
     if fs::hard_link(cli, &local).is_err() {
         // Across filesystems, copy in a child. A concurrent fork in this test
         // process could otherwise inherit the writer and cause ETXTBSY on exec.
-        assert!(Command::new("cp")
-            .arg(cli)
-            .arg(&local)
-            .status()
-            .unwrap()
-            .success());
+        let copied = super::terminal::piped(Command::new("cp").arg(cli).arg(&local), "");
+        assert_eq!(copied.code, 0);
     }
     // The MCP executable is registered, never started by the setup command.
     // This also works when only the vaultos-cli package is built.
     for helper in ["vaultos-mcp", "vaultos-agent"] {
         symlink(env!("CARGO_BIN_EXE_vaultos-agent"), bin.join(helper)).unwrap();
     }
-    env
 }
 
-fn connect(env: &Env, args: &[&str]) -> Out {
+pub(super) fn connect(env: &Env, args: &[&str]) -> Out {
     configured_connect(env, args, "", "")
 }
 
@@ -60,7 +60,7 @@ fn configured_connect(env: &Env, args: &[&str], claude_dir: &str, codex_home: &s
     )
 }
 
-fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
+pub(super) fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
     let cfg = Config {
         data_dir: env.data.clone(),
         idle_lock: None,
@@ -69,15 +69,17 @@ fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
         confirm: None,
     };
     let (ready, handle) = mpsc::channel();
-    let daemon = std::thread::spawn(move || {
-        tokio::runtime::Runtime::new()
+    let (finished, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()))
+            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()));
+        let _ = finished.send(result);
     });
     let handle = handle.recv_timeout(Duration::from_secs(10)).unwrap();
     test(&handle);
     handle.shutdown();
-    daemon.join().unwrap().unwrap();
+    done.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
 }
 
 fn config(path: &Path) -> Value {
@@ -87,22 +89,21 @@ fn config(path: &Path) -> Value {
 /// Give the CLI its own controlling terminal, with all three standard streams
 /// redirected. A piped "y" must never answer the terminal question.
 fn interactive(env: &Env, args: &[&str], answer: &str, review: impl FnOnce(&str)) -> Out {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vaultos"));
-    command
-        .env_clear()
-        .env("HOME", &env.root)
-        .env("VAULTOS_DATA_DIR", &env.data)
-        .current_dir(&env.work)
-        .args(args);
-    let out = super::terminal::interact(&mut command, PW, |tty| {
-        review(&tty.until("[y/N] "));
-        tty.reply(answer);
-    });
-    Out {
-        code: out.status.code().unwrap_or(-1),
-        stdout: String::from_utf8(out.stdout).unwrap(),
-        stderr: String::from_utf8(out.stderr).unwrap(),
+    let mut command = super::terminal::command(env);
+    command.args(args);
+    let mut tty = super::terminal::Pty::redirected(command, b"y\n");
+    tty.until("Master password: ");
+    tty.line(PW);
+    let approves = args.first() == Some(&"approve");
+    tty.until(if approves { " to confirm: " } else { "[y/N] " });
+    review(tty.output());
+    if approves && answer == "yes" {
+        let code = super::terminal::confirmation_code(tty.output()).to_owned();
+        tty.line(&code);
+    } else {
+        tty.line(answer);
     }
+    tty.finish_redirected()
 }
 
 #[test]

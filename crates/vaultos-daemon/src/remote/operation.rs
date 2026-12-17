@@ -4,7 +4,7 @@
 //! only for this particular pending operation.
 
 use crate::access::{Access, Revocations};
-use crate::server::try_encode;
+use vaultos_core::secret::encode_json as try_encode;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

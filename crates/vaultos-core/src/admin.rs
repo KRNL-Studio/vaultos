@@ -33,6 +33,10 @@ pub struct Request {
     pub password: SecretString,
     #[serde(default, with = "secret")]
     pub secret_key: SecretString,
+    /// Optional precondition, never authorization. A multi-command CLI must
+    /// stop if this owner locked (even if it was immediately unlocked again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_unlocked: Option<String>,
     pub command: Admin,
 }
 
@@ -195,6 +199,7 @@ pub enum Admin {
         enabled: bool,
     },
     Watch(WatchQuery),
+    ServerInfo,
     Enroll(Enrollment),
     Grant {
         name: String,
@@ -334,6 +339,7 @@ impl Admin {
                 | Self::Reviews
                 | Self::Activity(_)
                 | Self::Watch(_)
+                | Self::ServerInfo
                 | Self::Pending
         )
     }
@@ -512,6 +518,9 @@ impl Admin {
             }
             Self::Watch(_) => {
                 return Err(Error::invalid("Watches require a running VaultOS owner"))
+            }
+            Self::ServerInfo => {
+                return Err(Error::invalid("Server status requires a running owner"))
             }
             Self::Job(_) => return Err(Error::invalid("Jobs require a running VaultOS owner")),
             Self::Activity(_) => {
