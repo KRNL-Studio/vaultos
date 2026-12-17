@@ -342,8 +342,19 @@
     }
   },
   {
+    "name": "request_status",
+    "description": "Check this agent's own pending request by id from request_access or the approval field of an agent key write. A completed result is returned once. Never submit another request just to poll.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" }
+      },
+      "required": [ "id" ]
+    }
+  },
+  {
     "name": "request_access",
-    "description": "Ask the human for temporary scopes on one project, for 1 to 60 minutes (default 15). The human confirms in the VaultOS app (Touch ID or its dialog), so ask only when the user's task needs it and say why in reason. The project may not exist yet: the human is told it will be created, and confirming creates it. The grant covers that project only and ends early if the vault locks. Ask this instead of failing when a call is refused for a missing scope or an unapproved project. If refused, do not ask again in a loop: tell the user what access you need.",
+    "description": "Ask the human for scopes on one project when the task needs them. Give a value-free reason. Local approval lasts 1 to 60 minutes (default 15). A paired server can return pending with an id for request_status. A remote owner chooses once, one hour or until revoked. Approval can create a missing project. If refused, explain what you need and stop asking.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -392,7 +403,7 @@
   },
   {
     "name": "list_pending",
-    "description": "List agent-added keys that are waiting for human approval before they will be written into any .env by inject_secrets. A key you added appears here until the user approves it in the Vault OS app.",
+    "description": "List this agent’s own keys that still require approval before injection.",
     "inputSchema": {
       "type": "object",
       "properties": {}

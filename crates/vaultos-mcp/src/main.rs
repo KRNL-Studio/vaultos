@@ -142,6 +142,7 @@ fn call(client: &Client, name: &str, a: &JsonObject) -> Result<Value, String> {
             Some(pick(&[("project", "project"), ("key", "key")])),
         ),
         "whoami" => send("GET", "/whoami", None),
+        "request_status" => send("POST", "/remote/status", Some(pick(&[("id", "id")]))),
         "request_access" => send(
             "POST",
             "/access/request",

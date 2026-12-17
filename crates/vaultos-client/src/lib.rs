@@ -497,6 +497,45 @@ impl Client {
         send(&session, method, route, body, None, REQUEST_TIMEOUT)
     }
 
+    /// An immediate owner call, without the normal daemon startup grace
+    /// period. For approval preflight and submission against a live session.
+    pub fn owner_within(
+        &self,
+        method: &str,
+        route: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let session = Session::read(&self.data_dir)
+            .ok_or_else(|| ClientError::new(Code::NotRunning, messages::NOT_RUNNING))?;
+        send(&session, method, route, body, None, timeout)
+    }
+
+    /// Poll an existing approval on a bounded clock. Do not spend the usual
+    /// daemon startup grace period on every poll. An agent must present its
+    /// own token. A local admin caller instead presents its private ticket.
+    pub fn approval_status(&self, body: &Value, timeout: Duration) -> Result<Value> {
+        let session = Session::read(&self.data_dir)
+            .ok_or_else(|| ClientError::new(Code::NotRunning, messages::NOT_RUNNING))?;
+        let agent = if body.get("ticket").is_some() {
+            None
+        } else {
+            Some(
+                self.token
+                    .as_ref()
+                    .ok_or_else(|| ClientError::new(Code::Token, messages::NO_TOKEN))?,
+            )
+        };
+        send(
+            &session,
+            "POST",
+            "/remote/status",
+            Some(body),
+            agent,
+            timeout,
+        )
+    }
+
     /// Ask the desktop to review enrollment without sending any agent credential.
     /// Take the new token out of the JSON before returning the public summary.
     pub fn request_enrollment(&self, enrollment: &Enrollment) -> Result<(SecretString, Value)> {

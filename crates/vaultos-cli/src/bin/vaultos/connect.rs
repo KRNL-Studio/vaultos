@@ -40,7 +40,7 @@ pub(super) struct Connect {
     name: Option<String>,
     /// Show the exact config edits and pending grants without changing them
     #[arg(long, conflicts_with = "stop_backend")]
-    dry_run: bool,
+    pub(super) dry_run: bool,
 }
 
 fn check_directory(dir: &Path) -> Result<()> {
@@ -102,14 +102,17 @@ pub(super) fn run(ctx: &Ctx, connect: Connect) -> Result<()> {
     }
     let owner = ctx.admin_owner()?;
     let live = matches!(&owner, super::AdminOwner::Running { .. });
-    let reply = ctx.execute(owner, None, || {
-        Ok(Admin::Connect {
-            name,
-            projects,
-            token,
-            dry_run,
-        })
-    })?;
+    let command = Admin::Connect {
+        name,
+        projects,
+        token,
+        dry_run,
+    };
+    let reply = if dry_run {
+        ctx.with_admin(owner, None, |send| send(command))?
+    } else {
+        ctx.execute(owner, None, || Ok(command))?
+    };
     let mut summary = if reply.get("token").is_some() {
         let (token, out) = Client::take_enrollment(reply)?;
         if dry_run {
@@ -171,7 +174,15 @@ pub(super) fn decide(ctx: &Ctx, ids: Vec<String>, all: bool, approve: bool) -> R
             "Cannot use --all with --password-stdin. Pass explicit request IDs from vaultos requests.",
         ));
     }
-    let result = ctx.with_admin(ctx.admin_owner()?, None, |send| {
+    let owner = ctx.admin_owner()?;
+    if approve {
+        if let Some(wait) = ctx.remote(&owner)? {
+            if let Some(reply) = wait.approve(&ids, all)? {
+                return emit(&reply);
+            }
+        }
+    }
+    let result = ctx.with_admin(owner, None, |send| {
         let mut reviews: Vec<AccessReview> =
             serde_json::from_value(send(Admin::AccessRequests)?)
                 .map_err(|_| Fail::new("Invalid access request list from the owner"))?;
