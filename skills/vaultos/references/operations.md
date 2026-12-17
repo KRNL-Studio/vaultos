@@ -54,6 +54,15 @@ The human can repeat `vaultos connect TOOL --project P` to request more projects
 Check `whoami` again after approval. These permanent requests are separate
 from temporary `request_access` grants and pending keys.
 
+Each agent-created or edited key waits for injection approval, including
+edits to a previously approved or delegated key. Use `list_pending` to check
+your own scope. Direct the human to **Projects → Needs your review** or
+`vaultos pending` for keys and access requests across projects. Only the
+human uses `vaultos pending approve ID1 ID2` or `vaultos pending decline ID1 ID2`
+with the displayed key IDs. Both accept `--all` on a terminal. With
+`--password-stdin`, the human must specify IDs. Changed versions are
+skipped and need a fresh review. Key decisions do not grant project access.
+
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
 Import creates its project only with `createProject: true` and only when no project of that name exists; an existing unapproved project stays refused. Inspect its `keys` and `refused` results;
@@ -369,9 +378,12 @@ undelivered push warning and the last full sync time intact. Polling
 continues when hints cannot be delivered. Do not expose a public listener
 or change network settings for this. `vaultos sync now` asks the running
 owner for one round without a password. If `vault_status` shows a halted state such as `CONFLICTS_PENDING`,
-report it; accepting conflicts is a human review step, never something to
-automate. An agent's `vault_status` shows only the sync state and flags; the
-reason for a halt is in `vaultos status`.
+report it to the human. They can open **Settings → Sync → Review conflicts**
+or use `vaultos sync conflicts --json` and `vaultos sync resolve` with exclusive
+vault access. Only the human chooses which versions to keep. A changed
+review needs fresh confirmation. Never reveal either side, resolve conflicts
+or run `accept-conflicts` on an agent's behalf. `vault_status` shows only
+the sync state and flags. The reason for a halt is in `vaultos status`.
 
 For requested uninstall, disable background access or Lock, have the human turn
 off Open at login if it is on, quit the identified preview from its menu bar item

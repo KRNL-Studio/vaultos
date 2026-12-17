@@ -73,11 +73,27 @@ between the native picker and confirmation. `renderer/reviews.js` receives an
 opaque ID and key lists. A changed target, a new preview or a lock invalidates
 the old review.
 
+`vaultos-core/src/store/reviews.rs` creates owner-only key IDs bound to the
+displayed metadata, exact revision and sealed value. The CLI and desktop
+submit selected IDs. The store checks them again, skips stale rows and
+saves the rest together. The agent API retains its scoped pending list.
+
+`vaultos-sync/src/conflicts.rs` uses the same verified merge as an ordinary
+pull. Local keyed IDs let the owner carry over unchanged selections across
+a refresh. A separate digest binds the whole decision to the vault snapshot
+and verified checkout. A confirmed resolution goes through the normal
+encrypted store, signed manifest, counter and Git delivery paths.
+
 ## Desktop
 
 `main.rs` builds the Tauri app; `commands.rs` holds the two commands the pages call, `vault` for the main window and `quick` for Quick Access. `from_page` accepts a call only from its own window label at its own page (`index.html` or `quick.html` on the app's origin), so Quick Access cannot reach settings, agents or sync, and every non-public call needs the human's unlock and resets the idle timer. `renderer/tauri-bridge.js` gives the pages the `window.vault` / `window.quick` objects they use, over those commands. The pages never receive a value unless the human reveals or edits it; copies go through `platform.rs`, which on macOS writes concealed, transient, current-host-only pasteboard data and clears it only if unchanged.
 
 `app.rs` keeps the state and lock rules. Unlocking claims `owner.lock` by starting the daemon's server in-process (`run_embedded`), so enrolled agents are served while the window is unlocked; the window's own calls reach the store through the server's handle, never the socket. Every lock bumps a generation, so an unlock still waiting (for its turn, for Touch ID, for another process to hand over the vault) cannot finish after a later Lock. A full Lock stops the server, clears the window, Quick Access and the clipboard, and, for Lock and the hard lock policy's screen lock, sleep and idle, writes the `locked` block and removes the remembered password. Closing the window locks without the block. A soft lock only locks the window. Human-only actions pass `gate`, which requires a recent Touch ID or master-password confirmation when `touchId.humanActions` is on.
+
+The main window's `review-center.js` hosts separate review sections for keys
+and agent access. `conflicts.js` presents both sides of sync conflicts.
+`commands/reviews.rs` gates reveals and requires fresh confirmation for each
+key batch or complete conflict decision. Quick Access has no review commands.
 
 `ui.rs` owns the windows, the menu bar item, the application menu, the Quick Access shortcut, notifications and the watch loop (every 2 seconds: idle, screen lock, a gap in its own clock after sleep, and a server that stopped underneath). `platform.rs` adds the macOS will-sleep and session-resign observers, Touch ID through LocalAuthentication, `enclave.rs` the Touch ID unlock's password copy sealed to a Secure Enclave key, and logind's `LockedHint` on Linux. `keyring.rs` stores the remembered password and the Secret Key in the macOS Keychain (Security framework) or the Secret Service (`secret-tool`), in the preview's namespace, with no plaintext fallback. `prefs.rs` validates the plaintext `desktop-prefs.json`, `login.rs` writes the opt-in LaunchAgent or XDG autostart entry, `search.rs` ranks metadata without values, `export.rs` writes the encrypted PDF export, `items.rs` handles the Trash, generator, one-time code, attachment, version, Watchtower, breach-check and import calls (with `renderer/items.js` on the page side), and `settings.rs` validates the vault's encrypted settings.
 

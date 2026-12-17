@@ -257,14 +257,16 @@ See the [threat model](../SECURITY.md#sync-format-4).
 | `vaultos sync push` | Encrypts local changes, signs, commits known paths, pushes and verifies the remote ref. Exits 2 unless delivered |
 | `vaultos sync pull` | Fetches, verifies and merges, stopping on concurrent edits |
 | `vaultos sync plan` | Previews the local checkout by project and key name without values |
-| `vaultos sync accept-conflicts` | Fetches and merges after you review and accept the conflict winners |
+| `vaultos sync conflicts [--json]` | Fetches and verifies both versions for each conflict, with values hidden |
+| `vaultos sync resolve` | Reviews the whole set, saves the confirmed choices together and pushes |
+| `vaultos sync accept-conflicts` | Keeps the automatic winners from the latest pull. Follow with `vaultos sync push` |
 | `vaultos sync now` | Asks the running unlocked process for a full round, retrying a halt |
 | `vaultos sync auto off` | Turns off automatic rounds and the nudge listener |
 
 A one-sided edit normally merges automatically. Concurrent edits require
-review. Back up both devices and inspect `sync plan`. The higher revision
-wins, then the later edit time, with deterministic tie breaking. A project
-or key name already used by another id stops the merge. Before applying
+[review](#review-conflicts). The older `accept-conflicts` shortcut uses
+the higher revision, then the later edit time, with deterministic tie
+breaking. A project or key name already used by another id stops the merge. Before applying
 changes in a single save, a pull backs up `vault.enc` under `backups/`,
 keeping the latest 20 copies and any from the last 30 days.
 
@@ -280,6 +282,63 @@ Git commands use no hooks or interactive prompts. Over SSH, VaultOS can reuse
 a connection for five minutes using a private control socket. An existing
 `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand` takes precedence. Network
 waits in automatic rounds leave the vault available to agents.
+
+## Review conflicts
+
+When sync stops with `CONFLICTS_PENDING`, open **Settings → Sync → Review
+conflicts**, or run `vaultos sync conflicts` and then `vaultos sync resolve`
+in a terminal. Each side shows the project, key, device and change time.
+The device on the other side is the verified writer of the sync file.
+The comparison names changed fields. Values, passwords and concealed fields
+show only whether they match. **Reveal** uses the desktop's usual check.
+In the terminal, `show local` and `show remote` display values on the
+controlling terminal only. Each reveal is audited.
+
+- **Keep this device’s version** (`local`) or **Keep the other version**
+  (`remote`) keeps that side's edits, rename or deletion.
+- **Keep both** (`both`) leaves the local edit at the original ID and saves
+  the other edit at the displayed name, such as `API_KEY_COPY` or
+  `API_KEY_COPY_2`. For a deletion versus an edit, it keeps the deletion
+  at the original ID and saves the edit under the new name. The copy is
+  human-owned and has no delegated editors. A pending value stays pending.
+  Attachment files are bound to their original item and do not travel
+  with a copy.
+- **Use the newer version for all** (`n`) uses the edit or deletion time
+  on each item. Check the selections if the clocks differ. Equal times
+  use the automatic winner.
+
+Confirm the complete set to save it. Until then the vault is unchanged.
+A review fetches the checkout and advances verified rollback protection.
+Confirmation fetches again and checks the vault, both versions, the proposed
+names, device membership and project permissions. A changed review saves
+nothing. The desktop and terminal keep selections for unchanged comparisons.
+Review the changed ones, then confirm the full set again.
+
+A confirmed merge saves once, including ordinary incoming changes, then
+uses the normal signed push. Look for `delivered: true`. If delivery fails
+after a save, check `vaultos sync status` and retry delivery with
+`vaultos sync push`. Avoid replaying a decision. Other devices still need
+to pull. On the deciding device, use the item's **Versions** to recover
+the other edit or **Trash** to recover an item moved there. Permanent
+deletions remove the item and its history. Use **Keep both** if you also
+want the edited value, or retain the pre-merge backup.
+
+For an explicit decision, copy the digest and **every** item ID from one
+`vaultos sync conflicts --json` result on this device. For example, for
+two conflicts use the following command with your reviewed IDs.
+
+```sh
+vaultos sync resolve --non-interactive --digest "$DIGEST" \
+  --choice "$ID1=local" --choice "$ID2=both"
+```
+
+The digest and complete set of choices are the confirmation. With
+`--password-stdin`, both are required. Duplicate, missing or unknown IDs
+cannot apply a partial decision. A stale digest returns `status: changed`
+and a new `review` with a nonzero exit. Match unchanged IDs and review
+the other rows before using the new digest. Agent tokens cannot list
+these comparisons, reveal a side or resolve conflicts. An agent server
+can only resolve records it can verify and write.
 
 ## Remove a device
 
