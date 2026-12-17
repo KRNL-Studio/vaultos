@@ -463,9 +463,12 @@ checkout under `sync-control-*/`, refusing symlinks or paths outside its own
 staging folder. The live branch, history pin, counters and merge state advance
 only after Git confirms the exact commit reached the remote. If a push stops or
 its response is lost, keep the private data directory, index and Git checkout
-together. Run `vaultos sync push` to finish a `CONTROL_PENDING` change, or
-`vaultos sync cancel` to abandon an undelivered pending change. An unprepared
-local staging step can be canceled offline, but once a signed entry has been
+together. If there are no conflicts, run `vaultos sync push` to finish a
+`CONTROL_PENDING` change. Use `vaultos sync cancel` to abandon an undelivered
+change. With unresolved conflicts, finish cancellation or a pending
+`vaultos sync dismiss TARGET` before [reviewing the edits](#review-conflicts).
+Those commands can publish the signed withdrawal without sending either edit.
+An unprepared local staging step can be canceled offline. Once an entry has been
 prepared for pushing, `vaultos sync cancel` refuses while the remote is
 unreachable, checks whether the remote already received the entry, and
 publishes an owner-signed `void` replacement at the same history position

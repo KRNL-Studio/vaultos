@@ -1129,6 +1129,12 @@ fn conflict_cli_requires_a_complete_current_review_then_pushes_the_signed_result
     assert!(!list.to_string().contains("synthetic-"));
     let rows = list["conflicts"].as_array().expect("rows");
     assert_eq!(rows.len(), 2);
+    let push = a.run(&["sync", "push"], "");
+    assert!(!push.status.success());
+    assert!(String::from_utf8_lossy(&push.stderr).contains("Concurrent changes need review"));
+    b.pull();
+    b.read("Work", "LEFT", "synthetic-other");
+    b.read("Work", "RIGHT", "synthetic-other");
     let choice = |row: &Value| {
         let keep = if row["local"]["key"] == "LEFT" {
             "both"

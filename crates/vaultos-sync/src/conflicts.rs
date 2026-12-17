@@ -632,11 +632,8 @@ impl Sync {
         // A pending access proposal has its own signed checkout. Its delivery
         // would not publish the records below, and choosing a version must
         // never double as confirmation of a change to the device list.
-        if self.read_index(&merge.keys)?.transition.is_some() {
-            return Err(SyncError::new(
-                "CONTROL_PENDING",
-                "Cancel the pending access change with vaultos sync cancel. Resolve the conflicts, then review the access change again.",
-            ));
+        if let Some(message) = self.read_index(&merge.keys)?.blocked_review() {
+            return Err(SyncError::new("CONTROL_PENDING", message));
         }
         let recovery = merge.resolve(&review.conflicts, choices)?;
         if !confirmed() {
@@ -674,5 +671,20 @@ impl Sync {
             delivered,
             warning,
         })
+    }
+}
+
+impl Index {
+    pub(super) fn blocked_review(&self) -> Option<String> {
+        let transition = self.transition.as_ref()?;
+        if let Some(plan) = transition.control.as_ref().and_then(|p| p.void.as_ref()) {
+            if plan.kind == control::VoidKind::Dismiss {
+                return Some(format!(
+                    "Finish the pending dismissal with vaultos sync dismiss {}. Then review the conflicts again.",
+                    plan.target
+                ));
+            }
+        }
+        Some("Cancel the pending access change with vaultos sync cancel. Resolve the conflicts, then review the access change again.".into())
     }
 }

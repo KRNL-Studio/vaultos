@@ -3022,7 +3022,13 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
-        if out["controlPending"] == true {
+        if n("conflicts") > 0 {
+            let detail = self
+                .read_index(&self.keys(store)?)?
+                .blocked_review()
+                .unwrap_or_else(|| "Review concurrent changes with vaultos sync conflicts".into());
+            state(&mut out, "CONFLICTS_PENDING", Some(detail));
+        } else if out["controlPending"] == true {
             state(
                 &mut out,
                 "CONTROL_PENDING",
@@ -3048,12 +3054,6 @@ impl Sync {
                     "A previous recipient must pull and push to finish changing project access"
                         .into(),
                 ),
-            );
-        } else if n("conflicts") > 0 {
-            state(
-                &mut out,
-                "CONFLICTS_PENDING",
-                Some("Review concurrent changes with vaultos sync conflicts".into()),
             );
         } else if drift != 0 {
             state(&mut out, "RECORDS_OUT_OF_SYNC", None);

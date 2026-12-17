@@ -132,6 +132,8 @@
         await click("Review conflicts");
         await text("Office");
         await text("Value different");
+        const refusedPush = await failure(window.vault.syncPush());
+        assert(refusedPush?.includes("Concurrent changes need review"), "a preview cannot authorize a push");
         const submit = await button("Save choices and sync");
         assert(submit.disabled, "need a choice for every item");
         assert(!document.body.textContent.includes("synthetic-away"), "conflicts conceal values");

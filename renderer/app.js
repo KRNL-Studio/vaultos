@@ -2195,7 +2195,7 @@ async function renderSync() {
                 CONTROL_DELIVERED: "An abandoned or discarded access change appeared on the remote. Acknowledge it below, review access, and undo it if unwanted.",
                 ROTATION_PENDING: "Sync a previous recipient to finish re-encrypting the project.",
                 PAIRING_REQUIRED: "Pairing still needs approval.",
-                CONFLICTS_PENDING: "Two devices changed the same item. Choose Review conflicts to continue."
+                CONFLICTS_PENDING: st.controlPending && st.detail ? st.detail : "Two devices changed the same item. Choose Review conflicts to continue."
             };
             state.textContent = words[st.state] || `State: ${String(st.state || "unknown").toLowerCase().replaceAll("_", " ")}`;
             notices.replaceChildren();

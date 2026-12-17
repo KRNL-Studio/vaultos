@@ -580,6 +580,10 @@ fn choices_cannot_deliver_a_separate_pending_access_change() {
         .resolve_conflicts(&mut owner.store, &before.digest, &choices)
         .expect_err("do not publish access changes");
     assert_eq!(refused.code, "CONTROL_PENDING");
+    let status = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_eq!(status["state"], "CONFLICTS_PENDING");
+    assert_eq!(status["controlPending"], true);
+    assert!(str_of(&status, "detail").contains("sync cancel"));
     assert_eq!(owner.store.change_count(), saves);
     assert_eq!(owner.sync.git.remote_head(), head);
     assert!(owner.index().control_pending());
@@ -609,6 +613,64 @@ fn choices_cannot_deliver_a_separate_pending_access_change() {
         .expect("authority")
         .devices
         .contains_key(&joining.id));
+}
+
+#[test]
+fn a_prepared_approval_can_be_canceled_but_cannot_be_retried_over_a_dispute() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    tests::set(&mut owner.store, "KEY", "base");
+    owner.push();
+    peer.pull();
+    tests::set(&mut peer.store, "KEY", "remote");
+    peer.push();
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    // The remote edit is one-sided until the vault gets its own edit.
+    assert!(owner.review().conflicts.is_empty());
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let rejected = Action::Approve
+        .run(&mut owner, &joining)
+        .expect("prepare approval");
+    assert_eq!(rejected["code"], "PUSH_REJECTED");
+    tests::set(&mut owner.store, "KEY", "local");
+    owner.restart();
+    let head = owner.sync.git.remote_head();
+    let err = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("retry");
+    assert_eq!(err.code, "CONFLICTS_PENDING");
+    assert_eq!(owner.sync.git.remote_head(), head);
+    // Cancellation can publish only the signed abandonment. Test both a
+    // failed delivery and the resumed cancellation after a restart.
+    let pending = owner.sync.cancel_control(&mut owner.store).expect("cancel");
+    assert_eq!(pending["cancelPending"], true);
+    owner.restart();
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let err = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("manual push");
+    assert_eq!(err.code, "CONFLICTS_PENDING");
+    let canceled = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect("retry cancel");
+    assert_eq!(canceled["canceled"], true);
+    peer.pull();
+    peer.check_value("KEY", "remote");
+    assert!(!peer
+        .sync
+        .read_history()
+        .expect("authority")
+        .devices
+        .contains_key(&joining.id));
+    owner.check_value("KEY", "local");
+    let review = owner.review();
+    assert_eq!(review.conflicts.len(), 1);
+    owner.settle(&review, &select(&review, |_| Choice::Remote));
+    owner.check_value("KEY", "remote");
 }
 
 #[test]
