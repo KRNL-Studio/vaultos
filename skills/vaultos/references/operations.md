@@ -239,6 +239,8 @@ computer. Existing format 3 controllers become owners and one must start the
 migration. Without controllers only the migrator becomes owner. Other
 devices become agent servers. Each peer verifies the initiating computer's
 code with `vaultos sync migrate --code CODE` before pulling and pushing.
+Check the displayed device roles and project counts. A different controller
+for a pinned format 3 project stops confirmation even with a matching code.
 Format 1 remains unsupported. Never change membership or migrate during
 agent setup.
 

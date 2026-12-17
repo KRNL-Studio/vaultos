@@ -190,8 +190,12 @@ Rotate the actual credentials after narrowing access.
    can show it again with `vaultos sync identity`. On each other updated
    device run `vaultos sync migrate --code "$MIGRATION_CODE"` with the code
    from that trusted computer, then `vaultos sync pull` and `vaultos sync push`.
-   A code from the remote alone is insufficient. Each peer checks the group
-   against its legacy trust pins and verifies the signed snapshot.
+   A code from the remote alone is insufficient. Each peer checks the legacy
+   device identities and the original controller of every pinned project,
+   even when a project has a newer epoch. Before accepting the code it shows
+   the proposed owners, agent servers and counts of open and restricted
+   projects on standard error. Investigate any unexpected roles before
+   resuming sync.
 4. Check `vaultos sync devices`, `vaultos sync scope list` and
    `vaultos sync status`. An owner can promote another trusted computer with
    `vaultos sync role DEVICE_ID owner`. Resume autosync when ready.

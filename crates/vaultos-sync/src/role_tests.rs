@@ -619,6 +619,76 @@ fn as_format_three(peers: &mut [&mut Peer]) {
 }
 
 #[test]
+fn a_higher_epoch_cannot_replace_a_pinned_controller_at_migration() {
+    let root = tempfile::tempdir().expect("test root");
+    let mut a = Peer::new(root.path(), "Controller");
+    let mut x = Peer::new(root.path(), "Other");
+    a.add(&mut x, Role::AgentServer);
+    a.vault.create_project("Empty", "human").expect("project");
+    a.set("Empty", &["Controller", "Other"]).expect("scope");
+    let info = a.sync.scope_show(&a.vault, "Empty").expect("scope");
+    a.push();
+    x.pull();
+    x.push();
+    a.pull();
+    as_format_three(&mut [&mut a, &mut x]);
+
+    // Build an otherwise valid migration with matching public keys, frozen
+    // legacy manifests and a genuine signature from the wrong controller.
+    let mut keys = x.keys();
+    let mut checked = x
+        .sync
+        .check_version(&x.vault, &keys, false, &BTreeSet::new(), 3)
+        .expect("verified format 3")
+        .require_clean()
+        .expect("clean");
+    checked
+        .scopes
+        .advance(
+            str_of(&info, "tag"),
+            &x.id,
+            scope::Devices::Only(BTreeSet::from([a.id.clone(), x.id.clone()])),
+        )
+        .expect("advance epoch");
+    let mut auth = Authority::default();
+    auth.append(
+        &keys,
+        Change::Start {
+            from: 3,
+            devices: vec![
+                Device::new(&a.keys().identity(), Role::AgentServer).expect("A"),
+                Device::new(&keys.identity(), Role::Owner).expect("X"),
+            ],
+            scopes: checked.scopes.clone(),
+            frozen: checked.frozen.clone(),
+            retired: checked.retired.clone(),
+        },
+    )
+    .expect("signed genesis");
+    let forged_code = code(auth.root());
+    keys.group = Some(auth.root().to_owned());
+    keys.anchor = keys.group.clone();
+    checked.authority = Some(auth);
+    x.sync
+        .commit_control(
+            &mut x.vault,
+            &keys,
+            &checked,
+            "sync_migrate",
+            BTreeMap::new(),
+        )
+        .expect("publish signed snapshot");
+    let before = std::fs::read(a.sync.index_path()).expect("old pins");
+    let error = a
+        .sync
+        .confirm_migration(&mut a.vault, &forged_code)
+        .expect_err("controller changed despite the matching code");
+    assert!(error.message.contains("pinned format 3 project controller"));
+    assert!(a.keys().group.is_none());
+    assert_eq!(std::fs::read(a.sync.index_path()).expect("pins"), before);
+}
+
+#[test]
 fn migration_keeps_all_controllers_and_grants_no_implicit_administration_to_other_peers() {
     let root = tempfile::tempdir().expect("test root");
     let mut a = Peer::new(root.path(), "A");
@@ -656,7 +726,19 @@ fn migration_keeps_all_controllers_and_grants_no_implicit_administration_to_othe
         a.sync.identity(&a.vault).expect("show code again")["migrationCode"],
         code
     );
-    assert!(b.sync.confirm_migration(&mut b.vault, "incorrect").is_err());
+    let mut review = String::new();
+    assert!(b
+        .sync
+        .confirm_migration_with_review(&mut b.vault, "incorrect", |text| {
+            review = text.to_owned();
+        })
+        .is_err());
+    let owners = review.lines().next().expect("owner set");
+    assert!(owners.contains(&a.id) && owners.contains(&b.id) && !owners.contains(&c.id));
+    assert!(review.contains(&format!("\"C\" ({})", c.id)) && review.contains("agent-server"));
+    assert!(review.contains("2 restricted"));
+    assert!(!review.contains("Private") && !review.contains("synthetic-role-test"));
+    assert!(b.keys().group.is_none());
     let file = a.sync.dir("records").join(&a.sync.sync_files("records")[0]);
     let original = std::fs::read(&file).expect("read ciphertext");
     std::fs::write(&file, b"modified").expect("change ciphertext");

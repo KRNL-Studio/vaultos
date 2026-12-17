@@ -108,6 +108,14 @@ impl Scopes {
         })
     }
 
+    // In format 3 only a tag's original controller can advance its epoch.
+    fn succeeds(&self, pinned: &Scopes) -> bool {
+        pinned
+            .0
+            .iter()
+            .all(|(tag, old)| self.0.get(tag).is_some_and(|new| new.succeeds(old)))
+    }
+
     pub(super) fn check_removal(&self, id: &str, pinned: &Scopes) -> Result<()> {
         if !self.covers(pinned) {
             return Err(scope_error(
@@ -261,16 +269,12 @@ pub(super) fn verify_legacy(
             }
         }
     }
-    for (tag, old) in &idx.scopes.0 {
-        if !current.0.get(tag).is_some_and(|new| new.succeeds(old)) {
-            problem("ROLLBACK or unauthorized change of project scope".into());
-        }
+    if !current.succeeds(&idx.scopes) {
+        problem("ROLLBACK or unauthorized change of project scope".into());
     }
     for a in accepted {
-        for (tag, old) in &a.scopes.0 {
-            if !current.0.get(tag).is_some_and(|new| new.succeeds(old)) {
-                problem("Unauthorized project scope change or missing controller".into());
-            }
+        if !current.succeeds(&a.scopes) {
+            problem("Unauthorized project scope change or missing controller".into());
         }
         for (tag, s) in &current.0 {
             if a.saw(&s.controller, s.epoch) && a.scopes.0.get(tag) != Some(s) {
@@ -635,6 +639,17 @@ impl Sync {
     /// with the migrating owner. Merely receiving a self-signed root over
     /// Git cannot confer owner authority on a legacy peer.
     pub fn confirm_migration(&self, store: &mut Store, confirmed: &str) -> Result<Value> {
+        self.confirm_migration_with_review(store, confirmed, |_| {})
+    }
+
+    /// Show the verified proposed roles and project counts before accepting
+    /// the supplied code, under the same checkout lock as the confirmation.
+    pub fn confirm_migration_with_review(
+        &self,
+        store: &mut Store,
+        confirmed: &str,
+        review: impl FnOnce(&str),
+    ) -> Result<Value> {
         let _lock = self.try_hold()?;
         let mut keys = self.keys(store)?;
         if keys.group.is_some() {
@@ -651,7 +666,16 @@ impl Sync {
                 "Migration does not match the trusted legacy devices",
             ));
         }
-        pairing::compare(&code(auth.root()), confirmed)?;
+        // Compare with genesis, not the current format 4 policy. Later
+        // owner-signed scope changes may legitimately have a new author.
+        if !auth
+            .initial_scopes()
+            .succeeds(&self.read_index(&keys)?.scopes)
+        {
+            return Err(scope_error(
+                "Migration changed or rolled back a pinned format 3 project controller or scope",
+            ));
+        }
         auth.require_member(&keys)?;
         keys.group = Some(auth.root().to_owned());
         keys.anchor = Some(auth.head().to_owned());
@@ -661,6 +685,8 @@ impl Sync {
         let checked = self
             .check_version(store, &keys, false, &BTreeSet::new(), MARKER_VERSION)?
             .require_clean()?;
+        review(&checked.migration_summary(&auth));
+        pairing::compare(&code(auth.root()), confirmed)?;
         self.decode(&keys, &checked)?;
         store.audit("sync_migrate", "confirmed signed device history", "human")?;
         store.set_sync_keys(keys.to_value())?;
@@ -937,6 +963,35 @@ impl Sync {
 }
 
 impl Checked {
+    fn migration_summary(&self, auth: &Authority) -> String {
+        let devices = |role| {
+            let names: Vec<_> = auth
+                .devices
+                .values()
+                .filter(|device| device.role == role)
+                .map(|device| format!("{:?} ({})", device.label, device.id))
+                .collect();
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                names.join(", ")
+            }
+        };
+        let projects: BTreeSet<_> = self
+            .scopes
+            .0
+            .keys()
+            .chain(self.files.values().map(|e| &e.project))
+            .collect();
+        let open = projects.iter().filter(|tag| self.scopes.open(tag)).count();
+        format!(
+            "Proposed owners (owner)    {}\nAgent servers (agent-server)    {}\nProject access    {open} open to all, {} restricted",
+            devices(Role::Owner),
+            devices(Role::AgentServer),
+            projects.len() - open,
+        )
+    }
+
     pub(super) fn project_names(&self, store: &Store) -> Result<BTreeMap<String, Option<String>>> {
         let mut tags: BTreeMap<_, _> = self
             .scopes

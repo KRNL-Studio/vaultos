@@ -1289,7 +1289,11 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             emit(&pushed)?;
             exit(pushed["delivered"] == json!(true))
         }
-        SyncCommand::Migrate { code: Some(code) } => emit(&engine.confirm_migration(store, &code)?),
+        SyncCommand::Migrate { code: Some(code) } => emit(&engine.confirm_migration_with_review(
+            store,
+            &code,
+            |summary| eprintln!("{summary}"),
+        )?),
         SyncCommand::Migrate { code: None } => {
             let pushed = engine.migrate(store)?;
             emit(&pushed)?;

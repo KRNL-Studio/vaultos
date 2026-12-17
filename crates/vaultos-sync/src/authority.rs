@@ -180,6 +180,13 @@ impl Authority {
                 .all(|d| trusted.get(&d.id) == Some(&d.identity()))
     }
 
+    pub fn initial_scopes(&self) -> &Scopes {
+        match &self.history.0[0].record.change {
+            Change::Start { scopes, .. } => scopes,
+            _ => unreachable!("verified genesis"),
+        }
+    }
+
     pub fn origin(&self) -> u64 {
         match self.history.0[0].record.change {
             Change::Start { from, .. } => from,
