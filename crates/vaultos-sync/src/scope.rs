@@ -503,7 +503,6 @@ impl Sync {
             }
         }
         let waiting = rotation.waiting.len();
-        let detail = format!("{tag} {}", json!(selected));
         let auth = checked
             .authority
             .as_mut()
@@ -517,7 +516,6 @@ impl Sync {
             },
         )?;
         checked.scopes = next;
-        store.audit("sync_scope", &detail, "human")?;
         let mut out = self.commit_control(store, &keys, &checked, "sync_scope", old)?;
         out["pendingRotation"] = json!(waiting);
         Ok(out)
@@ -718,13 +716,21 @@ impl Sync {
         if action == "sync_migrate" {
             store.set_sync_keys(keys.to_value())?;
         }
-        if let Some(staged) = self.prepare_control(store, Some(action))? {
-            return Ok(self.deliver(&staged));
+        let prepared = self.prepare_control(store, Some(action));
+        self.flush_control_audit(store)?;
+        if let Some(staged) = prepared? {
+            let result = self.deliver(&staged);
+            self.flush_control_audit(store)?;
+            return Ok(result);
         }
         self.finish_transition(keys)?;
         self.check(store, true, &BTreeSet::new())?.require_clean()?;
         let staged = self.commit_push(store, Some(action), wrote)?;
-        Ok(self.deliver(&staged))
+        let mut result = self.deliver(&staged);
+        if action != "sync_migrate" {
+            result["pending"] = json!(result["delivered"] != true);
+        }
+        Ok(result)
     }
 
     pub(super) fn stage_control(
@@ -990,6 +996,13 @@ impl Sync {
 }
 
 impl Transition {
+    pub(super) fn control_history(&self) -> Result<Authority> {
+        self.history
+            .clone()
+            .ok_or_else(|| scope_error("Missing pending device history"))?
+            .verify()
+    }
+
     pub(super) fn clear_rotation(&self, source: &Sync) {
         let staged = source.data_dir.join("sync-rotation");
         for rel in self.old.keys() {

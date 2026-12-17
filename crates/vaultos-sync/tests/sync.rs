@@ -700,7 +700,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
     assert!(a.sync.setup(&mut a.store, url, "Machine A").is_err());
     a.set("Example", "K", "pairing-synthetic");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
     assert_eq!(
@@ -722,7 +722,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
         .approve(&mut b.store, &id_a, &code_a.to_lowercase().replace(' ', ""))
         .unwrap();
     assert_eq!(
-        b.sync.push_remote(&b.store, None).unwrap()["delivered"],
+        b.sync.push_remote(&mut b.store, None).unwrap()["delivered"],
         true
     );
     // Nothing is readable here until the first device adds this one; that must not break it.
@@ -734,7 +734,7 @@ fn pairs_two_devices_from_a_repository_address_and_a_compared_code() {
     assert_eq!(waiting["pending"][0]["code"], code_b.as_str());
     let id_b = waiting["pending"][0]["id"].as_str().unwrap().to_owned();
     a.sync.approve(&mut a.store, &id_b, &code_b).unwrap();
-    let pushed = a.sync.push_remote(&a.store, None).unwrap();
+    let pushed = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(pushed["reencryptedForNewRecipients"], true, "{pushed}");
     a.sync.pull_remote(&mut a.store, false).unwrap();
     b.sync.pull_remote(&mut b.store, false).unwrap();
@@ -774,14 +774,14 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     let mut a = Dev::new(root.path(), "a", &repo_a);
     let ia = a.sync.init(&mut a.store, "Machine A").unwrap();
     a.set("Example", "K", "transport-synthetic");
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["delivered"], true, "{r}");
     assert_eq!(r["remoteCommit"], r["sourceCommit"]);
 
     // A file only this checkout has is left alone: not published, not a reason to stop.
     std::fs::write(repo_a.join("unrelated.txt"), b"must not publish").unwrap();
     std::fs::write(repo_a.join("records/.DS_Store"), b"finder").unwrap();
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["delivered"], true, "{r}");
     let published = git(&[
         "--git-dir",
@@ -797,7 +797,7 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     );
     // Given to Git, it is a change sync did not make.
     git(&["-C", repo_a.to_str().unwrap(), "add", "unrelated.txt"]);
-    let e = a.sync.push_remote(&a.store, None).unwrap_err();
+    let e = a.sync.push_remote(&mut a.store, None).unwrap_err();
     assert!(
         e.message
             .contains(r#"unrelated changes; refusing to commit: "unrelated.txt""#),
@@ -818,14 +818,14 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     a.set("Example", "GONE", "synthetic");
     a.store.delete_item("Example", "GONE", "human").unwrap();
     a.store.purge_item("Example", "GONE", "human").unwrap();
-    let e = a.sync.push_remote(&a.store, None).unwrap_err();
+    let e = a.sync.push_remote(&mut a.store, None).unwrap_err();
     assert!(e.message.contains("Git ignores files sync wrote"), "{e}");
     std::fs::write(&exclude, b"").unwrap();
     // What that push wrote but could not commit goes out with the next round.
     let r = a.sync.pull_remote(&mut a.store, false).unwrap();
     assert_eq!(r["transport"], "ok", "{r}");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
 
@@ -837,18 +837,18 @@ fn syncs_two_devices_over_a_git_remote_and_refuses_what_it_did_not_write() {
     let ib = b.sync.init(&mut b.store, "Machine B").unwrap();
     b.trust(&ia);
     assert_eq!(
-        b.sync.push_remote(&b.store, None).unwrap()["delivered"],
+        b.sync.push_remote(&mut b.store, None).unwrap()["delivered"],
         true
     );
     a.sync.pull_remote(&mut a.store, false).unwrap();
     a.trust(&ib);
-    let r = a.sync.push_remote(&a.store, None).unwrap();
+    let r = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(r["reencryptedForNewRecipients"], true, "{r}");
     b.sync.pull_remote(&mut b.store, false).unwrap();
     assert_eq!(b.value("Example", "K"), "transport-synthetic");
-    b.sync.push_remote(&b.store, None).unwrap();
+    b.sync.push_remote(&mut b.store, None).unwrap();
     a.sync.pull_remote(&mut a.store, false).unwrap();
-    a.sync.push_remote(&a.store, None).unwrap();
+    a.sync.push_remote(&mut a.store, None).unwrap();
     b.sync.pull_remote(&mut b.store, false).unwrap();
     let s = b.sync.status_remote(&mut b.store).unwrap();
     assert_eq!(s["state"], "IN_SYNC", "{s}");
@@ -889,7 +889,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
     a.sync.init(&mut a.store, "Machine A").unwrap();
     a.set("Example", "K", "synthetic");
     assert_eq!(
-        a.sync.push_remote(&a.store, None).unwrap()["delivered"],
+        a.sync.push_remote(&mut a.store, None).unwrap()["delivered"],
         true
     );
 
@@ -898,7 +898,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
     let attributes = repo.join(".git/info/attributes");
     std::fs::write(&attributes, b"*.json filter=upper\n").unwrap();
     a.set("Example", "K", "synthetic-changed");
-    let out = a.sync.push_remote(&a.store, None).unwrap();
+    let out = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(out["transport"], "commit-failed", "{out}");
     assert!(
         out["error"]
@@ -908,7 +908,7 @@ fn refuses_git_rules_that_change_what_it_commits() {
         "{out}"
     );
     std::fs::write(&attributes, b"").unwrap();
-    let out = a.sync.push_remote(&a.store, None).unwrap();
+    let out = a.sync.push_remote(&mut a.store, None).unwrap();
     assert_eq!(out["delivered"], true, "{out}");
 
     // A control file that arrives in a commit is refused.

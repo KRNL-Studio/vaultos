@@ -357,7 +357,7 @@ enum SyncCommand {
     },
     /// List pending requests, or owners to verify on a joining device
     Pending,
-    /// Trust a pending device once its code matches the one that device shows for itself
+    /// Verify a device code and stage approval. Exits 2 until delivered with sync push
     Approve {
         /// The device's id, from `sync pending`
         id: String,
@@ -369,7 +369,7 @@ enum SyncCommand {
     /// This device's public identity and fingerprint, to compare and trust on the others
     Identity,
     /// Trust another device's identity file (its machines/<id>.json, or `sync identity`
-    /// output) once its fingerprint matches what that device shows
+    /// output) once its fingerprint matches. Exits 2 until delivered with sync push
     Trust {
         file: PathBuf,
         /// Enter the code from the other device, not a code from the repository
@@ -395,6 +395,8 @@ enum SyncCommand {
         /// The device's id, from `sync devices`
         id: String,
     },
+    /// Acknowledge discarded access changes for a device id or project tag
+    Dismiss { target: String },
     /// Fetch, then report one state for the whole; exits 2 unless IN_SYNC
     Status,
     /// Encrypt, commit and push this device's changes; exits 2 unless delivered
@@ -1482,13 +1484,17 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             exit(out["delivered"] == true)
         }
         SyncCommand::Approve { id, code, role } => {
-            emit(&engine.approve_role(store, &id, &code, role)?)
+            let approval = engine.approve_role(store, &id, &code, role)?;
+            emit(&approval)?;
+            exit(approval["delivered"] == true)
         }
         SyncCommand::Trust { file, code, role } => {
             let bytes = fs_safe::read_regular(&file, 16 * 1024)?;
             let identity: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Fail::new("The identity file is not JSON"))?;
-            emit(&engine.trust(store, &identity, &code, role)?)
+            let approval = engine.trust(store, &identity, &code, role)?;
+            emit(&approval)?;
+            exit(approval["delivered"] == true)
         }
         SyncCommand::Scope(ScopeCommand::List) => emit(&engine.scope_list(store)?),
         SyncCommand::Scope(ScopeCommand::Show { project }) => {
@@ -1512,14 +1518,10 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
         SyncCommand::Devices => emit(&engine.devices(store)?),
         SyncCommand::Untrust { id } => {
             let removed = engine.untrust_remote(store, &id)?;
-            if removed["removed"] == false {
-                emit(&removed)?;
-                return exit(false);
-            }
-            let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
-            let _ = store.audit("sync_untrust", &detail, HUMAN);
-            emit(&removed)
+            emit(&removed)?;
+            exit(removed["removed"] == true && removed["delivered"] == true)
         }
+        SyncCommand::Dismiss { target } => emit(&engine.dismiss_discard(store, &target)?),
         SyncCommand::Status => {
             let status = engine.status_remote(store)?;
             emit(&status)?;

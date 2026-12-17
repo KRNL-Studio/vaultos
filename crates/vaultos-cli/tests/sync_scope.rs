@@ -504,3 +504,157 @@ fn pair_checks_both_codes_and_limits_private_projects_before_adding_the_first_re
     server.pull();
     assert_eq!(server.sync(&["identity"])["role"], "agent-server");
 }
+
+#[test]
+fn undelivered_and_discarded_access_changes_exit_nonzero_and_stay_visible() {
+    let dir = group();
+    let root = dir.path();
+    let owner = Device::join(root, "Owner", "owner", &[]);
+    let server = Device::join(root, "Server", "agent-server", &[&owner]);
+    let remote = root.join("remote.git");
+    let remote_url = remote.to_str().expect("remote").to_owned();
+    let missing_url = root
+        .join("unreachable.git")
+        .to_str()
+        .expect("missing")
+        .to_owned();
+    let git = |repo: &Path, home: &Path, args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("HOME", home)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .status()
+            .expect("git")
+            .success());
+    };
+    let audits = |d: &Device| -> Vec<(String, String)> {
+        d.store()
+            .verify_audit()
+            .expect("audit")
+            .1
+            .into_iter()
+            .map(|e| (e.action, e.detail))
+            .collect()
+    };
+
+    // Unreachable remote during removal: exits 2, reports pending and removed:false, no done audit.
+    git(
+        &owner.repo,
+        &owner.home,
+        &["remote", "set-url", "origin", &missing_url],
+    );
+    let untrust = owner.run(&["sync", "untrust", &server.id], "");
+    assert_eq!(untrust.status.code(), Some(2), "{untrust:?}");
+    let body: Value = serde_json::from_slice(&untrust.stdout).expect("untrust json");
+    assert_eq!(body["removed"], false, "{body}");
+    assert_eq!(body["delivered"], false, "{body}");
+    assert_eq!(body["pending"], true, "{body}");
+    assert_eq!(body["discarded"], false, "{body}");
+    assert!(!audits(&owner)
+        .iter()
+        .any(|(a, _)| a == "sync_untrust" || a == "sync_discard"));
+
+    // Restore remote and let the server win the push race so the removal is discarded.
+    git(
+        &owner.repo,
+        &owner.home,
+        &["remote", "set-url", "origin", &remote_url],
+    );
+    server.put("Shared", "COMPETING", "synthetic-only");
+    server.push();
+    let lost = owner.run(&["sync", "push"], "");
+    assert!(!lost.status.success());
+    assert!(String::from_utf8_lossy(&lost.stderr).contains("discarded"));
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_discard" && d.contains("remove") && d.contains(&server.id)));
+    assert!(!audits(&owner).iter().any(|(a, _)| a == "sync_untrust"));
+
+    // A later successful sync round must not clear CONTROL_DISCARDED.
+    owner.pull();
+    owner.put("Shared", "AFTER", "synthetic-only");
+    let pushed = owner.sync(&["push"]);
+    assert_eq!(pushed["delivered"], true);
+    assert_eq!(pushed["discardedChanges"][0]["kind"], "remove");
+    assert_eq!(pushed["discardedChanges"][0]["id"], server.id);
+    let status = owner.run(&["sync", "status"], "");
+    assert_eq!(status.status.code(), Some(2));
+    let status_json: Value = serde_json::from_slice(&status.stdout).expect("status json");
+    assert_eq!(status_json["state"], "CONTROL_DISCARDED", "{status_json}");
+    assert_eq!(status_json["discardedChanges"][0]["id"], server.id);
+    assert!(owner.sync(&["devices"])["devices"]
+        .as_array()
+        .expect("devices")
+        .iter()
+        .any(|d| d["id"] == server.id));
+
+    // Explicit dismissal clears the notice and audits sync_dismiss.
+    let dismissed = owner.sync(&["dismiss", &server.id]);
+    assert_eq!(dismissed["dismissed"], server.id);
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_dismiss" && d == &server.id));
+    let clean = owner.sync(&["status"]);
+    assert_eq!(clean["state"], "IN_SYNC", "{clean}");
+
+    // Role change: rejected delivery exits 2 with pending:true, then discard stays visible
+    // until retried and delivered.
+    git(
+        &owner.repo,
+        &owner.home,
+        &["config", "remote.origin.receivepack", "false"],
+    );
+    let role = owner.run(&["sync", "role", &server.id, "owner"], "");
+    assert_eq!(role.status.code(), Some(2), "{role:?}");
+    let role_json: Value = serde_json::from_slice(&role.stdout).expect("role json");
+    assert_eq!(role_json["delivered"], false, "{role_json}");
+    assert_eq!(role_json["pending"], true, "{role_json}");
+    assert_eq!(role_json["discarded"], false, "{role_json}");
+    assert!(!audits(&owner).iter().any(|(a, _)| a == "sync_role"));
+    git(
+        &owner.repo,
+        &owner.home,
+        &["config", "--unset", "remote.origin.receivepack"],
+    );
+    server.pull();
+    server.put("Shared", "COMPETING_TWO", "synthetic-only");
+    server.push();
+    assert!(!owner.run(&["sync", "push"], "").status.success());
+    owner.pull();
+    owner.push();
+    let status = owner.run(&["sync", "status"], "");
+    assert_eq!(status.status.code(), Some(2));
+    let status_json: Value = serde_json::from_slice(&status.stdout).expect("status json");
+    assert_eq!(status_json["state"], "CONTROL_DISCARDED", "{status_json}");
+    assert_eq!(status_json["discardedChanges"][0]["kind"], "role");
+    let retried = owner.sync(&["role", &server.id, "owner"]);
+    assert_eq!(retried["delivered"], true);
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_role" && d.contains(&server.id)));
+    assert_eq!(owner.sync(&["status"])["state"], "IN_SYNC");
+
+    // Manual approve stages locally and exits 2 until delivered with sync push.
+    let third = Device::setup(root, "Third");
+    third.sync(&[
+        "pair",
+        &owner.id,
+        "--code",
+        &owner.code,
+        "--non-interactive",
+    ]);
+    owner.pull();
+    let approve = owner.run(&["sync", "approve", &third.id, &third.code], "");
+    assert_eq!(approve.status.code(), Some(2), "{approve:?}");
+    let approve_json: Value = serde_json::from_slice(&approve.stdout).expect("approve json");
+    assert_eq!(approve_json["pending"], true);
+    assert_eq!(approve_json["delivered"], false);
+    assert!(!audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&third.id)));
+    owner.push();
+    assert!(audits(&owner)
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&third.id)));
+}
