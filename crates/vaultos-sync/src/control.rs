@@ -574,6 +574,10 @@ impl Sync {
         let Some(pending) = &t.control else {
             return Ok(None);
         };
+        // Check the live audience and its records before preparing or retrying
+        // a private checkout. The proposed access change can hide a dispute.
+        self.compare(store, self.check(store, false, &BTreeSet::new())?)?
+            .require_resolved()?;
         let dir = self.stage_dir(t)?;
         let stage = Sync::new(&dir, &dir.join("checkout"));
         let prepared = match &pending.prepared {

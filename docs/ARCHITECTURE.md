@@ -76,13 +76,19 @@ the old review.
 `vaultos-core/src/store/reviews.rs` creates owner-only key IDs bound to the
 displayed metadata, exact revision and sealed value. The CLI and desktop
 submit selected IDs. The store checks them again, skips stale rows and
-saves the rest together. The agent API retains its scoped pending list.
+saves the rest together. The agent API retains its scoped pending list,
+without review IDs. The separately authenticated [approval relay](AGENTS.md#approval-relay)
+receives a limited view of the same pending keys. Each relay decision
+uses one version ID and the same store operation as a desktop decision.
 
 `vaultos-sync/src/conflicts.rs` uses the same verified merge as an ordinary
 pull. Local keyed IDs let the owner carry over unchanged selections across
 a refresh. A separate digest binds the whole decision to the vault snapshot
 and verified checkout. A confirmed resolution goes through the normal
-encrypted store, signed manifest, counter and Git delivery paths.
+encrypted store, signed manifest, counter and Git delivery paths. Push
+staging reuses the verified three-way comparison, including before an
+access change can publish records. A fast-forward of the checkout alone
+cannot settle concurrent edits.
 
 ## Desktop
 

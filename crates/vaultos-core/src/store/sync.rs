@@ -291,10 +291,10 @@ impl Store {
             // moves. This also permits two items to exchange names in one save.
             for p in &st.projects {
                 let mut names = std::collections::HashSet::new();
-                if p.items.iter().any(|i| !names.insert(&i.meta.key)) {
-                    return Err(Error::Conflict(
-                        "Secret name collision; resolve it before merging".into(),
-                    ));
+                for item in &p.items {
+                    if !names.insert(&item.meta.key) {
+                        return Err(Error::secret_name_collision(&p.meta.name, &item.meta.key));
+                    }
                 }
             }
             for previous in &recovery.versions {

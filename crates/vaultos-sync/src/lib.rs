@@ -809,6 +809,21 @@ struct Dispute {
     remote_wins: bool,
 }
 
+impl Merge {
+    fn require_resolved(&self) -> Result<()> {
+        if !self.disputes.is_empty() {
+            return Err(SyncError {
+                conflicts: self.disputes.len(),
+                ..SyncError::new(
+                    "CONFLICTS_PENDING",
+                    "Concurrent changes need review. Use vaultos sync conflicts or review them in Settings → Sync.",
+                )
+            });
+        }
+        self.check_names()
+    }
+}
+
 /// What a pull would change, or changed.
 #[derive(Debug, Default)]
 pub struct Plan {
@@ -1666,13 +1681,21 @@ impl Sync {
         // What a push that stopped half way was writing: this device's own output, never
         // signed. This push writes each of those again, or removes it.
         let leftover = self.read_journal(&keys);
-        let mut checked = self.check(store, true, &leftover)?;
+        let checked = self.check(store, true, &leftover)?;
         if !checked.problems.is_empty() {
             return Err(SyncError::new(
                 "SIGNATURE_INVALID",
                 checked.problems.join("; "),
             ));
         }
+        // Fetching a review or refusing a pull can leave Git up to date while
+        // the vault still has a different edit. Check the signed files against
+        // the last shared versions before writing even a recipient refresh.
+        let merge = self.compare(store, checked)?;
+        merge.require_resolved()?;
+        let Merge {
+            mut checked, local, ..
+        } = merge;
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let previous = self.read_index(&keys)?.recipients_hash;
         let changed = previous.is_some() && previous != recipients_hash;
@@ -1691,8 +1714,10 @@ impl Sync {
         let mut fresh = BTreeMap::new();
         let scopes = &checked.scopes;
         let allowed = |tag: &str| scopes.allows(tag, &keys.machine_id);
-        let mut local = store.sync_records()?;
-        local.retain(|r| allowed(&project_tag(&r.project_id)));
+        let local: Vec<_> = local
+            .into_values()
+            .filter(|r| allowed(&project_tag(&r.project_id)))
+            .collect();
         let auth = checked
             .authority
             .as_ref()
@@ -2323,20 +2348,17 @@ impl Sync {
     /// plan. With it, conflicts stop the merge unless `accept_conflicts`, and the vault is
     /// backed up before anything changes, in one save.
     pub fn pull(&self, store: &mut Store, apply: bool, accept_conflicts: bool) -> Result<Plan> {
-        let merge = self.prepare_merge(store)?;
+        let mut merge = self.prepare_merge(store)?;
         if !apply {
             return Ok(merge.plan);
         }
-        if !merge.disputes.is_empty() && !accept_conflicts {
-            return Err(SyncError {
-                conflicts: merge.disputes.len(),
-                ..SyncError::new(
-                    "CONFLICTS_PENDING",
-                    "Concurrent changes need review. Use vaultos sync conflicts or review them in Settings → Sync.",
-                )
-            });
-        }
-        self.apply_merge(store, merge, None)
+        let reviewed = if accept_conflicts && !merge.disputes.is_empty() {
+            Some(merge.accept_winners()?)
+        } else {
+            merge.require_resolved()?;
+            None
+        };
+        self.apply_merge(store, merge, reviewed)
     }
 
     /// The verified three-way comparison shared by automatic pulls, the old
@@ -2345,7 +2367,11 @@ impl Sync {
         self.ensure_dirs()?;
         let checked = self.check(store, true, &BTreeSet::new());
         self.flush_control_audit(store)?;
-        let checked = checked?;
+        self.compare(store, checked?)
+    }
+
+    /// Use the same verified three-way comparison for pulls and push staging.
+    fn compare(&self, store: &Store, checked: Checked) -> Result<Merge> {
         if !checked.problems.is_empty() {
             return Err(SyncError::refusal(&checked.problems));
         }
@@ -2637,11 +2663,15 @@ impl Sync {
         {
             idx.records.remove(&opaque(reference));
         }
-        // A guided decision makes a new local revision on top of the
+        // An accepted decision makes a new local revision on top of the
         // reviewed remote version. Retain that base until the next signed
         // push, including when the decision removes a remote record.
         for d in resolved {
-            if let Some(r) = remote.get(&d.reference) {
+            if d.remote_deleted && merged.contains_key(&d.reference) {
+                // The remote base was a tombstone, even if an older record
+                // file is still present alongside it.
+                idx.records.remove(&opaque(&d.reference));
+            } else if let Some(r) = remote.get(&d.reference) {
                 idx.records
                     .insert(opaque(&d.reference), keys.keyed(&r.hash));
             }

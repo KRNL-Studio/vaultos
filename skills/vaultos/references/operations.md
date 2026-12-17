@@ -62,6 +62,10 @@ human uses `vaultos pending approve ID1 ID2` or `vaultos pending decline ID1 ID2
 with the displayed key IDs. Both accept `--all` on a terminal. With
 `--password-stdin`, the human must specify IDs. Changed versions are
 skipped and need a fresh review. Key decisions do not grant project access.
+The optional approval relay uses the ID from its authenticated
+`GET /pending/reviews` prompt for each `POST /pending/decide` decision.
+Those routes reject agent tokens. Declining an edit restores the linked
+approved version when available. Otherwise the item goes to the Trash.
 
 For new real credentials, prefer human entry in the desktop or authorized
 `import_env` rather than transporting values in a `set_secret` tool argument.
@@ -380,7 +384,11 @@ or change network settings for this. `vaultos sync now` asks the running
 owner for one round without a password. If `vault_status` shows a halted state such as `CONFLICTS_PENDING`,
 report it to the human. They can open **Settings → Sync → Review conflicts**
 or use `vaultos sync conflicts --json` and `vaultos sync resolve` with exclusive
-vault access. Only the human chooses which versions to keep. A changed
+vault access. Viewing conflicts leaves pushes blocked. If a pending access
+change prevents resolution, the human can use `vaultos sync cancel`,
+check the cancellation result, resolve the conflicts, then review access
+again. If both devices independently added the same key, the human must
+rename or move the named item first. Only the human chooses which versions to keep. A changed
 review needs fresh confirmation. Never reveal either side, resolve conflicts
 or run `accept-conflicts` on an agent's behalf. `vault_status` shows only
 the sync state and flags. The reason for a halt is in `vaultos status`.

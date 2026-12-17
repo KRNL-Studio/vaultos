@@ -583,6 +583,21 @@ fn choices_cannot_deliver_a_separate_pending_access_change() {
     assert_eq!(owner.store.change_count(), saves);
     assert_eq!(owner.sync.git.remote_head(), head);
     assert!(owner.index().control_pending());
+    let refused = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("a pending approval cannot carry an unresolved edit");
+    assert_eq!((refused.code, refused.conflicts), ("CONFLICTS_PENDING", 1));
+    assert!(owner.index().control_pending());
+    assert_eq!(owner.sync.git.remote_head(), head);
+    peer.pull();
+    peer.check_value("KEY", "remote");
+    assert!(!peer
+        .sync
+        .read_history()
+        .expect("authority")
+        .devices
+        .contains_key(&joining.id));
     owner.sync.cancel_control(&mut owner.store).expect("cancel");
     let review = owner.review();
     owner.settle(&review, &choices);
@@ -637,4 +652,176 @@ fn delivery_failure_is_a_saved_decision_and_retry_does_not_duplicate_copies() {
     b.check_value("KEY", "local");
     b.check_value("KEY_COPY", "remote");
     assert_eq!(b.store.list_items("Example").expect("items").len(), 2);
+}
+
+#[test]
+fn viewing_or_refusing_a_pull_never_turns_a_conflict_into_a_push() {
+    for view in [true, false] {
+        let root = tempfile::tempdir().expect("temporary home");
+        let (mut a, mut b) = pair(root.path());
+        tests::set(&mut a.store, "KEY", "base");
+        a.push();
+        b.pull();
+        tests::set(&mut a.store, "KEY", "local");
+        tests::set(&mut b.store, "KEY", "remote");
+        b.push();
+        let head = b.sync.git.head();
+        let saves = a.store.change_count();
+        let counter = a.index().last_push.expect("counter").counter;
+        let behind = a.sync.push_remote(&mut a.store, None).expect_err("behind");
+        assert_eq!(behind.code, "BEHIND_REMOTE");
+        if view {
+            assert_eq!(a.review().conflicts.len(), 1);
+        } else {
+            let refused = a
+                .sync
+                .pull_remote(&mut a.store, false)
+                .expect_err("conflict");
+            assert_eq!(refused.code, "CONFLICTS_PENDING");
+        }
+        assert_eq!(a.sync.git.head(), head);
+        a.restart();
+        let refused = a
+            .sync
+            .push_remote(&mut a.store, None)
+            .expect_err("must review");
+        assert_eq!((refused.code, refused.conflicts), ("CONFLICTS_PENDING", 1));
+        // The autosync staging API must also check at the point of writing.
+        let refusal = a
+            .sync
+            .stage_push(&a.store, None)
+            .err()
+            .expect("cannot stage");
+        assert_eq!(refusal.code, "CONFLICTS_PENDING");
+        assert_eq!(a.store.change_count(), saves);
+        assert_eq!(a.index().last_push.expect("counter").counter, counter);
+        assert_eq!(a.sync.git.head(), head);
+        assert!(a.sync.unsent().expect("clean checkout").is_empty());
+        a.check_value("KEY", "local");
+        b.pull();
+        b.check_value("KEY", "remote");
+        let review = a.review();
+        a.settle(&review, &select(&review, |_| Choice::Remote));
+        a.check_value("KEY", "remote");
+        b.pull();
+        b.check_value("KEY", "remote");
+    }
+}
+
+#[test]
+fn accepting_equal_revision_local_winners_survives_a_restart_and_ordinary_push() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut a, mut b) = pair(root.path());
+    tests::set(&mut a.store, "KEY", "base");
+    a.push();
+    b.pull();
+    for (peer, time, value) in [
+        (&mut a, "2026-05-02T00:00:00.000Z", "local"),
+        (&mut b, "2026-05-01T00:00:00.000Z", "remote"),
+    ] {
+        peer.change("KEY", |r| {
+            r.value = value.into();
+            r.updated_at = time.into();
+        });
+    }
+    b.push();
+    let review = a.review();
+    assert_eq!(review.conflicts[0].newer, Choice::Local);
+    b.check_value("KEY", "remote");
+    a.sync
+        .pull_remote(&mut a.store, true)
+        .expect("accept winners");
+    a.restart();
+    a.pull();
+    assert!(a.review().conflicts.is_empty());
+    a.push();
+    b.pull();
+    b.check_value("KEY", "local");
+}
+
+#[test]
+fn independent_creations_are_named_before_confirming_unrelated_choices() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut a, mut b) = pair(root.path());
+    tests::set(&mut a.store, "KEY", "base");
+    a.push();
+    b.pull();
+    for (peer, value) in [(&mut a, "synthetic-here"), (&mut b, "synthetic-there")] {
+        tests::set(&mut peer.store, "KEY", value);
+        tests::set(&mut peer.store, "NEW", value);
+    }
+    b.push();
+    let saves = a.store.change_count();
+    let err = a.sync.conflicts(&mut a.store).expect_err("name conflict");
+    assert!(err.message.contains("Example") && err.message.contains("NEW"));
+    assert!(err.message.contains("Rename") && !err.message.contains("synthetic-"));
+    assert_eq!(a.store.change_count(), saves);
+    a.change("NEW", |r| r.key = "NEW_HERE".into());
+    let review = a.review();
+    assert_eq!(review.conflicts.len(), 1);
+    a.settle(&review, &select(&review, |_| Choice::Remote));
+    b.pull();
+    for peer in [&mut a, &mut b] {
+        peer.check_value("NEW", "synthetic-there");
+        peer.check_value("NEW_HERE", "synthetic-here");
+        peer.check_value("KEY", "synthetic-there");
+    }
+}
+
+#[test]
+fn a_current_holder_can_review_and_finish_an_incomplete_project_rotation() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut a, mut b) = pair(root.path());
+    let mut c = Peer::new(root.path(), "Outside");
+    c.request(&a);
+    a.pull();
+    a.sync
+        .approve_role(&mut a.store, &c.id, &c.code, Role::Owner)
+        .expect("second owner");
+    a.push();
+    b.pull();
+    c.pull();
+    tests::set(&mut a.store, "KEY", "base");
+    a.sync
+        .scope_set(&mut a.store, "Example", &["Owner".into(), "Peer".into()])
+        .expect("initial audience");
+    a.push();
+    b.pull();
+    c.pull();
+    assert!(c.store.find_project("Example").expect("projects").is_none());
+    let tag = a.sync.scope_show(&a.store, "Example").expect("scope")["tag"]
+        .as_str()
+        .expect("tag")
+        .to_owned();
+    tests::set(&mut b.store, "KEY", "local");
+    tests::set(&mut a.store, "KEY", "remote");
+    a.push();
+    c.pull();
+    let rotation = c
+        .sync
+        .scope_set(&mut c.store, &tag, &["Peer".into()])
+        .expect("owner cannot rewrap");
+    assert_eq!(rotation["pendingRotation"], 1);
+    let review = b.review();
+    assert_eq!(review.conflicts.len(), 1);
+    assert_eq!(review.conflicts[0].remote.device, "Owner");
+    assert!(c.review().conflicts.is_empty());
+    assert!(c
+        .sync
+        .reveal_conflict(&mut c.store, &review.conflicts[0].id, Side::Remote)
+        .is_err());
+    b.settle(&review, &select(&review, |_| Choice::Both));
+    b.check_value("KEY", "local");
+    b.check_value("KEY_COPY", "remote");
+    c.pull();
+    assert_eq!(
+        c.sync.scope_show(&c.store, &tag).expect("scope")["pendingRotation"],
+        0
+    );
+    assert!(c.store.find_project("Example").expect("projects").is_none());
+    assert!(c
+        .sync
+        .verify_manifests(&c.store, true)
+        .expect("verify rotation")
+        .is_empty());
 }

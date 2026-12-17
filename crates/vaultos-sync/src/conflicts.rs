@@ -204,10 +204,20 @@ impl Merge {
             ("records", self.remote.contains_key(&d.reference)),
             ("tombstones", self.remote_tombs.contains_key(&d.reference)),
         ] {
-            let Some(entry) = self.checked.files.get(&format!("{dir}/{name}.age")) else {
+            let path = format!("{dir}/{name}.age");
+            let Some(entry) = self.checked.files.get(&path) else {
                 continue;
             };
-            if !readable || entry.project != tag || entry.epoch != self.checked.scopes.epoch(&tag) {
+            // A current writer who also held the previous key can finish
+            // rotating this exact signed file during the ordinary push.
+            let waiting = auth
+                .rotations
+                .get(&tag)
+                .is_some_and(|rotation| rotation.needs_holder(&path, entry, &self.keys.machine_id));
+            if !readable
+                || entry.project != tag
+                || (entry.epoch != self.checked.scopes.epoch(&tag) && !waiting)
+            {
                 return Err(denied());
             }
             if (dir == "tombstones") == d.remote_deleted {
@@ -322,7 +332,41 @@ impl Merge {
         Ok(row)
     }
 
-    fn review(&self, store: &Store, git: &GitRepo) -> Result<ConflictReview> {
+    /// Independently created items have different IDs, so choosing a version
+    /// of another item cannot fix their name clash. Apply one-sided moves
+    /// first and leave names that depend on a choice to the final vault check.
+    pub(super) fn check_names(&self) -> Result<()> {
+        let mut items: BTreeMap<_, _> = self
+            .local
+            .iter()
+            .map(|(reference, r)| (reference, (&r.project_id, &r.project_name, &r.record.key)))
+            .collect();
+        for r in self.plan.updated.iter().chain(&self.plan.added) {
+            items.insert(
+                &r.reference,
+                (&r.project_id, &r.project_name, &r.record.key),
+            );
+        }
+        for reference in &self.plan.deleted {
+            items.remove(reference);
+        }
+        for d in &self.disputes {
+            let (a, b) = self.records(d);
+            if a.map(|r| &r.key) != b.map(|r| &r.key) {
+                items.remove(&d.reference);
+            }
+        }
+        let mut names = BTreeSet::new();
+        for (pid, project, key) in items.into_values() {
+            if !names.insert((pid, key)) {
+                return Err(vaultos_core::Error::secret_name_collision(project, key).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn rows(&self) -> Result<Vec<Conflict>> {
+        self.check_names()?;
         let mut names: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for (pid, r) in self
             .local
@@ -344,6 +388,11 @@ impl Merge {
                 .ok_or_else(|| scope_error("Invalid conflict reference"))?;
             conflicts.push(self.describe(d, names.entry(pid).or_default(), &key)?);
         }
+        Ok(conflicts)
+    }
+
+    fn review(&self, store: &Store, git: &GitRepo) -> Result<ConflictReview> {
+        let conflicts = self.rows()?;
         let heads = if git.is_repo() {
             Some((
                 git.head()
@@ -386,19 +435,31 @@ fn resolution_time(row: &Conflict) -> Result<String> {
 }
 
 impl Merge {
-    fn resolve(
-        &mut self,
-        review: &ConflictReview,
-        choices: &[ConflictChoice],
-    ) -> Result<SyncRecovery> {
+    /// The legacy shortcut uses revision, time and the deterministic tie
+    /// breaker from pull. Persist these winners just like explicit choices.
+    pub(super) fn accept_winners(&mut self) -> Result<SyncRecovery> {
+        let rows = self.rows()?;
+        let choices: Vec<_> = rows
+            .iter()
+            .zip(&self.disputes)
+            .map(|(row, d)| ConflictChoice {
+                id: row.id.clone(),
+                choice: if d.remote_wins {
+                    Choice::Remote
+                } else {
+                    Choice::Local
+                },
+            })
+            .collect();
+        self.resolve(&rows, &choices)
+    }
+
+    fn resolve(&mut self, rows: &[Conflict], choices: &[ConflictChoice]) -> Result<SyncRecovery> {
         let selection: BTreeMap<_, _> = choices.iter().map(|c| (&c.id, c.choice)).collect();
         if choices.is_empty()
             || choices.len() != self.disputes.len()
             || choices.len() != selection.len()
-            || review
-                .conflicts
-                .iter()
-                .any(|c| !selection.contains_key(&c.id))
+            || rows.iter().any(|c| !selection.contains_key(&c.id))
         {
             return Err(SyncError::new(
                 "INVALID_CHOICES",
@@ -412,7 +473,7 @@ impl Merge {
         self.plan.updated.retain(|p| !refs.contains(&p.reference));
         self.plan.deleted.retain(|r| !refs.contains(r));
         let mut recovery = SyncRecovery::default();
-        for (d, row) in self.disputes.iter().zip(&review.conflicts) {
+        for (d, row) in self.disputes.iter().zip(rows) {
             self.writer(d)?;
             let choice = selection[&row.id];
             let (a, b) = self.records(d);
@@ -574,10 +635,10 @@ impl Sync {
         if self.read_index(&merge.keys)?.transition.is_some() {
             return Err(SyncError::new(
                 "CONTROL_PENDING",
-                "Finish or cancel the previous access change before saving conflict choices.",
+                "Cancel the pending access change with vaultos sync cancel. Resolve the conflicts, then review the access change again.",
             ));
         }
-        let recovery = merge.resolve(&review, choices)?;
+        let recovery = merge.resolve(&review.conflicts, choices)?;
         if !confirmed() {
             return Err(SyncError::locked());
         }

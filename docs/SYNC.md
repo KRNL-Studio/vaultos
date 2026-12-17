@@ -256,7 +256,7 @@ See the [threat model](../SECURITY.md#sync-format-4).
 | Command | What it does |
 | --- | --- |
 | `vaultos sync status` | Checks the local snapshot and fetches the remote ref. Exits 2 unless `IN_SYNC` |
-| `vaultos sync push` | Encrypts local changes, signs, commits known paths, pushes and verifies the remote ref. Exits 2 unless delivered |
+| `vaultos sync push` | Checks for unresolved conflicts, encrypts local changes, signs, commits known paths, pushes and verifies the remote ref. Exits 2 unless delivered |
 | `vaultos sync pull` | Fetches, verifies and merges, stopping on concurrent edits |
 | `vaultos sync plan` | Previews the local checkout by project and key name without values |
 | `vaultos sync conflicts [--json]` | Fetches and verifies both versions for each conflict, with values hidden |
@@ -268,7 +268,11 @@ See the [threat model](../SECURITY.md#sync-format-4).
 A one-sided edit normally merges automatically. Concurrent edits require
 [review](#review-conflicts). The older `accept-conflicts` shortcut uses
 the higher revision, then the later edit time, with deterministic tie
-breaking. A project or key name already used by another id stops the merge. Before applying
+breaking. Once accepted, the winners become the basis of the next push,
+including when both versions had the same revision. A project or key name
+already used by another ID stops the merge. If both devices independently
+created the same key, review names the project and key. Rename or move
+the item on this device and open the review again. Before applying
 changes in a single save, a pull backs up `vault.enc` under `backups/`,
 keeping the latest 20 copies and any from the last 30 days.
 
@@ -311,13 +315,23 @@ controlling terminal only. Each reveal is audited.
 
 Confirm the complete set to save it. Until then the vault is unchanged.
 A review fetches the checkout and advances verified rollback protection.
+Viewing a conflict or stopping a pull leaves both edits in place. Manual
+and automatic pushes check again and stop with `CONFLICTS_PENDING` until
+the owner decides, even when Git is already up to date.
 Confirmation fetches again and checks the vault, both versions, the proposed
 names, device membership and project permissions. A changed review saves
 nothing. The desktop and terminal keep selections for unchanged comparisons.
 Review the changed ones, then confirm the full set again.
-If a device or project access change is waiting, finish it with
-`vaultos sync push` or cancel it with `vaultos sync cancel` first.
+If `CONTROL_PENDING` blocks these choices, use `vaultos sync cancel` to
+cancel the undelivered access change. Check the cancellation result,
+resolve the conflicts, then review the access change again. A push that
+would deliver an access change also stops for unresolved conflicts.
 Saving conflict choices cannot approve an access change.
+
+If a project is still being re-encrypted, use a current device that held
+the previous key and can read both versions. It can resolve the conflict
+and finish re-encryption on push. A device that can only pass along the
+old files cannot choose a version.
 
 A confirmed merge saves once, including ordinary incoming changes, then
 uses the normal signed push. Look for `delivered: true`. If delivery fails
