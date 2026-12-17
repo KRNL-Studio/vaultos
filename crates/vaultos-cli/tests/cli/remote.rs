@@ -53,7 +53,7 @@ fn pair() -> (Device, Device) {
         .expect("git")
         .success());
     let (mut a, sa, ia) = setup(&owner, &remote, "Desktop");
-    sa.push_remote(&a, None).expect("start");
+    sa.push_remote(&mut a, None).expect("start");
     let (mut b, sb, ib) = setup(&server, &remote, "Server");
     sb.approve(
         &mut b,
@@ -61,7 +61,7 @@ fn pair() -> (Device, Device) {
         ia["code"].as_str().expect("code"),
     )
     .expect("pin");
-    sb.push_remote(&b, None).expect("ask");
+    sb.push_remote(&mut b, None).expect("ask");
     sa.fetch().expect("fetch");
     sa.approve(
         &mut a,
@@ -69,7 +69,7 @@ fn pair() -> (Device, Device) {
         ib["code"].as_str().expect("code"),
     )
     .expect("admit");
-    sa.push_remote(&a, None).expect("publish");
+    sa.push_remote(&mut a, None).expect("publish");
     sb.pull_remote(&mut b, false).expect("verify");
     b.create_project("Demo", "human").expect("project");
     drop((a, b));

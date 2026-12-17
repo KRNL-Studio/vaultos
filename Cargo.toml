@@ -21,8 +21,8 @@ print_stdout = "deny"
 unwrap_used = "deny"
 
 [profile.release]
-# Smaller programs (the app bundle's budget is 24 MiB); the
-# crates that unlock, seal and sign keep full optimisation below.
+# Keep the macOS app within 28 MiB and the Linux folder within 32 MiB.
+# The crates that unlock, seal and sign keep full optimisation below.
 opt-level = "s"
 lto = true
 codegen-units = 1

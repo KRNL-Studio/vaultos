@@ -54,7 +54,7 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
         .expect("git")
         .success());
     let (mut owner, desktop, a) = device(&home, "Desktop");
-    desktop.push_remote(&owner, None).expect("create group");
+    desktop.push_remote(&mut owner, None).expect("create group");
     let (mut agent, server, b) = device(&home, "Build server");
     server
         .approve(
@@ -63,7 +63,9 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
             a["code"].as_str().expect("code"),
         )
         .expect("pin");
-    server.push_remote(&agent, None).expect("request pairing");
+    server
+        .push_remote(&mut agent, None)
+        .expect("request pairing");
     desktop.fetch().expect("fetch");
     desktop
         .approve(
@@ -72,7 +74,7 @@ fn paired_owner_reviews_the_signed_batch_through_the_main_webview() {
             b["code"].as_str().expect("code"),
         )
         .expect("pair server");
-    desktop.push_remote(&owner, None).expect("publish");
+    desktop.push_remote(&mut owner, None).expect("publish");
     server.pull_remote(&mut agent, false).expect("verify");
     let channel = server.approval_channel(&agent).expect("current group");
     let access = channel

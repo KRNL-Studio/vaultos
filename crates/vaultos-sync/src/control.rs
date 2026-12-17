@@ -8,11 +8,71 @@ use super::*;
 pub(super) const RETRY: &str =
     "The remote changed before delivery. The control change was discarded. Pull, review the latest state and run the change again.";
 
+/// The local receipt contains only the reviewed access decision. It never
+/// includes device keys, project names, ciphertext or record contents.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(super) enum AccessChange {
+    Remove {
+        id: String,
+    },
+    Trust {
+        id: String,
+        role: Role,
+    },
+    Role {
+        id: String,
+        role: Role,
+    },
+    Scope {
+        tag: String,
+        devices: scope::Devices,
+    },
+}
+
+impl AccessChange {
+    fn from_history(auth: &Authority) -> Result<Self> {
+        Ok(match auth.last_change() {
+            Change::Remove { id, .. } => Self::Remove { id: id.clone() },
+            Change::Pair { device } => Self::Trust {
+                id: device.id.clone(),
+                role: device.role,
+            },
+            Change::Role { id, role } => Self::Role {
+                id: id.clone(),
+                role: *role,
+            },
+            Change::Scope { tag, devices, .. } => Self::Scope {
+                tag: tag.clone(),
+                devices: devices.clone(),
+            },
+            Change::Start { .. } => return Err(scope_error("Unexpected pending group creation")),
+        })
+    }
+
+    fn key(&self) -> (&'static str, &str) {
+        match self {
+            Self::Remove { id } => ("sync_untrust", id),
+            Self::Trust { id, .. } => ("sync_trust", id),
+            Self::Role { id, .. } => ("sync_role", id),
+            Self::Scope { tag, .. } => ("sync_scope", tag),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Outcome {
+    change: AccessChange,
+    delivered: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Pending {
     base: String,
     branch: String,
     prepared: Option<Prepared>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +110,71 @@ pub(super) enum Intent {
 
 fn diverged(message: impl Into<String>) -> SyncError {
     SyncError::new("GIT_HISTORY_DIVERGED", message)
+}
+
+impl Index {
+    pub(super) fn control_pending(&self) -> bool {
+        self.transition
+            .as_ref()
+            .and_then(|t| t.control.as_ref())
+            .is_some_and(|p| !p.superseded)
+    }
+
+    pub(super) fn clear_discard_removal(&mut self, id: &str) {
+        self.discarded_changes
+            .retain(|old| old.key() != ("sync_untrust", id));
+    }
+
+    fn record_outcome(&mut self, change: AccessChange, delivered: bool) {
+        self.discarded_changes
+            .retain(|old| old.key() != change.key());
+        if !delivered {
+            self.discarded_changes.push(change.clone());
+        }
+        self.control_audit.push(Outcome { change, delivered });
+    }
+
+    /// A receipt proves inclusion in Git, not that the proposed tree is
+    /// still safe. Check the prospective pins against the authenticated live
+    /// index, including when recovering a proposal from an older client.
+    fn check_successor(&self, keys: &Keys, auth: &Authority, next: &Index) -> Result<()> {
+        auth.verify_pin(keys, self)?;
+        let manifests_covered = self.seen_manifests.iter().all(|(id, seen)| {
+            match next.seen_manifests.get(id) {
+                Some(new) => {
+                    new.counter > seen.counter
+                        || (new.counter == seen.counter && new.hash == seen.hash)
+                }
+                // A signed removal replaces the manifest with its final counter.
+                None => {
+                    next.confirmed.contains(id)
+                        && auth
+                            .retired
+                            .get(id)
+                            .is_some_and(|last| *last >= seen.counter)
+                }
+            }
+        });
+        if next.authority.as_deref() != Some(auth.head())
+            || next.scopes != auth.scopes
+            || !next.scopes.covers(&self.scopes)
+            || next.sync_version < self.sync_version
+            || next.last_push.as_ref().map(|p| p.counter)
+                < self.last_push.as_ref().map(|p| p.counter)
+            || !self.confirmed.is_subset(&next.confirmed)
+            || !manifests_covered
+            || self.relayed.iter().any(|(path, entry)| {
+                next.scopes.epoch(&entry.project) == entry.epoch
+                    && next.relayed.get(path) != Some(entry)
+            })
+        {
+            return Err(SyncError::new(
+                "SIGNATURE_INVALID",
+                "ROLLBACK of pinned sync state in a pending change",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Delivery {
@@ -103,16 +228,109 @@ impl Delivery {
 }
 
 impl Sync {
-    pub(super) fn refresh_control(&self, store: &Store, keys: &Keys) -> Result<()> {
+    /// The Git worker has no vault keys. It atomically records the outcome
+    /// with the pins, then the next unlocked local step signs the audit entry.
+    /// Call with the sync lock held, including after a failed push.
+    pub fn flush_control_audit(&self, store: &mut Store) -> Result<()> {
+        let keys = self.keys(store)?;
+        let mut idx = self.read_index(&keys)?;
+        if idx.control_audit.is_empty() {
+            return Ok(());
+        }
+        for outcome in &idx.control_audit {
+            let action = if outcome.delivered {
+                outcome.change.key().0
+            } else {
+                "sync_discard"
+            };
+            store.audit(action, &json!(outcome.change).to_string(), "human")?;
+        }
+        idx.control_audit.clear();
+        self.write_index(&keys, &mut idx)
+    }
+
+    pub fn discarded_changes(&self, store: &Store) -> Result<Vec<Value>> {
+        let idx = self.read_index(&self.keys(store)?)?;
+        Ok(idx.discarded_changes.iter().map(|c| json!(c)).collect())
+    }
+
+    /// Acknowledge just the specified device or project. This cannot grant
+    /// access or cancel a live proposal.
+    pub fn dismiss_discard(&self, store: &mut Store, target: &str) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let target = target.strip_prefix("tag:").unwrap_or(target);
+        let keys = self.keys(store)?;
+        self.flush_control_audit(store)?;
+        let mut idx = self.read_index(&keys)?;
+        let before = idx.discarded_changes.len();
+        idx.discarded_changes.retain(|c| c.key().1 != target);
+        if idx.discarded_changes.len() == before {
+            return Err(scope_error(
+                "No discarded change for that device id or project tag",
+            ));
+        }
+        store.audit("sync_dismiss", target, "human")?;
+        self.write_index(&keys, &mut idx)?;
+        Ok(json!({"dismissed":target}))
+    }
+
+    /// Cancel an undelivered pending access change and clean up its detached
+    /// staging checkout. Refuses to cancel if the remote already received it.
+    pub fn cancel_control(&self, store: &mut Store) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let keys = self.keys(store)?;
+        self.flush_control_audit(store)?;
+        let mut idx = self.read_index(&keys)?;
+        let Some(t) = idx.transition.as_ref() else {
+            return Err(scope_error("No pending access change to cancel"));
+        };
+        let Some(pending) = &t.control else {
+            return Err(scope_error(
+                "Finish the interrupted sync rotation or migration with vaultos sync push",
+            ));
+        };
+        let mut remote_checked = false;
+        if self.git.is_repo() && !pending.superseded {
+            if let Some(prepared) = &pending.prepared {
+                if self.git.fetch().ok {
+                    remote_checked = true;
+                    if matches!(
+                        self.git
+                            .control_state(&pending.base, Some(&prepared.commit)),
+                        Ok(git::ControlState::Delivered(_))
+                    ) {
+                        let delivery = self.delivery(&keys, idx)?;
+                        delivery.finish(self, true)?;
+                        self.flush_control_audit(store)?;
+                        return Err(scope_error(
+                            "The pending access change was already delivered to the remote",
+                        ));
+                    }
+                }
+            }
+        }
+        let change = AccessChange::from_history(&t.control_history()?)?;
+        let dir = self.stage_dir(t)?;
+        let t = idx.transition.take().expect("pending control");
+        store.audit("sync_cancel", &json!(change).to_string(), "human")?;
+        self.write_index(&keys, &mut idx)?;
+        t.clear_rotation(self);
+        self.remove_stage(&dir)?;
+        Ok(json!({
+            "canceled": true,
+            "change": change,
+            "remoteChecked": remote_checked,
+        }))
+    }
+
+    pub(super) fn refresh_control(&self, store: &mut Store, keys: &Keys) -> Result<()> {
         self.commit_leftovers(store)?;
         if self.git.is_repo() && self.git.head().is_some() {
             self.fetch()?;
         }
-        if self
-            .reconcile_control(keys, Intent::Publish)?
-            .transition
-            .is_some()
-        {
+        let result = self.reconcile_control(keys, Intent::Publish);
+        self.flush_control_audit(store)?;
+        if result?.transition.is_some() {
             return Err(scope_error(
                 "Finish the pending change with vaultos sync push first",
             ));
@@ -144,6 +362,7 @@ impl Sync {
             base,
             branch,
             prepared: None,
+            superseded: false,
         }))
     }
 
@@ -156,21 +375,27 @@ impl Sync {
     }
 
     fn remove_stage(&self, dir: &Path) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        vaultos_core::fs_safe::private_dir(dir)?;
         let checkout = dir.join("checkout");
-        if checkout.join(".git").exists() {
+        if dir.exists() {
+            vaultos_core::fs_safe::private_dir(dir)?;
+            if checkout.join(".git").exists() {
+                let _ = self.git.remove_detached(&checkout);
+            }
+            std::fs::remove_dir_all(dir)
+                .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))?;
+        }
+        if self.git.is_repo() {
             self.git
-                .remove_detached(&checkout)
+                .unregister_detached(&checkout)
                 .map_err(SyncError::plain)?;
         }
-        std::fs::remove_dir_all(dir)
-            .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))
+        Ok(())
     }
 
     fn delivery(&self, keys: &Keys, mut idx: Index) -> Result<Delivery> {
+        // Bind both outcomes to the exact index whose pins we check, even
+        // if it changes on disk while we validate the private checkout.
+        let original = sha256_hex(&json_bytes(&idx)?);
         let t = idx
             .transition
             .take()
@@ -179,20 +404,34 @@ impl Sync {
         let pending = t
             .control
             .ok_or_else(|| scope_error("Missing pending delivery"))?;
+        if pending.superseded {
+            return Err(SyncError::new("REMOTE_CHANGED", RETRY));
+        }
         let prepared = pending
             .prepared
             .ok_or_else(|| scope_error("Missing prepared commit"))?;
         let stage = Sync::new(&dir, &dir.join("checkout"));
-        let accepted = stage.read_index(keys)?;
+        let mut accepted = stage.read_index(keys)?;
         if accepted.mac.as_ref() != Some(&prepared.index_mac) {
             return Err(scope_error("Changed pending sync index"));
         }
+        let auth = stage.read_history()?;
+        idx.check_successor(keys, &auth, &accepted)?;
+        let change = AccessChange::from_history(&auth)?;
+        // Dismissals and audit writes may postdate the detached checkout.
+        accepted
+            .discarded_changes
+            .clone_from(&idx.discarded_changes);
+        accepted.control_audit.clone_from(&idx.control_audit);
+        accepted.record_outcome(change.clone(), true);
+        accepted.mac = Some(accepted.mac(keys)?);
+        idx.record_outcome(change, false);
         idx.mac = Some(idx.mac(keys)?);
         Ok(Delivery {
             base: pending.base,
             branch: pending.branch,
             commit: prepared.commit,
-            original: sha256_hex(&read_regular(&self.index_path(), MAX_VAULT_BYTES)?),
+            original,
             accepted,
             discarded: idx,
             dir,
@@ -215,11 +454,14 @@ impl Sync {
             ));
         }
         let commit = pending.prepared.as_ref().map(|p| p.commit.as_str());
-        match self
-            .git
-            .control_state(&pending.base, commit)
-            .map_err(diverged)?
-        {
+        let state = if pending.superseded {
+            git::ControlState::Advanced
+        } else {
+            self.git
+                .control_state(&pending.base, commit)
+                .map_err(diverged)?
+        };
+        match state {
             git::ControlState::Delivered(_) => {
                 let delivery = self.delivery(keys, idx)?;
                 delivery.finish(self, true)?;
@@ -233,12 +475,26 @@ impl Sync {
                 }
                 Ok(idx)
             }
-            // A pull (including a nudge) can see a competing commit while
-            // approval is waiting for Push. Leave the decision and the
-            // retry notice for the caller that tries to publish the change.
-            git::ControlState::Advanced if matches!(intent, Intent::Observe) => Ok(idx),
+            // Record the lost race *before* a pull can pin newer state. A
+            // later merge may include our commit with an older file tree.
+            // Keep the refusal for the next push, including after a restart.
+            git::ControlState::Advanced if matches!(intent, Intent::Observe) => {
+                if !pending.superseded {
+                    idx.record_outcome(AccessChange::from_history(&t.control_history()?)?, false);
+                    idx.transition
+                        .as_mut()
+                        .and_then(|t| t.control.as_mut())
+                        .expect("pending control")
+                        .superseded = true;
+                    self.write_index(keys, &mut idx)?;
+                }
+                Ok(idx)
+            }
             git::ControlState::Advanced => {
                 let dir = self.stage_dir(t)?;
+                if !pending.superseded {
+                    idx.record_outcome(AccessChange::from_history(&t.control_history()?)?, false);
+                }
                 let t = idx.transition.take().expect("pending control");
                 self.write_index(keys, &mut idx)?;
                 t.clear_rotation(self);

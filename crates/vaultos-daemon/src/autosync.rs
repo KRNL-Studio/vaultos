@@ -103,6 +103,7 @@ struct State {
     sent: Option<usize>,
     conflicts: usize,
     peer_problems: Vec<String>,
+    discarded_changes: Vec<Value>,
     running: bool,
     /// The daemon is stopping: no new round starts.
     stopping: bool,
@@ -115,6 +116,16 @@ struct State {
 }
 
 impl State {
+    fn reported_state(&self) -> &str {
+        if !self.discarded_changes.is_empty()
+            && matches!(self.state.as_str(), "OK" | "SCHEDULED" | "DISABLED")
+        {
+            "CONTROL_DISCARDED"
+        } else {
+            &self.state
+        }
+    }
+
     fn received(&mut self, plan: &vaultos_sync::Plan) {
         self.received = Some(json!({
             "added": plan.added.len(),
@@ -168,6 +179,7 @@ impl AutoSync {
                 sent: None,
                 conflicts: 0,
                 peer_problems: Vec::new(),
+                discarded_changes: Vec::new(),
                 running: false,
                 stopping: false,
                 rerun: false,
@@ -222,15 +234,22 @@ impl AutoSync {
     /// Everything, for the owner.
     pub fn status(&self) -> Value {
         let s = self.st();
+        let state = s.reported_state();
+        let error = if state == "CONTROL_DISCARDED" {
+            Some("Access change discarded. Review access and retry or dismiss the change.")
+        } else {
+            s.error.as_deref()
+        };
         json!({
             "enabled": s.enabled,
             "intervalSeconds": s.interval,
             "halted": s.halted,
             "running": s.running,
-            "state": s.state,
+            "state": state,
             "lastSyncAt": s.last_sync_at,
             "lastAttemptAt": s.last_attempt_at,
-            "error": s.error,
+            "error": error,
+            "discardedChanges": s.discarded_changes,
             "received": s.received,
             "sent": s.sent,
             "conflicts": s.conflicts,
@@ -244,7 +263,7 @@ impl AutoSync {
         let s = self.st();
         json!({
             "enabled": s.enabled,
-            "state": s.state,
+            "state": s.reported_state(),
             "halted": s.halted,
             "lastSyncAt": s.last_sync_at,
             "peerStalled": !s.peer_problems.is_empty(),
@@ -279,12 +298,18 @@ impl AutoSync {
     }
 
     /// Re-reads the settings and the lock state, and names the idle state.
-    fn refresh(&self, shared: &Shared) {
+    pub(crate) fn refresh(&self, shared: &Shared) {
         let repo = self.repo.clone();
-        let (unlocked, (enabled, interval), configured) = shared.with_store(|store| {
-            let configured = Sync::new(store.data_dir(), &repo).configured(store);
-            (store.is_unlocked(), settings(store), configured)
+        let (unlocked, (enabled, interval), configured, discarded) = shared.with_store(|store| {
+            let sync = Sync::new(store.data_dir(), &repo);
+            (
+                store.is_unlocked(),
+                settings(store),
+                sync.configured(store),
+                sync.discarded_changes(store).unwrap_or_default(),
+            )
         });
+        self.st().discarded_changes = discarded;
         self.update_schedule(unlocked, enabled, interval, configured);
     }
 
@@ -444,8 +469,15 @@ impl AutoSync {
         let was_halted = self.st().halted;
         let attempt_at = now_iso();
         let outcome = self.attempt(shared, pull_only);
-        let unlocked = shared.with_store(|store| store.is_unlocked());
+        let (unlocked, discarded) = shared.with_store(|store| {
+            let sync = Sync::new(store.data_dir(), &self.repo);
+            (
+                store.is_unlocked(),
+                sync.discarded_changes(store).unwrap_or_default(),
+            )
+        });
         let mut s = self.st();
+        s.discarded_changes = discarded;
         s.running = false;
         if !pull_only {
             s.last_attempt_at = Some(attempt_at.clone());
@@ -595,14 +627,25 @@ impl AutoSync {
                 .unwrap_or_default()
                 .to_owned();
             let packets = shared.remote.packets(shared, store, &sync);
-            sync.stage_with_approvals(
+            let staged = sync.stage_with_approvals(
                 store,
                 Some(&format!("autosync from {id}")),
                 packets.as_deref(),
-            )
+            );
+            if staged.is_err() && store.is_unlocked() {
+                let _ = sync.flush_control_audit(store);
+            }
+            staged
         })?;
         let pushed = sync.deliver(&staged);
-        let problems = shared.with_store(|store| sync.peer_problems(store));
+        let problems = shared.with_store(|store| -> Result<_, SyncError> {
+            // The vault may have locked while Git waited. The authenticated
+            // outcome remains queued until the next unlocked round.
+            if store.is_unlocked() {
+                sync.flush_control_audit(store)?;
+            }
+            Ok(sync.peer_problems(store))
+        })?;
         Ok((plan, Some(pushed), problems))
     }
 }
