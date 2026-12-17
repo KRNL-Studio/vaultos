@@ -60,6 +60,9 @@ recognize finished steps.
    the code from `vaultos sync identity` on the owner. Keep credentials out of
    the address. Use an SSH key or Git credential helper. An empty remote is
    refused. Choose `--no-sync` for a local vault or to leave sync unchanged.
+   Review the proposed access changes and type the new confirmation code
+   shown locally. In tmux or screen, enter the master password again. The
+   local confirmation is separate from comparing device codes.
 3. On the owner run `vaultos sync pair`. Compare the displayed server code
    directly with this terminal, choose **agent server**, and restrict private
    projects before approving. Check for `delivered: true` before continuing.
@@ -72,9 +75,15 @@ recognize finished steps.
    [`vaultos admin`](AGENTS.md#one-password-for-an-admin-session) to add keys,
    review requests and grant only the projects and folders each agent needs.
 
-A completed setup leaves the service running. If a remaining step needs
-exclusive access, check `vaultos job list` first. Stopping the owner ends
-supervised jobs and clears their logs. Setup asks before stopping it.
+If setup needs exclusive access, check `vaultos job list` first. Stopping
+the owner ends supervised jobs and clears their logs. Setup collects the
+owner's code before stopping a running service and verifies it before
+installing a new credential. It starts and unlocks the service before
+waiting for owner approval. Finishing pairing can require a second restart.
+Setup asks before each interruption unless you passed `--stop-backend`.
+It defers Ctrl-C, hangup and termination during the restart. On a failure
+it tries to reload, start and unlock the original service and reports the
+result. Check `vaultos status --json` if the terminal disconnected.
 
 ### Noninteractive setup
 

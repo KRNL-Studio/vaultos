@@ -73,7 +73,10 @@ existing group.
    servers. Use explicit scopes first if you need a different list.
    VaultOS delivers each chosen restriction before admitting the server.
    A failed step stops pairing. Restrictions already delivered stay in effect.
-   If the list changes, review it again.
+   If the list changes, review it again. When the CLI asks you to confirm
+   adding a device, promoting it to owner or changing project sharing,
+   check the target and type the fresh local code. In tmux or screen it asks for your master
+   password again. Always compare the two devices' pairing codes separately.
 5. **Finish.** Check the owner's result for `delivered: true`, then run
    `vaultos sync pull` on the new device. Use `vaultos sync devices` and
    `vaultos sync scope list` to check its role and projects. A successful

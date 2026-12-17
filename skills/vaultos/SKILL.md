@@ -33,7 +33,10 @@ have a namespace prefix. Discover available tools instead of inventing commands.
 - Never ask for a master password or enrollment token in chat. The user enters
   passwords in the desktop, a hidden local CLI prompt or a trusted password box
   that pipes directly into an explicitly reviewed CLI operation. Never capture
-  that input. `vaultos connect` saves
+  that input. Never type into a human's open admin session, answer its
+  confirmation challenges or approve access on the human's behalf. Follow
+  the [batch review procedure](references/operations.md#owner-reviewed-admin-batches)
+  when the owner explicitly requests a batch. `vaultos connect` saves
   the token in a private file. Do not read or display that file or internal
   `daemon.json`; the bridge consumes them itself.
 - Prefer `inject_secrets` with the keys needed for the task. Do not read the output

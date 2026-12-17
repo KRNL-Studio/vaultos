@@ -106,12 +106,18 @@ unlocks the user service, offers installed tools and checks health. An
 existing vault needs one password entry and any Secret Key. Creating one
 also needs confirmation. On interruption have the human rerun the command.
 Only consent to stopping a running service after checking supervised jobs.
+Setup collects the owner's code before stopping and restores the service
+before waiting for approval. Finishing pairing can require a second stop.
+Have the human check `vaultos status --json` after a disconnect.
 
 For requested [encrypted sync](operations.md#optional-sync-and-removal)
 use an existing owner's private Git group. The human compares the owner's
 code on the server, then compares the server code on the owner, chooses
 **agent server** and restricts private projects before approving. Every new
-project goes to every device by default. Use `--no-sync` to skip pairing.
+project goes to every device by default. The human checks each local
+access review and types the fresh confirmation code or, inside tmux or
+screen, re-enters the password. This is separate from comparing device
+codes. Use `--no-sync` to skip pairing.
 Leave auto-sync, unattended unlock and linger to the human. The service
 user and host administrators can recover an unattended password. Linger
 keeps all of the user's enabled services running after logout. Tool setup
@@ -143,7 +149,8 @@ every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
 key, to a new 0600 file. The human can manage projects, keys, agents (including
 enrollment and grants) and pending approvals through an unlocked `vaultosd`.
-Use `vaultos admin` for several commands with one password and any Secret Key. With no owner,
+Use `vaultos admin` for several commands with one password and any Secret
+Key. Leave the terminal and access confirmations to the human. With no owner,
 the CLI opens the vault itself. Password rotation still needs exclusive access.
 For a manually started daemon, use `--stop-backend` for that operation, then
 `vaultos start` and `vaultos unlock` again. No agent client starts the daemon.

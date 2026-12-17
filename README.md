@@ -116,7 +116,8 @@ The installer writes tools to `~/.local/bin` and installs a systemd user unit
 that runs `vaultosd`. [Server setup](docs/LINUX-SERVER.md) creates or reuses
 a vault, pairs it as an agent server and offers to connect installed coding
 tools. Use [`vaultos admin`](docs/AGENTS.md#one-password-for-an-admin-session)
-for multiple changes with one password prompt. The service starts locked
+for multiple changes with one password prompt. Access changes require a
+fresh confirmation code, or the password again in tmux or screen. The service starts locked
 by default. **Without a TPM, host root and the hosting provider can unlock an
 unattended vault.** Keep only agent-project secrets there. See the
 [threat model](SECURITY.md#linux-server-unlock).
