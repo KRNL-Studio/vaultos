@@ -628,7 +628,9 @@ fn idle_report(report: &str, our_pid: u32) -> bool {
     complete
 }
 
-pub(super) fn recover(dir: &Path, checkout: &Path) -> Result<(), String> {
+/// `remote` names the remote whose tracking ref a killed fetch or push may have
+/// left locked.
+pub(super) fn recover(dir: &Path, checkout: &Path, remote: Option<&str>) -> Result<(), String> {
     // A private staging checkout has a .git pointer file and is rebuilt
     // separately. Never follow that pointer or a symlink to remove a lock.
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -640,18 +642,21 @@ pub(super) fn recover(dir: &Path, checkout: &Path) -> Result<(), String> {
             .ok()
             .and_then(|s| s.trim_end().strip_prefix("ref: refs/heads/"))
         {
-            let mut path = dir.to_path_buf();
-            for part in Path::new("refs/heads").join(branch).components() {
-                let Component::Normal(name) = part else {
-                    return Err(BUSY.into());
-                };
-                path.push(name);
-                if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
-                    return Err(BUSY.into());
+            let tracking = remote.map(|r| Path::new("refs/remotes").join(r));
+            for parent in std::iter::once(Path::new("refs/heads").to_path_buf()).chain(tracking) {
+                let mut path = dir.to_path_buf();
+                for part in parent.join(branch).components() {
+                    let Component::Normal(name) = part else {
+                        return Err(BUSY.into());
+                    };
+                    path.push(name);
+                    if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+                        return Err(BUSY.into());
+                    }
                 }
+                path.as_mut_os_string().push(".lock");
+                paths.push(path);
             }
-            path.as_mut_os_string().push(".lock");
-            paths.push(path);
         }
     }
     let mut candidates = Vec::new();
@@ -795,11 +800,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let branch = dir.join("refs/heads/main.lock");
-        let protected = recover(&dir, &repo).is_err() && branch.is_file();
+        let protected = recover(&dir, &repo, Some("origin")).is_err() && branch.is_file();
         child.kill().expect("kill Git");
         child.wait().expect("Git status");
         assert!(protected, "a live transaction retained its lock");
-        recover(&dir, &repo).expect("recover abandoned transaction");
+        recover(&dir, &repo, Some("origin")).expect("recover abandoned transaction");
         assert!(!branch.exists() && !dir.join("HEAD.lock").exists());
     }
 
@@ -852,7 +857,8 @@ mod tests {
         fs::write(&index_lock, b"").expect("plant abandoned lock");
 
         // Recovery on THIS repository must succeed immediately on the first retry.
-        recover(&dir, &repo).expect("unrelated git processes must not block recovery");
+        recover(&dir, &repo, Some("origin"))
+            .expect("unrelated git processes must not block recovery");
         assert!(!index_lock.exists());
     }
 
@@ -984,7 +990,7 @@ mod tests {
         fs::write(outside.join("test.lock"), b"").expect("outside lock");
         let branch = heads.join("feature");
         symlink(&outside, &branch).expect("link");
-        assert!(recover(&dir, repo).is_err());
+        assert!(recover(&dir, repo, Some("origin")).is_err());
         assert!(outside.join("test.lock").exists());
         fs::remove_file(&branch).expect("unlink");
         fs::create_dir(&branch).expect("branch directory");
@@ -992,10 +998,10 @@ mod tests {
         fs::write(&current, b"").expect("branch lock");
         let index = dir.join("index.lock");
         symlink(&other, &index).expect("index link");
-        assert!(recover(&dir, repo).is_err());
+        assert!(recover(&dir, repo, Some("origin")).is_err());
         assert!(index.is_symlink() && current.exists());
         fs::remove_file(index).expect("unlink");
-        recover(&dir, repo).expect("recover");
+        recover(&dir, repo, Some("origin")).expect("recover");
         assert!(!current.exists() && other.exists());
     }
 
@@ -1061,6 +1067,20 @@ mod tests {
         plant("HEAD.lock");
         assert!(git.merge_fetched().ok);
         assert_eq!(git.head().as_deref(), Some(second.as_str()));
+
+        // A fetch or push killed while it updates the tracking ref leaves its lock too.
+        // Git only takes that lock when the ref has to move, so put it behind first.
+        let tracking = "refs/remotes/origin/main";
+        for fetch in [
+            super::super::GitRepo::fetch,
+            super::super::GitRepo::fetch_branch,
+        ] {
+            assert!(git.git(&["update-ref", tracking, &first]).ok);
+            plant("refs/remotes/origin/main.lock");
+            let fetched = fetch(&git);
+            assert!(fetched.ok, "{:?}", fetched.error);
+            assert_eq!(git.remote_head().as_deref(), Some(second.as_str()));
+        }
 
         // 5. temporary detached worktree add + unregister recovers locks in main repo and worktree
         let stage = root

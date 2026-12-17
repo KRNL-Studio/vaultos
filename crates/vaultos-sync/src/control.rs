@@ -1161,6 +1161,16 @@ impl Sync {
                 }
             }
             idx.restore_value_bases(&keys, &u.value_bases)?;
+            // The dropped commits never reached the remote, so neither did their counters.
+            // A final project transfer may only use the counter its owner signed, so give
+            // it back. Otherwise the transfer could never finish after a lost race.
+            let floor = u.own_manifest_seen.as_ref().map_or(0, |s| s.counter);
+            idx.last_push = u.own_manifest_seen.as_ref().map(|s| LastPush {
+                counter: s.counter,
+                at: s.at.clone(),
+            });
+            idx.relayed
+                .retain(|_, e| e.by != keys.machine_id || e.counter <= floor);
         }
         self.write_index(&keys, &mut idx)?;
         if let Some(u) = &unpushed {

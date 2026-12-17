@@ -942,29 +942,39 @@ fn local_multiplexer_ancestors_are_recognized_even_without_environment_markers()
     let env = Env::with_vault();
     for name in ["tmux", "screen", "zellij"] {
         let shell = env.work.join(name);
-        // Close the writer in a separate process so a concurrent test fork
-        // cannot transiently hold it open across this exec. On macOS `/bin/sh`
-        // re-execs `/bin/bash`, so copy `/bin/bash` to keep the expected name.
-        let source = if cfg!(target_os = "macos") {
-            "/bin/bash"
-        } else {
-            "/bin/sh"
-        };
-        assert_eq!(
-            piped(std::process::Command::new("cp").arg(source).arg(&shell), "").code,
-            0
-        );
-        #[cfg(target_os = "macos")]
+        // Create the file in a separate process so a concurrent test fork
+        // cannot transiently hold it open for writing across this exec.
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             piped(
-                std::process::Command::new("codesign")
-                    .args(["-s", "-", "-f"])
-                    .arg(&shell),
+                std::process::Command::new("cp").arg("/bin/sh").arg(&shell),
                 ""
             )
             .code,
             0
         );
+        // macOS 15 kills copies of its arm64e system shells, so build a parent
+        // that takes the same arguments and runs the command after them.
+        #[cfg(target_os = "macos")]
+        {
+            let source = env.work.join("parent.c");
+            std::fs::write(
+                &source,
+                "#include <sys/wait.h>\n\
+                 #include <unistd.h>\n\
+                 int main(int argc, char **argv) {\n\
+                   int status;\n\
+                   pid_t child;\n\
+                   if (argc < 5 || (child = fork()) < 0) return 125;\n\
+                   if (child == 0) { execv(argv[4], argv + 4); _exit(127); }\n\
+                   if (waitpid(child, &status, 0) != child) return 125;\n\
+                   return WIFEXITED(status) ? WEXITSTATUS(status) : 126;\n\
+                 }\n",
+            )
+            .unwrap();
+            let mut cc = std::process::Command::new("cc");
+            assert_eq!(piped(cc.arg("-o").arg(&shell).arg(&source), "").code, 0);
+        }
         let mut cmd = command_for(&env, shell.to_str().unwrap());
         cmd.env("TERM", "dumb").args([
             "-c",

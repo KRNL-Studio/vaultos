@@ -485,7 +485,11 @@ impl GitRepo {
 
     pub(super) fn recover_commit(&self) -> Result<(), String> {
         #[cfg(unix)]
-        locks::recover(&self.dir.join(".git"), &self.dir)?;
+        locks::recover(
+            &self.dir.join(".git"),
+            &self.dir,
+            self.remote_name().as_deref(),
+        )?;
         Ok(())
     }
     pub fn branch(&self) -> Option<String> {
@@ -688,6 +692,9 @@ impl GitRepo {
         let Some(remote) = self.remote_name() else {
             return Remote::fail("NO_REMOTE", "no git remote configured");
         };
+        if let Err(error) = self.recover_commit() {
+            return Remote::fail("REMOTE_UNREACHABLE", error);
+        }
         let tracking = branch.map(|b| format!("+refs/heads/{b}:refs/remotes/{remote}/{b}"));
         let mut args = vec!["fetch", "--quiet", &remote];
         args.extend(tracking.as_deref());
@@ -914,7 +921,7 @@ impl GitRepo {
             };
             if normalize_path(&candidate) == expected {
                 #[cfg(unix)]
-                locks::recover(&entry_path, path)?;
+                locks::recover(&entry_path, path, None)?;
                 if path.join(".git").is_file() && self.remove_detached(path).is_ok() {
                     continue;
                 }

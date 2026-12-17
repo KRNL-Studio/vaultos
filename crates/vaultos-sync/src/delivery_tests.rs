@@ -6,6 +6,8 @@ use super::*;
 mod activity_tests;
 #[path = "delivery_tests/approvals.rs"]
 mod approvals;
+#[path = "delivery_tests/handover.rs"]
+mod handover;
 #[path = "delivery_tests/product.rs"]
 mod product;
 
