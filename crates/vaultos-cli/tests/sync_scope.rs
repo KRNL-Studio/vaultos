@@ -658,3 +658,52 @@ fn undelivered_and_discarded_access_changes_exit_nonzero_and_stay_visible() {
         .iter()
         .any(|(a, d)| a == "sync_trust" && d.contains(&third.id)));
 }
+
+#[test]
+fn cli_cancel_abandons_pending_change_and_allows_subsequent_sync() {
+    let dir = group();
+    let root = dir.path();
+    let owner = Device::join(root, "Owner", "owner", &[]);
+    let server = Device::join(root, "Server", "agent-server", &[&owner]);
+    let remote = root.join("remote.git");
+    let remote_url = remote.to_str().expect("remote").to_owned();
+    let missing_url = root
+        .join("unreachable.git")
+        .to_str()
+        .expect("missing")
+        .to_owned();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&owner.repo)
+            .env("HOME", &owner.home)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .status()
+            .expect("git")
+            .success());
+    };
+
+    // Nothing pending yet -> cancel fails cleanly.
+    assert!(!owner.run(&["sync", "cancel"], "").status.success());
+
+    // Offline removal stays pending, then CLI cancel abandons it and cleans up.
+    git(&["remote", "set-url", "origin", &missing_url]);
+    let untrust = owner.run(&["sync", "untrust", &server.id], "");
+    assert_eq!(untrust.status.code(), Some(2));
+    let canceled = owner.sync(&["cancel"]);
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["change"]["kind"], "remove");
+    assert_eq!(canceled["change"]["id"], server.id);
+    assert_eq!(canceled["remoteChecked"], false);
+
+    git(&["remote", "set-url", "origin", &remote_url]);
+    assert_eq!(owner.sync(&["status"])["state"], "IN_SYNC");
+    owner.put("Shared", "AFTER_CANCEL", "synthetic-only");
+    owner.push();
+    server.pull();
+    server.read("Shared", "AFTER_CANCEL", "synthetic-only");
+    let (_, entries) = owner.store().verify_audit().expect("audit");
+    assert!(entries
+        .iter()
+        .any(|e| e.action == "sync_cancel" && e.detail.contains(&server.id)));
+}

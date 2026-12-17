@@ -2885,7 +2885,10 @@ impl Sync {
             state(
                 &mut out,
                 "CONTROL_PENDING",
-                Some("A signed access change is awaiting delivery. Run vaultos sync push".into()),
+                Some(
+                    "A signed access change is awaiting delivery. Run vaultos sync push, or vaultos sync cancel to abandon it"
+                        .into(),
+                ),
             );
         } else if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
             state(

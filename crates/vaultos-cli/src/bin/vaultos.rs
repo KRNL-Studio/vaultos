@@ -397,6 +397,8 @@ enum SyncCommand {
     },
     /// Acknowledge discarded access changes for a device id or project tag
     Dismiss { target: String },
+    /// Cancel an undelivered pending access change and clean up its staging checkout
+    Cancel,
     /// Fetch, then report one state for the whole; exits 2 unless IN_SYNC
     Status,
     /// Encrypt, commit and push this device's changes; exits 2 unless delivered
@@ -1522,6 +1524,7 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
             exit(removed["removed"] == true && removed["delivered"] == true)
         }
         SyncCommand::Dismiss { target } => emit(&engine.dismiss_discard(store, &target)?),
+        SyncCommand::Cancel => emit(&engine.cancel_control(store)?),
         SyncCommand::Status => {
             let status = engine.status_remote(store)?;
             emit(&status)?;

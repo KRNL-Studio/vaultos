@@ -796,3 +796,152 @@ fn undelivered_removal_and_other_changes_audit_only_on_delivery_and_keep_discard
         .iter()
         .any(|(a, d)| a == "sync_trust" && d.contains(&joining.id)));
 }
+
+#[test]
+fn interrupted_worktree_registration_is_cleared_without_touching_unrelated_worktrees() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, _) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Register an unrelated missing worktree created outside VaultOS.
+    let unrelated = root.path().join("user-worktree");
+    let base = owner.sync.git.head().expect("base");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        unrelated.to_str().expect("path"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&unrelated).expect("simulate missing external worktree");
+    let worktrees_dir = owner.sync.repo().join(".git/worktrees");
+    let external_admin = worktrees_dir.join("user-worktree");
+    assert!(external_admin.is_dir(), "external worktree registered");
+
+    // Stage an approval, then simulate Git being killed partway through creating
+    // VaultOS's detached staging worktree: directory missing, admin entry locked.
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        stage_checkout.to_str().expect("stage checkout"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&stage_dir).expect("simulate interrupted worktree creation");
+    let stale_admin = worktrees_dir.join("checkout");
+    assert!(stale_admin.is_dir(), "stale VaultOS worktree registered");
+    std::fs::write(stale_admin.join("locked"), b"initializing\n").expect("simulate lock");
+
+    // Plain `git worktree add` would fail with "missing but already registered worktree".
+    // VaultOS unregisters only its own stale worktree and completes delivery.
+    let pushed = owner.push();
+    assert_eq!(pushed["delivered"], true, "{pushed}");
+    assert!(
+        !stale_admin.exists(),
+        "VaultOS's stale worktree must be unregistered"
+    );
+    assert!(
+        external_admin.is_dir(),
+        "unrelated worktrees must not be pruned"
+    );
+    assert!(owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining.id));
+}
+
+#[test]
+fn cancel_control_abandons_undelivered_change_cleans_stale_worktree_and_refuses_delivered_one() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Stage approval + simulate a stale worktree entry, then cancel.
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let pins = owner.pins();
+    let base = owner.sync.git.head().expect("base");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        stage_checkout.to_str().expect("stage checkout"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&stage_dir).expect("remove checkout");
+    let stale_admin = owner.sync.repo().join(".git/worktrees/checkout");
+    assert!(stale_admin.is_dir());
+
+    let canceled = owner.sync.cancel_control(&mut owner.store).expect("cancel");
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["change"]["kind"], "trust");
+    assert_eq!(canceled["change"]["id"], joining.id);
+    assert!(!stale_admin.exists());
+    assert!(owner.index().transition.is_none());
+    assert_eq!(owner.pins(), pins);
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&joining.id)));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+    assert!(owner.sync.cancel_control(&mut owner.store).is_err());
+
+    // A prepared change that actually reached the remote cannot be canceled.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let pending = Action::Role.run(&mut owner, &peer).expect("prepared role");
+    let commit = str_of(&pending, "sourceCommit");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert!(owner.sync.git.push_control(&base, commit).ok);
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("already delivered");
+    assert!(err.message.contains("already delivered"), "{err}");
+    assert!(owner.index().transition.is_none());
+    assert_eq!(
+        owner.sync.read_history().expect("history").devices[&peer.id].role,
+        Role::Owner
+    );
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_role" && d.contains(&peer.id)));
+}

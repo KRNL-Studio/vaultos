@@ -274,6 +274,55 @@ impl Sync {
         Ok(json!({"dismissed":target}))
     }
 
+    /// Cancel an undelivered pending access change and clean up its detached
+    /// staging checkout. Refuses to cancel if the remote already received it.
+    pub fn cancel_control(&self, store: &mut Store) -> Result<Value> {
+        let _held = self.try_hold()?;
+        let keys = self.keys(store)?;
+        self.flush_control_audit(store)?;
+        let mut idx = self.read_index(&keys)?;
+        let Some(t) = idx.transition.as_ref() else {
+            return Err(scope_error("No pending access change to cancel"));
+        };
+        let Some(pending) = &t.control else {
+            return Err(scope_error(
+                "Finish the interrupted sync rotation or migration with vaultos sync push",
+            ));
+        };
+        let mut remote_checked = false;
+        if self.git.is_repo() && !pending.superseded {
+            if let Some(prepared) = &pending.prepared {
+                if self.git.fetch().ok {
+                    remote_checked = true;
+                    if matches!(
+                        self.git
+                            .control_state(&pending.base, Some(&prepared.commit)),
+                        Ok(git::ControlState::Delivered(_))
+                    ) {
+                        let delivery = self.delivery(&keys, idx)?;
+                        delivery.finish(self, true)?;
+                        self.flush_control_audit(store)?;
+                        return Err(scope_error(
+                            "The pending access change was already delivered to the remote",
+                        ));
+                    }
+                }
+            }
+        }
+        let change = AccessChange::from_history(&t.control_history()?)?;
+        let dir = self.stage_dir(t)?;
+        let t = idx.transition.take().expect("pending control");
+        store.audit("sync_cancel", &json!(change).to_string(), "human")?;
+        self.write_index(&keys, &mut idx)?;
+        t.clear_rotation(self);
+        self.remove_stage(&dir)?;
+        Ok(json!({
+            "canceled": true,
+            "change": change,
+            "remoteChecked": remote_checked,
+        }))
+    }
+
     pub(super) fn refresh_control(&self, store: &mut Store, keys: &Keys) -> Result<()> {
         self.commit_leftovers(store)?;
         if self.git.is_repo() && self.git.head().is_some() {
@@ -326,18 +375,21 @@ impl Sync {
     }
 
     fn remove_stage(&self, dir: &Path) -> Result<()> {
-        if !dir.exists() {
-            return Ok(());
-        }
-        vaultos_core::fs_safe::private_dir(dir)?;
         let checkout = dir.join("checkout");
-        if checkout.join(".git").exists() {
+        if dir.exists() {
+            vaultos_core::fs_safe::private_dir(dir)?;
+            if checkout.join(".git").exists() {
+                let _ = self.git.remove_detached(&checkout);
+            }
+            std::fs::remove_dir_all(dir)
+                .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))?;
+        }
+        if self.git.is_repo() {
             self.git
-                .remove_detached(&checkout)
+                .unregister_detached(&checkout)
                 .map_err(SyncError::plain)?;
         }
-        std::fs::remove_dir_all(dir)
-            .map_err(|e| SyncError::plain(format!("Cannot clean up sync staging: {e}")))
+        Ok(())
     }
 
     fn delivery(&self, keys: &Keys, mut idx: Index) -> Result<Delivery> {
