@@ -436,15 +436,27 @@ until interrupted, one JSON object per entry with `--json`. Use `--limit 0`
 to start with new arrivals. The follower keeps the password and any Secret
 Key in memory for the command and authenticates each read. Stop it with
 Ctrl+C when finished. Reading does not pull from Git. `--verify`
-checks the entire log and all received device histories even when filtering,
-reports the first problem on each and exits 2 if verification is incomplete.
-It never repairs a log. See [activity across devices](SYNC.md#activity-across-devices)
-for coverage and timing limits.
+checks the entire log and all received device histories even when filtering.
+It lists failures for each device, with the first affected entry and a trusted
+time when available. It never repairs a log.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Verified, with no known gaps in the history available to this owner |
+| 2 | Integrity problem, log restart or activity stopped while secrets kept syncing |
+| 3 | No integrity failure, but some activity was paused, expired or has yet to arrive |
+
+In JSON, inspect each device’s `problems` and `gaps`. The available entries
+can be `verified` even when coverage is incomplete (`complete` is false).
+Entries outside this device’s time as an owner count as `excluded`.
+See [activity across devices](SYNC.md#activity-across-devices) for coverage
+and timing limits.
 
 Activity shows names, action codes and outcomes. It leaves out values, paths,
 commands, diagnostics and free-form explanations. Older entries may lack a
 key or project. Store sensitive data only in secret fields. Keep raw logs
-private because earlier versions could include command lines or error text.
+private. They retain local command lines, reference fields, injection paths
+and diagnostics, which can contain sensitive text.
 
 ## Approval relay
 

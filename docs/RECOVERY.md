@@ -18,6 +18,19 @@ vaultos backup /absolute/new/dated-backup-directory
 
 This copies `vault.enc`, the signed audit log (`audit-v4.log`), the sync index, and any encrypted activity receipts (`activity-state.enc`) and segments (`activity-segments/`). It excludes tokens and machine credentials. Keep the receipts and segments together. The current Git tree alone cannot restore a removed device's history or a range that has expired. Restoring old receipts also rolls back what the owner can detect. Check [Activity](SYNC.md#activity-across-devices) after reconnecting the verified checkout.
 
+A restored or restarted device log can continue sharing. Check the restart
+time and earlier receipts on another owner before relying on the new chain.
+A warning remains in the owner’s history even after new entries arrive.
+Keep the old local log if available. Reference fields, commands, target
+paths and diagnostics may be sensitive.
+
+Interrupted activity writes are set aside under `activity-interrupted-*`
+before the next Git pull. VaultOS restores the device’s committed files and
+regenerates unsent entries from its local log. A new sync identity in the
+same data directory moves the earlier sealed receipts and encrypted segments
+to `activity-before-enrolment-*`. Keep them with the original vault backup.
+The replacement identity cannot open that archive.
+
 Choose a new dated directory for each snapshot. Keep the master password and any Secret Key separately from the backup. The Emergency Kit (Settings → Secret Key → Save Emergency Kit, or `vaultos secret-key kit FILE`) is a printable page with the key. Do not send backups in bug reports or commit them to the public source repository.
 
 A pull that changes the vault, and the upgrade from an 0.2 vault, keep their own copies of `vault.enc` in `backups/` inside the data directory. Only the newest 20 pull copies, plus any from the last 30 days, are kept, so they do not replace your own dated backups. Other files you place in `backups/` are never deleted.

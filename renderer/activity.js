@@ -61,14 +61,16 @@ function renderActivity() {
         device.replaceChildren(new Option("All devices", ""));
         const statuses = checks.querySelector("ul");
         statuses.replaceChildren();
-        const needsAttention = result.devices.some(d => d.problem);
+        const needsAttention = result.devices.some(d => d.problems.length);
+        const gaps = result.devices.some(d => d.gaps.length);
         const skew = result.devices.some(d => d.skew);
         const count = result.devices.length;
         const label = count === 1 ? "1 device" : count + " devices";
-        summary.textContent = (needsAttention ? "Verification problem" : result.verified ? "Log verified" : "Waiting for activity") + " · " + label + (skew ? " · Check clocks" : "");
-        checks.dataset.state = needsAttention ? "problem" : skew || !result.verified ? "waiting" : "verified";
-        if (needsAttention || skew) checks.querySelector("details").open = true;
-        for (const d of result.devices) {
+        summary.textContent = (needsAttention ? "Verification problem" : gaps ? "History incomplete" : result.verified ? "Log verified" : "Waiting for activity") + " · " + label + (skew ? " · Check clocks" : "");
+        checks.dataset.state = needsAttention ? "problem" : skew || !result.complete ? "waiting" : "verified";
+        if (needsAttention || gaps || skew) checks.querySelector("details").open = true;
+        const sources = [...result.devices].sort((a, b) => Boolean(b.problems.length) - Boolean(a.problems.length));
+        for (const d of sources) {
             const name = d.label + (d.removed ? " (removed)" : d.local && d.id !== "local" ? " (this device)" : "");
             const suffix = result.devices.some(other => other.id !== d.id && other.label === d.label) ? " · " + d.id : "";
             names.set(d.id, name + suffix);
@@ -76,17 +78,30 @@ function renderActivity() {
             const li = document.createElement("li");
             const heading = document.createElement("strong");
             heading.textContent = name + suffix;
+            li.appendChild(heading);
+            for (const issue of d.problems) {
+                const problem = el('<p class="note activity-problem"></p>');
+                const when = issue.at ? " at " + recorded(issue.at)
+                    : issue.after ? " after " + recorded(issue.after) : "";
+                problem.textContent = "From entry " + issue.from + when + " · " + issue.message;
+                li.appendChild(problem);
+            }
+            for (const gap of d.gaps) {
+                const note = el('<p class="note"></p>');
+                note.textContent = "Entries " + gap.from + "–" + gap.to + " · " + gap.message;
+                li.appendChild(note);
+            }
             const status = el('<p class="note"></p>');
-            const when = d.problemAt ? " at " + recorded(d.problemAt)
-                : d.problemAfter ? " after " + recorded(d.problemAfter) : "";
-            status.textContent = d.problem ? "From entry " + d.problem.from + when + " · " + d.problem.message
-                : d.sharing === null ? "No entries received yet."
-                : d.through ? "Verified through entry " + d.through + " · " + recorded(d.lastAt) : "No entries yet.";
+            if (d.awaiting && d.sharing !== null) status.textContent = "Waiting for the next verified pull.";
+            else if (d.sharing === null) status.textContent = "No entries received yet.";
+            else if (!d.problems.length) {
+                status.textContent = d.gaps.length ? "Available entries verified."
+                    : d.through ? "Verified through entry " + d.through + " · " + recorded(d.lastAt) : "No entries yet.";
+            }
             if (d.excluded) status.textContent += " " + d.excluded + " entries were recorded when this device wasn’t an owner.";
             if (d.sharing === false && !d.removed) status.textContent += " Sharing paused.";
             if (d.skew) status.textContent += " The clock differs or delivery was delayed. Entries keep their device order.";
-            status.classList.toggle("activity-problem", !!d.problem);
-            li.append(heading, status);
+            if (status.textContent) li.appendChild(status);
             statuses.appendChild(li);
         }
         device.value = selected;
@@ -104,7 +119,8 @@ function renderActivity() {
         time.dateTime = entry.at;
         time.title = entry.at;
         time.textContent = recorded(entry.at);
-        row.querySelector(".activity-code").textContent = "#" + entry.seq + " · " + entry.action + (entry.skew ? " · Check device clock" : "");
+        const local = entry.localSeq ? " (local log #" + entry.localSeq + ")" : "";
+        row.querySelector(".activity-code").textContent = "#" + entry.seq + local + " · " + entry.action + (entry.skew ? " · Check device clock" : "");
         if (entry.keys.length > 1) {
             const names = el('<details><summary>Key names</summary><p class="note"></p></details>');
             names.querySelector("p").textContent = entry.keys.join(", ");

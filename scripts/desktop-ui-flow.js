@@ -107,7 +107,42 @@
         sharing.click();
         await text("You turned on activity sharing");
         assert(sharing.checked, "activity sharing can resume");
-        await ui("log", "Activity verified, filtered and paged. Sharing paused and resumed.");
+        // Exercise the verification list with the same IPC shape as the
+        // multi-device Git tests, without damaging the flow's live vault.
+        const activity = window.vault.activity;
+        const issues = [];
+        try {
+            window.vault.activity = async request => {
+                const page = await activity(request);
+                page.devices.push({
+                    id: "peer", label: "Server", local: false, sharing: true,
+                    gaps: [ { from: 2, to: 8, message: "Activity sharing was paused" } ],
+                    problems: issues
+                });
+                page.verified = !issues.length;
+                page.complete = false;
+                return page;
+            };
+            await click("Refresh");
+            await text("History incomplete");
+            await text("Entries 2–8");
+            issues.push({ from: 12, message: "Altered activity segment", at: "2026-01-02T12:00:00Z" },
+                { from: 18, message: "Missing activity checkpoint", after: "2026-01-02T13:00:00Z" });
+            await click("Refresh");
+            await text("Verification problem");
+            const checks = await query(".activity-checks details");
+            assert(checks.open, "the verification details open when a source has a problem");
+            const source = checks.querySelector("li");
+            assert(source.querySelector("strong").textContent === "Server", "affected devices come first");
+            assert(source.querySelectorAll(".activity-problem").length === 2, "all integrity problems appear");
+            assert(source.innerText.includes("From entry 12 at ") && source.innerText.includes("From entry 18 after "), "each failure has a trusted time");
+            assert(source.innerText.indexOf("Missing activity checkpoint") < source.innerText.indexOf("Entries 2–8"), "failures appear before known gaps");
+        } finally {
+            window.vault.activity = activity;
+        }
+        await click("Refresh");
+        await text("Log verified");
+        await ui("log", "Activity verified, filtered and paged. Sharing paused and resumed. Failures listed before coverage gaps.");
         (await button("Projects", false)).click();
         await button("Example App", false);
     };

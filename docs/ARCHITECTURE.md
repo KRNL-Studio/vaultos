@@ -97,7 +97,9 @@ defines the only event shape used for display and publication. For new actions
 use `Store::audit_event(action, actor, &Fields { … })` with a stable action
 code and metadata names only. Add a plain-language description there. Existing
 v4 readers still see a signed entry with a string detail. Unrecognized legacy
-details are omitted. The local chain stays complete. Publication and receipt
+details are omitted. Injection, resolution and run entries keep their original
+local evidence after a separator. The projection reads only the typed header.
+The local chain stays complete. Publication and receipt
 are separate from record delivery and have their own [signed checkpoints and
 encrypted archive](audit/CRYPTO.md#owner-activity-receipts).
 

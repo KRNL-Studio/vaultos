@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Open **Projects → Activity** or run [`vaultos audit`](docs/AGENTS.md#read-activity) to filter signed activity, verify a log or follow new entries. Owners see [activity from paired devices](docs/SYNC.md#activity-across-devices), including history received before removal. Pause sharing on any device. New entries stay local while paused.
+- Open **Projects → Activity** or run [`vaultos audit`](docs/AGENTS.md#read-activity) to filter signed activity, verify a log or follow new entries. Owners see [activity from paired devices](docs/SYNC.md#activity-across-devices), including history received before removal. Pause sharing on any device. New entries stay local while paused. Verification distinguishes coverage gaps from damage and reports log restarts. Interrupted activity writes recover before secret sync.
 
 - `vaultos connect claude` and `vaultos connect codex` set up MCP and the agent CLI, save a private token and request access to each `--project`. Preview changes with `--dry-run`. Reconnecting preserves the credential and backs up any config it changes. Safe symlinks stay in place, config errors identify the path and `.claude.json` can be up to 64 MiB.
 - Review each agent's projects and permissions in **Projects** or with `vaultos requests`. Select several requests in the desktop, or use `vaultos approve ID...` or `vaultos approve --all`. The CLI displays the selection before acting. `--all` requires terminal confirmation. With `--password-stdin`, supply explicit IDs. New desktop enrollments and their grants take one decision.

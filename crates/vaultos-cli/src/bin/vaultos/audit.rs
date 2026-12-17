@@ -40,7 +40,7 @@ pub(super) struct Args {
     /// Keep reading new entries until interrupted
     #[arg(long, conflicts_with = "stop_backend")]
     pub(super) follow: bool,
-    /// Check every signature, link and receipt, regardless of filters. Exit 2 on a problem
+    /// Check every signature, link and receipt. Exit 2 for integrity failures, 3 for incomplete coverage
     #[arg(long)]
     verify: bool,
     /// Turn sharing from this device on or off. Paused entries stay local
@@ -54,22 +54,33 @@ fn outcome(s: &str) -> std::result::Result<Outcome, String> {
 }
 
 fn summary(source: &Source) -> String {
-    let state = if let Some(p) = &source.problem {
-        let when = match (&source.problem_at, &source.problem_after) {
+    let mut status = Vec::new();
+    for p in &source.problems {
+        let when = match (&p.at, &p.after) {
             (Some(at), _) => format!(" at {at}"),
             (None, Some(at)) => format!(" after {at}"),
             _ => String::new(),
         };
-        format!(
+        status.push(format!(
             "verification problem from entry {}{when}. {}",
             p.from, p.message
-        )
-    } else if source.sharing.is_none() {
-        "no activity checkpoint received yet".to_owned()
-    } else {
-        format!("verified through entry {}", source.through)
-    };
-    let mut line = format!("{} ({}) — {state}", source.label, source.id);
+        ));
+    }
+    if status.is_empty() {
+        status.push(if source.awaiting && source.sharing.is_some() {
+            "waiting for a verified activity pull".into()
+        } else if source.sharing.is_none() {
+            "no activity checkpoint received yet".into()
+        } else if !source.gaps.is_empty() {
+            "available entries verified, history incomplete".into()
+        } else {
+            format!("verified through entry {}", source.through)
+        });
+    }
+    for gap in &source.gaps {
+        status.push(format!("entries {}–{} · {}", gap.from, gap.to, gap.message));
+    }
+    let mut line = format!("{} ({}) — {}", source.label, source.id, status.join("\n  "));
     if source.removed {
         line.push_str(" · removed");
     } else if source.sharing == Some(false) {
@@ -99,10 +110,13 @@ fn line(row: &Row, devices: &[Source], json: bool) -> Result<()> {
     } else {
         String::new()
     };
+    let local = row
+        .local_seq
+        .map_or_else(String::new, |n| format!(" (local log #{n})"));
     let removed = if row.removed { ", removed" } else { "" };
     let skew = if row.skew { ", check clock" } else { "" };
     say(&format!(
-        "{}  {}{id}{removed}{skew}  #{}  {}  [{} · {}]",
+        "{}  {}{id}{removed}{skew}  #{}{local}  {}  [{} · {}]",
         row.at,
         row.device,
         row.seq,
@@ -129,8 +143,9 @@ fn fetch(ctx: &Ctx, password: &SecretString, query: &Query, limit: usize) -> Res
             if let Some(current) = &mut out {
                 current.entries.append(&mut page.entries);
                 current.next = page.next;
-                if !page.verified {
-                    current.verified = false;
+                if !page.verified || (current.verified && !page.complete) {
+                    current.verified &= page.verified;
+                    current.complete &= page.complete;
                     current.devices = page.devices;
                 }
             } else {
@@ -203,8 +218,15 @@ pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
         if args.json && !args.follow {
             emit(&page)?;
         } else {
-            for device in &page.devices {
-                if args.verify || device.problem.is_some() || device.sharing.is_none() {
+            let mut sources: Vec<_> = page.devices.iter().collect();
+            sources.sort_by_key(|s| s.problems.is_empty());
+            for device in sources {
+                if args.verify
+                    || !device.problems.is_empty()
+                    || !device.gaps.is_empty()
+                    || device.awaiting
+                    || device.sharing.is_none()
+                {
                     let status = summary(device);
                     if args.json || !args.verify {
                         eprintln!("{status}");
@@ -227,8 +249,9 @@ pub(super) fn run(ctx: &Ctx, args: Args) -> Result<()> {
                 }
             }
         }
-        if args.verify && !page.verified {
-            return Err(Fail::quiet(2));
+        if args.verify && !page.complete {
+            let failed = page.devices.iter().any(|d| d.problem.is_some());
+            return Err(Fail::quiet(if failed { 2 } else { 3 }));
         }
         if !args.follow {
             return Ok(());

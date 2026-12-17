@@ -265,16 +265,18 @@ To pause, turn off **Share this device’s activity** on the sending device or
 run `vaultos audit --sharing off` there. Resume with `--sharing on`.
 Entries recorded during the pause stay local. Owners see the pause and any
 resulting gap. This setting does not turn on automatic sync or background
-access. A newly admitted owner may see ranges it could not receive before it
-became an owner. Removing or demoting a device cannot revoke earlier copies.
+access. Ranges recorded before this device became an owner count as
+excluded. Removing or demoting a device cannot revoke earlier copies.
 Owners keep already received history with removed devices marked **removed**.
 
 Automatic rounds attach new activity to signed heartbeat commits, usually
 within 15 minutes while devices are online and polling. Idle activity
 adds no commits. A manual push or `sync now` can send waiting entries sooner.
-The Git tree keeps up to 32 segments per sender. Each holds at most 256
-entries and at most 128 KiB before encryption. One round sends at most eight
-segments. Git history can retain old ciphertext indefinitely. The repository
+The Git tree keeps up to 384 segments per sender. That covers four days
+at one segment per 15 minutes. Frequent manual pushes or a busy device can
+shorten that period. Each segment holds at most 256 entries and at most
+128 KiB before encryption. One round sends at most eight segments.
+Git history can retain old ciphertext indefinitely. The repository
 reveals device ids, sequence ranges, sharing status, upload times and
 approximate sizes. Project names, key names and actions are encrypted.
 
@@ -284,11 +286,21 @@ or delivery delays over 15 minutes. Times on different machines cannot prove
 the order of simultaneous events.
 
 If verification fails, expand the status or run `vaultos audit --verify`.
-Compare the device, first affected sequence and last trusted time against the
-sending device's local log. Preserve a [backup](RECOVERY.md) before making
-changes. A missing range can mean a pause or that a device missed the entire
-retained window. A damaged segment or checkpoint raises an activity warning.
-Secret records still sync and undergo their own checks.
+Compare each affected device, sequence and trusted time with the sending
+device’s local log. Preserve a [backup](RECOVERY.md) before making changes.
+Verification lists failures first. An intentional pause and missed retention
+window appear as separate gaps. A gap cannot hide a later failure.
+
+A device that loses its log or restores an older copy signs a restart
+checkpoint. Activity shows the restart time and keeps the earlier receipts.
+New entries follow them in the device timeline even when the local file
+started again at entry one. When the numbers differ, each row also shows
+the entry number in the local log (`localSeq` in JSON).
+If the device cannot verify the local file yet,
+it can send a signed warning. The owner also sees a warning if a newer
+verified secret manifest arrives without a matching activity checkpoint,
+unless the device signed a pause. Secret records still sync and undergo their
+own checks. An idle group adds no activity commits.
 
 The owner's private receipts pin the device's certified audit key, ranges and
 accepted ciphertext. A compromised server can conceal events or lie about

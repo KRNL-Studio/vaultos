@@ -224,7 +224,7 @@ window, not agent tokens or the API.
 The human opens **Projects → Activity** or runs `vaultos audit`. This needs
 the master password and any Secret Key, even with a running owner. The agent
 CLI, Quick Access and MCP cannot read the log. Never request a raw log,
-password or Secret Key in chat. Earlier logs can include commands or errors.
+password or Secret Key in chat. Local logs can include commands or errors.
 
 ```sh
 vaultos audit --device Laptop --agent codex --project "Example App"
@@ -238,10 +238,12 @@ An owner sees received activity across paired devices. A server sees its own.
 The sending device shares new activity with owners by default during normal
 sync. The human can pause with `vaultos audit --sharing off` and resume with
 `--sharing on`. Paused entries stay local. Use `--device local` for this
-machine. `--verify` checks all devices even when filtering and exits 2 for
-incomplete verification. Preserve a backup and compare the first affected
-sequence with the original device. A gap may reflect the bounded Git window,
-a pause or tampering. An activity warning alone does not stop secret sync.
+machine. `--verify` checks all devices even when filtering. Exit 2 means
+an integrity problem, a restart or a device syncing secrets without updating
+activity. Exit 3 means coverage is incomplete because of a pause, retention
+or a pending report. Compare the listed times and sequences with a private
+backup. Never paste raw log lines into chat. They can contain commands, paths
+and diagnostics. An activity warning alone does not stop secret sync.
 
 ## Troubleshooting
 

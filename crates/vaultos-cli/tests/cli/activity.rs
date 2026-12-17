@@ -280,3 +280,88 @@ fn activity_through_a_live_owner_requires_the_human_password() {
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn activity_verify_distinguishes_coverage_and_lists_every_failure_before_gaps() {
+    use vaultos_sync::{Role, Sync};
+    let env = Env::with_vault();
+    let mut owner = Store::new(&env.data).unwrap();
+    owner.unlock(&SecretString::new(PW), None).unwrap();
+    let repo = env.data.join("sync-repository");
+    let local = Sync::new(&env.data, &repo);
+    let id = local.init(&mut owner, "Laptop").unwrap();
+    let dir = env.root.join("server");
+    let mut server = Store::new(&dir).unwrap();
+    server
+        .create(&SecretString::new(PW), None, KdfParams::FLOOR)
+        .unwrap();
+    let remote = Sync::new(&dir, &repo);
+    let peer = remote.init(&mut server, "Server").unwrap();
+    local
+        .trust(
+            &mut owner,
+            &peer,
+            peer["code"].as_str().unwrap(),
+            Role::AgentServer,
+        )
+        .unwrap();
+    remote
+        .trust(&mut server, &id, id["code"].as_str().unwrap(), Role::Owner)
+        .unwrap();
+    local.push_local(&owner).unwrap();
+    remote.push_local(&server).unwrap();
+    local.pull(&mut owner, true, false).unwrap();
+    server.set_activity_sharing(false).unwrap();
+    server
+        .audit("reveal", "Example/PRIVATE", "agent:codex")
+        .unwrap();
+    remote.push_local(&server).unwrap();
+    local.pull(&mut owner, true, false).unwrap();
+    server.set_activity_sharing(true).unwrap();
+    for key in ["AFTER", "LATEST"] {
+        server
+            .audit("reveal", &format!("Example/{key}"), "agent:codex")
+            .unwrap();
+        remote.push_local(&server).unwrap();
+        local.pull(&mut owner, true, false).unwrap();
+    }
+    drop(owner);
+    let args = ["audit", "--verify", "--json"];
+    let gap = env.admin(&args);
+    assert_eq!(gap.code, 3, "{}", gap.stderr);
+    let data: Value = serde_json::from_str(&gap.stdout).unwrap();
+    assert_eq!(data["verified"], true);
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["devices"][1]["gaps"].as_array().unwrap().len(), 1);
+    assert!(!gap.stdout.contains("PRIVATE"));
+    let device = peer["id"].as_str().unwrap();
+    let header = repo.join(format!("audit/{device}.json"));
+    let h: Value = serde_json::from_slice(&std::fs::read(&header).unwrap()).unwrap();
+    let parts = h["head"]["parts"].as_array().unwrap();
+    for (index, part) in parts.iter().rev().take(2).enumerate() {
+        let seq = part["first"].as_u64().unwrap();
+        let path = repo.join(format!("audit/{device}-{seq:016x}.age"));
+        if index == 0 {
+            std::fs::remove_file(path).unwrap()
+        } else {
+            std::fs::write(path, b"changed").unwrap()
+        }
+    }
+    std::fs::remove_file(header).unwrap();
+    let out = env.admin(&args);
+    assert_eq!(out.code, 2);
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(data["verified"], false);
+    assert_eq!(data["devices"][1]["problems"].as_array().unwrap().len(), 3);
+    assert_eq!(data["devices"][1]["gaps"].as_array().unwrap().len(), 1);
+    let text = env.admin(&["audit", "--verify"]);
+    assert_eq!(text.code, 2);
+    let coverage = text.stdout.find("sharing was paused").unwrap();
+    for message in [
+        "Missing activity checkpoint",
+        "Altered activity segment",
+        "Missing or unreadable activity segment",
+    ] {
+        assert!(text.stdout.find(message).unwrap() < coverage);
+    }
+}
