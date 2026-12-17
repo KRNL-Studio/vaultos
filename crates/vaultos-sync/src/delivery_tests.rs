@@ -23,8 +23,8 @@ impl Peer {
         }
     }
 
-    fn push(&self) -> Value {
-        let out = self.sync.push_remote(&self.store, None).expect("push");
+    fn push(&mut self) -> Value {
+        let out = self.sync.push_remote(&mut self.store, None).expect("push");
         assert_eq!(out["delivered"], true, "{out}");
         out
     }
@@ -160,6 +160,8 @@ impl Peer {
     fn pins(&self) -> Value {
         let mut idx = self.index();
         idx.transition = None;
+        idx.discarded_changes.clear();
+        idx.control_audit.clear();
         idx.mac = None;
         json!(idx)
     }
@@ -223,7 +225,7 @@ impl Action {
                 }
                 assert_eq!(owner.pins(), before, "staged approval advanced the pins");
                 assert!(owner.index().transition.is_some());
-                owner.sync.push_remote(&owner.store, None)
+                owner.sync.push_remote(&mut owner.store, None)
             }
             Action::Scope => owner
                 .sync
@@ -375,7 +377,7 @@ fn approval_fetches_again_after_review_and_discards_a_stale_uncommitted_change()
     assert!(owner.index().transition.is_some());
     let error = owner
         .sync
-        .push_remote(&owner.store, None)
+        .push_remote(&mut owner.store, None)
         .expect_err("stale approval");
     assert_eq!(error.code, "REMOTE_CHANGED");
     assert_eq!(owner.pins(), pins);
@@ -452,7 +454,7 @@ fn an_interrupted_trust_losing_to_a_heartbeat_keeps_the_vault_edit_and_old_pins(
     owner.restart();
     let error = owner
         .sync
-        .push_remote(&owner.store, None)
+        .push_remote(&mut owner.store, None)
         .expect_err("lost race");
     assert_eq!(error.code, "REMOTE_CHANGED");
     assert_eq!(owner.pins(), pins);
@@ -560,6 +562,388 @@ fn a_pending_approval_preserves_local_changes_and_a_delivered_one_rejects_rollba
     assert_eq!(refused.code, "SIGNATURE_INVALID");
     assert!(refused.message.contains("ROLLBACK"));
     assert_eq!(owner.pins(), delivered);
+}
+
+#[test]
+fn an_old_prepared_index_must_cover_each_live_pin_even_without_a_lost_race_marker() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let pending = Action::Role.run(&mut owner, &peer).expect("proposal");
+    let commit = str_of(&pending, "sourceCommit");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    let base = owner.sync.git.head().expect("base");
+    assert!(owner.sync.git.push_control(&base, commit).ok);
+
+    // Simulate an older client that kept the proposal live while advancing
+    // one pin. Each case must fail even though Git confirms the exact commit.
+    let keys = owner.sync.keys(&owner.store).expect("keys");
+    let original = owner.index();
+    for pin in ["history", "counter", "hash", "missing", "scope"] {
+        let mut live = original.clone();
+        let seen = live.seen_manifests.get_mut(&peer.id).expect("peer");
+        match pin {
+            "history" => live.authority = Some("a".repeat(64)),
+            "counter" => seen.counter += 1,
+            "hash" => seen.hash = "b".repeat(64),
+            "missing" => {
+                live.seen_manifests.insert("c".repeat(16), Seen::default());
+            }
+            "scope" => live
+                .scopes
+                .advance(
+                    &"d".repeat(64),
+                    &owner.id,
+                    scope::Devices::Only(BTreeSet::from([owner.id.clone()])),
+                )
+                .expect("scope"),
+            _ => unreachable!(),
+        }
+        owner.sync.write_index(&keys, &mut live).expect("pin");
+        let refusal = owner
+            .sync
+            .reconcile_control(&keys, control::Intent::Observe)
+            .expect_err("reject stale staged pins");
+        assert_eq!(refusal.code, "SIGNATURE_INVALID", "{pin}");
+        assert!(refusal.message.contains("ROLLBACK"), "{pin}");
+        assert_eq!(owner.index().mac, live.mac, "{pin}");
+        assert_eq!(owner.sync.git.head().as_ref(), Some(&base));
+    }
+}
+
+impl Peer {
+    fn audit_actions(&self) -> Vec<(String, String)> {
+        self.store
+            .verify_audit()
+            .expect("audit")
+            .1
+            .into_iter()
+            .map(|e| (e.action, e.detail))
+            .collect()
+    }
+}
+
+#[test]
+fn undelivered_removal_and_other_changes_audit_only_on_delivery_and_keep_discards_visible() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, mut peer) = pair(root.path());
+    let remote = root.path().join("remote.git");
+    let remote_url = remote.to_str().expect("remote path").to_owned();
+    let missing = root.path().join("unreachable.git");
+    let missing_url = missing.to_str().expect("missing path").to_owned();
+
+    // 1. Removal with an unreachable remote reports pending, writes no done audit,
+    //    and stays visible after a competing push discards it and normal sync resumes.
+    owner.git(&["remote", "set-url", "origin", &missing_url]);
+    let offline = owner
+        .sync
+        .untrust_remote(&mut owner.store, &peer.id)
+        .expect("offline removal");
+    assert_eq!(offline["removed"], false, "{offline}");
+    assert_eq!(offline["delivered"], false, "{offline}");
+    assert_eq!(offline["pending"], true, "{offline}");
+    assert_eq!(offline["discarded"], false, "{offline}");
+    assert_eq!(offline["push"]["code"], "REMOTE_UNREACHABLE", "{offline}");
+    assert!(offline["fetchError"].is_string(), "{offline}");
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, _)| a == "sync_untrust" || a == "sync_discard"));
+    assert!(owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&peer.id));
+
+    owner.git(&["remote", "set-url", "origin", &remote_url]);
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    let err = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("discarded removal");
+    assert_eq!(err.code, "REMOTE_CHANGED");
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_discard" && d.contains("remove") && d.contains(&peer.id)));
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, _)| a == "sync_untrust"));
+    assert!(owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&peer.id));
+
+    // A normal successful sync round must not clear the discard notice.
+    owner.pull();
+    tests::set(&mut owner.store, "AFTER_DISCARD", "synthetic-only");
+    let synced = owner.push();
+    assert_eq!(synced["discardedChanges"][0]["kind"], "remove");
+    assert_eq!(synced["discardedChanges"][0]["id"], peer.id);
+    let status = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_eq!(status["state"], "CONTROL_DISCARDED", "{status}");
+    assert_eq!(status["discardedChanges"][0]["id"], peer.id);
+
+    // 2. Scope change rejected while remote fails delivery, then discarded and dismissed.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let scope_pending = owner
+        .sync
+        .scope_set(&mut owner.store, "Example", &["Owner".into()])
+        .expect("pending scope");
+    assert_eq!(scope_pending["delivered"], false, "{scope_pending}");
+    assert_eq!(scope_pending["pending"], true, "{scope_pending}");
+    assert_eq!(scope_pending["discarded"], false, "{scope_pending}");
+    assert!(!owner.audit_actions().iter().any(|(a, _)| a == "sync_scope"));
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    peer.pull();
+    peer.commit_heartbeat();
+    assert!(peer.sync.git.push().ok);
+    let pulled = owner
+        .sync
+        .pull_remote(&mut owner.store, false)
+        .expect("pull observes discard");
+    assert_eq!(
+        pulled["discardedChanges"]
+            .as_array()
+            .expect("discards")
+            .len(),
+        2
+    );
+    assert_eq!(
+        owner
+            .sync
+            .push_remote(&mut owner.store, None)
+            .expect_err("clear superseded scope")
+            .code,
+        "REMOTE_CHANGED"
+    );
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_discard" && d.contains("scope")));
+    assert!(!owner.audit_actions().iter().any(|(a, _)| a == "sync_scope"));
+    let tag = str_of(
+        &owner
+            .sync
+            .scope_show(&owner.store, "Example")
+            .expect("scope"),
+        "tag",
+    )
+    .to_owned();
+    owner
+        .sync
+        .dismiss_discard(&mut owner.store, &format!("tag:{tag}"))
+        .expect("dismiss scope discard");
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_dismiss" && d == &tag));
+
+    // Retrying and delivering the removal clears its discard and writes sync_untrust.
+    owner.pull();
+    let removed = owner
+        .sync
+        .untrust_remote(&mut owner.store, &peer.id)
+        .expect("deliver removal");
+    assert_eq!(removed["removed"], true, "{removed}");
+    assert_eq!(removed["delivered"], true, "{removed}");
+    assert_eq!(removed["pending"], false, "{removed}");
+    assert_eq!(removed["discarded"], false, "{removed}");
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_untrust" && d.contains(&peer.id)));
+    let final_status = owner.sync.status_remote(&mut owner.store).expect("status");
+    assert_eq!(final_status["state"], "IN_SYNC", "{final_status}");
+    assert_eq!(final_status["discardedChanges"], json!([]));
+
+    // 3. Approval staged, push fails while remote unreachable, then discarded.
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+    let approved = owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    assert_eq!(approved["pending"], true);
+    assert_eq!(approved["delivered"], false);
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining.id)));
+    owner.git(&["remote", "set-url", "origin", &missing_url]);
+    let offline_push = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect("offline push");
+    assert_eq!(offline_push["delivered"], false);
+    assert_eq!(offline_push["pending"], true);
+    assert_eq!(offline_push["code"], "REMOTE_UNREACHABLE");
+    assert!(!owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining.id)));
+    owner.git(&["remote", "set-url", "origin", &remote_url]);
+    let delivered_join = owner.push();
+    assert_eq!(delivered_join["delivered"], true);
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_trust" && d.contains(&joining.id)));
+}
+
+#[test]
+fn interrupted_worktree_registration_is_cleared_without_touching_unrelated_worktrees() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, _) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Register an unrelated missing worktree created outside VaultOS.
+    let unrelated = root.path().join("user-worktree");
+    let base = owner.sync.git.head().expect("base");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        unrelated.to_str().expect("path"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&unrelated).expect("simulate missing external worktree");
+    let worktrees_dir = owner.sync.repo().join(".git/worktrees");
+    let external_admin = worktrees_dir.join("user-worktree");
+    assert!(external_admin.is_dir(), "external worktree registered");
+
+    // Stage an approval, then simulate Git being killed partway through creating
+    // VaultOS's detached staging worktree: directory missing, admin entry locked.
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        stage_checkout.to_str().expect("stage checkout"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&stage_dir).expect("simulate interrupted worktree creation");
+    let stale_admin = worktrees_dir.join("checkout");
+    assert!(stale_admin.is_dir(), "stale VaultOS worktree registered");
+    std::fs::write(stale_admin.join("locked"), b"initializing\n").expect("simulate lock");
+
+    // Plain `git worktree add` would fail with "missing but already registered worktree".
+    // VaultOS unregisters only its own stale worktree and completes delivery.
+    let pushed = owner.push();
+    assert_eq!(pushed["delivered"], true, "{pushed}");
+    assert!(
+        !stale_admin.exists(),
+        "VaultOS's stale worktree must be unregistered"
+    );
+    assert!(
+        external_admin.is_dir(),
+        "unrelated worktrees must not be pruned"
+    );
+    assert!(owner
+        .sync
+        .read_history()
+        .expect("history")
+        .devices
+        .contains_key(&joining.id));
+}
+
+#[test]
+fn cancel_control_abandons_undelivered_change_cleans_stale_worktree_and_refuses_delivered_one() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, peer) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Stage approval + simulate a stale worktree entry, then cancel.
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let pins = owner.pins();
+    let base = owner.sync.git.head().expect("base");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        stage_checkout.to_str().expect("stage checkout"),
+        &base,
+    ]);
+    std::fs::remove_dir_all(&stage_dir).expect("remove checkout");
+    let stale_admin = owner.sync.repo().join(".git/worktrees/checkout");
+    assert!(stale_admin.is_dir());
+
+    let canceled = owner.sync.cancel_control(&mut owner.store).expect("cancel");
+    assert_eq!(canceled["canceled"], true, "{canceled}");
+    assert_eq!(canceled["change"]["kind"], "trust");
+    assert_eq!(canceled["change"]["id"], joining.id);
+    assert!(!stale_admin.exists());
+    assert!(owner.index().transition.is_none());
+    assert_eq!(owner.pins(), pins);
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_cancel" && d.contains(&joining.id)));
+    assert_eq!(
+        owner.sync.status_remote(&mut owner.store).expect("status")["state"],
+        "IN_SYNC"
+    );
+    assert!(owner.sync.cancel_control(&mut owner.store).is_err());
+
+    // A prepared change that actually reached the remote cannot be canceled.
+    owner.git(&["config", "remote.origin.receivepack", "false"]);
+    let pending = Action::Role.run(&mut owner, &peer).expect("prepared role");
+    let commit = str_of(&pending, "sourceCommit");
+    owner.git(&["config", "--unset", "remote.origin.receivepack"]);
+    assert!(owner.sync.git.push_control(&base, commit).ok);
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("already delivered");
+    assert!(err.message.contains("already delivered"), "{err}");
+    assert!(owner.index().transition.is_none());
+    assert_eq!(
+        owner.sync.read_history().expect("history").devices[&peer.id].role,
+        Role::Owner
+    );
+    assert!(owner
+        .audit_actions()
+        .iter()
+        .any(|(a, d)| a == "sync_role" && d.contains(&peer.id)));
 }
 
 mod conflict_tests;

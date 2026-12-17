@@ -312,7 +312,12 @@ async fn sync_call(
 ) -> Reply {
     let sync = sync_for(app)?;
     let me = app.clone();
-    blocking(move || me.with_store(|s| Ok(f(&sync, s)))?.map_err(|e| e.message)).await?
+    blocking(move || {
+        let out = me.with_store(|s| Ok(f(&sync, s)))?;
+        me.refresh_sync();
+        out.map_err(|e| e.message)
+    })
+    .await?
 }
 
 pub fn prefs_state(app: &App) -> Value {
@@ -797,18 +802,15 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
             .await
         }
         "syncDevices" => sync_call(app, |sync, s| sync.devices(s)).await,
+        "syncDismiss" => {
+            app.gate("dismiss a discarded access change").await?;
+            let target = a.str(0, "device id or project tag")?;
+            sync_call(app, move |sync, s| sync.dismiss_discard(s, &target)).await
+        }
         "syncUntrust" => {
             app.gate("remove a device from sync").await?;
             let id = a.str(0, "device id")?;
-            sync_call(app, move |sync, s| {
-                let removed = sync.untrust_remote(s, &id)?;
-                if removed["removed"] == true {
-                    let detail = format!("{} ({id})", removed["label"].as_str().unwrap_or_default());
-                    let _ = s.audit("sync_untrust", &detail, HUMAN);
-                }
-                Ok(removed)
-            })
-            .await
+            sync_call(app, move |sync, s| sync.untrust_remote(s, &id)).await
         }
         _ => Err("Unknown call".into()),
     }

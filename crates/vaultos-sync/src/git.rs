@@ -113,6 +113,31 @@ fn control_file(rel: &str) -> bool {
     )
 }
 
+fn clean_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let cleaned = clean_lexical(path);
+    for ancestor in cleaned.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            let tail = cleaned.strip_prefix(ancestor).unwrap_or(Path::new(""));
+            return clean_lexical(&real.join(tail));
+        }
+    }
+    cleaned
+}
+
 /// Runs `git` with the arguments every sync command uses. Every path VaultOS hands Git is a
 /// file or folder name, never a pattern: without `--literal-pathspecs` a stray file named
 /// `records/*` would match every record.
@@ -493,9 +518,70 @@ impl GitRepo {
         r.ok.then_some(r.out)
     }
 
+    /// Unregister only the stale Git worktree entry whose `gitdir` points at
+    /// `path/.git`. Never runs `git worktree prune`, which would also drop
+    /// unrelated worktrees created outside VaultOS.
+    pub(super) fn unregister_detached(&self, path: &Path) -> Result<(), String> {
+        let common = self.git(&["rev-parse", "--git-common-dir"]);
+        if !common.ok || common.out.is_empty() {
+            return Err(common.error);
+        }
+        let common_dir = if Path::new(&common.out).is_absolute() {
+            PathBuf::from(&common.out)
+        } else {
+            self.dir.join(&common.out)
+        };
+        let worktrees = common_dir.join("worktrees");
+        let meta = match std::fs::symlink_metadata(&worktrees) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Cannot inspect Git worktrees: {e}")),
+        };
+        if !meta.file_type().is_dir() {
+            return Err("Git worktrees path is not a directory".into());
+        }
+        let expected = normalize_path(&path.join(".git"));
+        let entries =
+            std::fs::read_dir(&worktrees).map_err(|e| format!("Cannot read Git worktrees: {e}"))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Cannot read Git worktree entry: {e}"))?;
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if !entry_meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(bytes) = vaultos_core::fs_safe::read_regular(&entry_path.join("gitdir"), 4096)
+            else {
+                continue;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let raw = text.trim_end_matches(['\r', '\n']);
+            if raw.is_empty() {
+                continue;
+            }
+            let candidate = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                let base =
+                    std::fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
+                base.join(raw)
+            };
+            if normalize_path(&candidate) == expected {
+                std::fs::remove_dir_all(&entry_path)
+                    .map_err(|e| format!("Cannot unregister stale sync worktree: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Build a control commit off the live branch. Even a crash during
     /// rotation or commit cannot strand the branch on a private fork.
     pub(super) fn add_detached(&self, path: &Path, base: &str) -> Result<(), String> {
+        self.unregister_detached(path)?;
         let dir = path.to_str().ok_or("Invalid staging path")?;
         let result = self.git(&["worktree", "add", "--quiet", "--detach", "--", dir, base]);
         if result.ok {
@@ -507,7 +593,7 @@ impl GitRepo {
 
     pub(super) fn remove_detached(&self, path: &Path) -> Result<(), String> {
         let dir = path.to_str().ok_or("Invalid staging path")?;
-        let result = self.git(&["worktree", "remove", "--force", "--", dir]);
+        let result = self.git(&["worktree", "remove", "--force", "--force", "--", dir]);
         if result.ok {
             Ok(())
         } else {

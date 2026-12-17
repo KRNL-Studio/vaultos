@@ -303,6 +303,15 @@ impl App {
         None
     }
 
+    pub fn refresh_sync(&self) {
+        if let Some(h) = self.handle() {
+            h.refresh_sync();
+        }
+        if let Some(app) = self.tauri.get() {
+            ui::refresh_tray(app);
+        }
+    }
+
     pub fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
     }

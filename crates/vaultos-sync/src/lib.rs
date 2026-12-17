@@ -18,6 +18,7 @@ pub use conflicts::{
     Choice, Conflict, ConflictChoice, ConflictReview, ConflictSide, Resolution, Side,
 };
 pub use git::GitRepo;
+pub use scope::MigrationReview;
 use scope::{project_tag, scope_error, Scopes, Transition};
 
 use age::secrecy::ExposeSecret;
@@ -257,10 +258,14 @@ fn read_json(file: &Path, max: u64) -> Result<Value> {
         .map_err(|_| SyncError::plain(format!("{} is not valid JSON", file.display())))
 }
 
-fn write_json(file: &Path, v: &impl Serialize) -> Result<()> {
+fn json_bytes(v: &impl Serialize) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(v).map_err(|e| SyncError::plain(e.to_string()))?;
     bytes.push(b'\n');
-    Ok(atomic_write(file, &bytes)?)
+    Ok(bytes)
+}
+
+fn write_json(file: &Path, v: &impl Serialize) -> Result<()> {
+    Ok(atomic_write(file, &json_bytes(v)?)?)
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -670,6 +675,10 @@ struct Index {
     scopes: Scopes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transition: Option<Transition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    discarded_changes: Vec<control::AccessChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    control_audit: Vec<control::Outcome>,
     format: u64,
     records: BTreeMap<String, String>,
     tombstones: BTreeMap<String, String>,
@@ -2100,6 +2109,13 @@ impl Sync {
             Some(control) => control.deliver(self),
             None => self.git.push(),
         };
+        if staged.control.is_some() {
+            let discarded = pushed.code == "REMOTE_CHANGED";
+            set(vec![
+                ("pending", json!(!pushed.ok && !discarded)),
+                ("discarded", json!(discarded)),
+            ]);
+        }
         if !pushed.ok {
             set(vec![
                 ("transport", json!("push-failed")),
@@ -2129,14 +2145,30 @@ impl Sync {
     }
 
     /// Writes, commits and sends a push, holding the store throughout (the CLI's way).
-    pub fn push_remote(&self, store: &Store, message: Option<&str>) -> Result<Value> {
+    pub fn push_remote(&self, store: &mut Store, message: Option<&str>) -> Result<Value> {
         let _held = self.try_hold()?;
+        let mut result = self.push_remote_locked(store, message);
+        self.flush_control_audit(store)?;
+        if let Ok(out) = &mut result {
+            let discarded = self.discarded_changes(store)?;
+            if !discarded.is_empty() {
+                out["discardedChanges"] = json!(discarded);
+            }
+        }
+        result
+    }
+
+    fn push_remote_locked(&self, store: &Store, message: Option<&str>) -> Result<Value> {
         let keys = self.keys(store)?;
         // A manual push must not stage new files for a stale audience.
         // Autosync already fetches and verifies immediately before staging.
         if self.git.is_repo() && self.git.remote_head().is_some() {
             let fetched = self.git.fetch();
             if !fetched.ok {
+                if self.read_index(&keys)?.control_pending() {
+                    return Ok(json!({"delivered":false, "pending":true,
+                        "code":"REMOTE_UNREACHABLE", "error":fetched.error}));
+                }
                 return Err(SyncError::new("REMOTE_UNREACHABLE", fetched.error));
             }
             self.reconcile_control(&keys, control::Intent::Publish)?;
@@ -2306,7 +2338,9 @@ impl Sync {
     /// accept-conflicts command and guided review.
     fn prepare_merge(&self, store: &Store) -> Result<Merge> {
         self.ensure_dirs()?;
-        let checked = self.check(store, true, &BTreeSet::new())?;
+        let checked = self.check(store, true, &BTreeSet::new());
+        self.flush_control_audit(store)?;
+        let checked = checked?;
         if !checked.problems.is_empty() {
             return Err(SyncError::refusal(&checked.problems));
         }
@@ -2633,6 +2667,10 @@ impl Sync {
                 "{} is not a git repo; merged only what was already local",
                 self.repo.display()
             ));
+            let discarded = self.discarded_changes(store)?;
+            if !discarded.is_empty() {
+                out["discardedChanges"] = json!(discarded);
+            }
             return Ok(out);
         }
         self.commit_leftovers(store)?;
@@ -2641,6 +2679,10 @@ impl Sync {
         let mut out = plan.summary();
         out["transport"] = json!("ok");
         out["fetched"] = json!(fetched);
+        let discarded = self.discarded_changes(store)?;
+        if !discarded.is_empty() {
+            out["discardedChanges"] = json!(discarded);
+        }
         Ok(out)
     }
 
@@ -2811,7 +2853,8 @@ impl Sync {
             "repoRecords": self.sync_files("records").len(),
             "fingerprint": store.content_fingerprint()?,
             "lastPush": idx.last_push,
-            "controlPending": idx.transition.as_ref().is_some_and(|t| t.control.is_some()),
+            "controlPending": idx.control_pending(),
+            "discardedChanges": idx.discarded_changes,
             "incoming": plan.as_ref().map(|p| json!({
                 "added": p.added.len(),
                 "updated": p.updated.len(),
@@ -2937,11 +2980,23 @@ impl Sync {
         let n = |k: &str| out["incoming"][k].as_u64().unwrap_or(0);
         let drift =
             out["outgoing"].as_u64().unwrap_or(0) + n("added") + n("updated") + n("deleted");
-        if out["controlPending"] == true {
+        if out["discardedChanges"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            state(
+                &mut out,
+                "CONTROL_DISCARDED",
+                Some("Access change discarded. Review the current access and retry, or run vaultos sync dismiss DEVICE_ID_OR_PROJECT_TAG".into()),
+            );
+        } else if out["controlPending"] == true {
             state(
                 &mut out,
                 "CONTROL_PENDING",
-                Some("A signed access change is awaiting delivery. Run vaultos sync push".into()),
+                Some(
+                    "A signed access change is awaiting delivery. Run vaultos sync push, or vaultos sync cancel to abandon it"
+                        .into(),
+                ),
             );
         } else if out["pendingRotation"].as_u64().is_some_and(|n| n > 0) {
             state(
@@ -3307,8 +3362,11 @@ mod tests {
         let migration_code = str_of(&upgraded, "migrationCode");
         assert_eq!(read_json(&marker, 1024).expect("marker")["version"], 4);
         assert!(sb.pull(&mut b, true, false).is_err());
-        assert!(sb.confirm_migration(&mut b, "wrong").is_err());
-        sb.confirm_migration(&mut b, migration_code)
+        assert!(sb
+            .confirm_migration(&mut b, "wrong", std::slice::from_ref(&ka.machine_id))
+            .is_err());
+        assert!(sb.confirm_migration(&mut b, migration_code, &[]).is_err());
+        sb.confirm_migration(&mut b, migration_code, std::slice::from_ref(&ka.machine_id))
             .expect("confirm");
         let upgraded = read_json(
             &sa.dir("manifests").join(format!("{}.json", ka.machine_id)),
