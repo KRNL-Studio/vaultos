@@ -945,3 +945,107 @@ fn cancel_control_abandons_undelivered_change_cleans_stale_worktree_and_refuses_
         .iter()
         .any(|(a, d)| a == "sync_role" && d.contains(&peer.id)));
 }
+
+#[test]
+fn refuses_symlinked_staging_checkout_or_folder_without_touching_target_worktree() {
+    let root = tempfile::tempdir().expect("temporary home");
+    let (mut owner, _) = pair(root.path());
+    let mut joining = Peer::new(root.path(), "Joining");
+    joining.request(&owner);
+    owner.pull();
+
+    // Create an unrelated worktree with an uncommitted file that must survive.
+    let victim = root.path().join("victim-worktree");
+    let base = owner.sync.git.head().expect("base");
+    owner.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        victim.to_str().expect("victim path"),
+        &base,
+    ]);
+    let precious = victim.join("precious.txt");
+    std::fs::write(&precious, b"keep-uncommitted-work").expect("uncommitted file");
+    let victim_admin = owner.sync.repo().join(".git/worktrees/victim-worktree");
+    assert!(victim_admin.is_dir());
+
+    owner
+        .sync
+        .approve(&mut owner.store, &joining.id, &joining.code)
+        .expect("stage approval");
+    let generation = str_of(
+        &owner.index().transition.expect("transition").marker,
+        "generation",
+    )
+    .to_owned();
+    let stage_dir = owner
+        .store
+        .data_dir()
+        .join(format!("sync-control-{generation}"));
+    let stage_checkout = stage_dir.join("checkout");
+
+    // 1. Symlink at sync-control-*/checkout pointing to the victim worktree.
+    std::fs::create_dir(&stage_dir).expect("stage dir");
+    std::os::unix::fs::symlink(&victim, &stage_checkout).expect("symlink checkout");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked checkout on cancel");
+    assert!(err.message.contains("symlink"), "{err}");
+    let err = owner
+        .sync
+        .push_remote(&mut owner.store, None)
+        .expect_err("refuse symlinked checkout on push");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir(), "victim worktree stays registered");
+
+    // 2. Symlink at sync-control-*/checkout/.git pointing to victim/.git.
+    std::fs::remove_file(&stage_checkout).expect("remove checkout link");
+    std::fs::create_dir(&stage_checkout).expect("real checkout dir");
+    std::os::unix::fs::symlink(victim.join(".git"), stage_checkout.join(".git"))
+        .expect("symlink .git");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked .git");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+
+    // 3. Symlink at sync-control-* itself pointing to the victim worktree.
+    std::fs::remove_dir_all(&stage_dir).expect("clean stage dir");
+    std::os::unix::fs::symlink(&victim, &stage_dir).expect("symlink stage dir");
+    let err = owner
+        .sync
+        .cancel_control(&mut owner.store)
+        .expect_err("refuse symlinked stage dir");
+    assert!(err.message.contains("symlink"), "{err}");
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+
+    // 4. Outside path passed directly to remove_stage is also refused.
+    let err = owner
+        .sync
+        .remove_stage(&victim)
+        .expect_err("refuse outside path");
+    assert!(
+        err.message.contains("outside VaultOS sync staging"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&precious).expect("precious survives"),
+        b"keep-uncommitted-work"
+    );
+    assert!(victim_admin.is_dir());
+}

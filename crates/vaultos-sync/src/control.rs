@@ -311,6 +311,7 @@ impl Sync {
         }
         let change = AccessChange::from_history(&t.control_history()?)?;
         let dir = self.stage_dir(t)?;
+        self.check_stage_dir(&dir)?;
         let t = idx.transition.take().expect("pending control");
         store.audit("sync_cancel", &json!(change).to_string(), "human")?;
         self.write_index(&keys, &mut idx)?;
@@ -374,11 +375,76 @@ impl Sync {
         Ok(self.data_dir.join(format!("sync-control-{id}")))
     }
 
-    fn remove_stage(&self, dir: &Path) -> Result<()> {
+    fn check_stage_dir(&self, dir: &Path) -> Result<PathBuf> {
+        let valid_name = dir.parent() == Some(self.data_dir.as_path())
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|n| n.strip_prefix("sync-control-"))
+                .is_some_and(|id| is_hex(id, 32));
+        if !valid_name {
+            return Err(scope_error(
+                "Refusing to operate on a path outside VaultOS sync staging",
+            ));
+        }
+        let data_meta = std::fs::symlink_metadata(&self.data_dir)
+            .map_err(|e| SyncError::plain(format!("Cannot inspect VaultOS data directory: {e}")))?;
+        if data_meta.file_type().is_symlink() || !data_meta.is_dir() {
+            return Err(scope_error("VaultOS data directory must not be a symlink"));
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            Ok(_) => {
+                return Err(scope_error(
+                    "Refusing to use or remove a symlinked sync staging directory",
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SyncError::plain(format!(
+                    "Cannot inspect sync staging directory: {e}"
+                )))
+            }
+        }
         let checkout = dir.join("checkout");
-        if dir.exists() {
+        match std::fs::symlink_metadata(&checkout) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+            Ok(_) => {
+                return Err(scope_error(
+                    "Refusing to use or remove a symlinked sync staging checkout",
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SyncError::plain(format!(
+                    "Cannot inspect sync staging checkout: {e}"
+                )))
+            }
+        }
+        match std::fs::symlink_metadata(checkout.join(".git")) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+            Ok(_) => {
+                return Err(scope_error(
+                    "Refusing to use an invalid or symlinked staging .git file",
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SyncError::plain(format!(
+                    "Cannot inspect sync staging .git file: {e}"
+                )))
+            }
+        }
+        Ok(checkout)
+    }
+
+    pub(super) fn remove_stage(&self, dir: &Path) -> Result<()> {
+        let checkout = self.check_stage_dir(dir)?;
+        if std::fs::symlink_metadata(dir).is_ok() {
             vaultos_core::fs_safe::private_dir(dir)?;
-            if checkout.join(".git").exists() {
+            if std::fs::symlink_metadata(checkout.join(".git"))
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            {
                 let _ = self.git.remove_detached(&checkout);
             }
             std::fs::remove_dir_all(dir)
@@ -401,6 +467,7 @@ impl Sync {
             .take()
             .ok_or_else(|| scope_error("Missing control update"))?;
         let dir = self.stage_dir(&t)?;
+        let checkout = self.check_stage_dir(&dir)?;
         let pending = t
             .control
             .ok_or_else(|| scope_error("Missing pending delivery"))?;
@@ -410,7 +477,7 @@ impl Sync {
         let prepared = pending
             .prepared
             .ok_or_else(|| scope_error("Missing prepared commit"))?;
-        let stage = Sync::new(&dir, &dir.join("checkout"));
+        let stage = Sync::new(&dir, &checkout);
         let mut accepted = stage.read_index(keys)?;
         if accepted.mac.as_ref() != Some(&prepared.index_mac) {
             return Err(scope_error("Changed pending sync index"));
@@ -575,7 +642,8 @@ impl Sync {
             return Ok(None);
         };
         let dir = self.stage_dir(t)?;
-        let stage = Sync::new(&dir, &dir.join("checkout"));
+        let checkout = self.check_stage_dir(&dir)?;
+        let stage = Sync::new(&dir, &checkout);
         let prepared = match &pending.prepared {
             Some(prepared) => {
                 // The private checkout may have been on disk across a restart.
