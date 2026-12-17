@@ -214,11 +214,12 @@ if (updateKey) {
     const signed = Buffer.from(readFileSync(tarball + ".sig", "utf8"), "base64").toString("utf8");
     if (!signed.includes(`\tversion:${v}`)) throw new Error("The update signature does not name version " + v);
 }
-budget("VaultOS.app", app, 28);
-budget(path.basename(zip), zip, 11);
+// All sync features together measure 27.0 MiB unpacked and 11.1 MiB compressed.
+budget("VaultOS.app", app, 29);
+budget(path.basename(zip), zip, 12);
 checksum(zip);
 if (updateKey) {
-    budget(path.basename(tarball), tarball, 11);
+    budget(path.basename(tarball), tarball, 12);
     checksum(tarball);
 }
 sbom(triple, zip.replace(/\.zip$/, ".cdx.json"));
