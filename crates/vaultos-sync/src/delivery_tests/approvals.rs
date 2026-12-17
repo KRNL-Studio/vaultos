@@ -158,6 +158,15 @@ fn withheld_repeated_and_rolled_back_approval_commits_never_resurrect_a_request(
     // advertising that tip cannot get a decision out of this pull.
     advertise(root.path(), &vote);
     server.sync.fetch().expect("fetched");
+    // An ordinary wildcard fetch can succeed with no matching branch
+    // and leave the cached origin/main (including the answer) intact.
+    assert!(std::process::Command::new("git")
+        .current_dir(root.path().join("remote.git"))
+        .args(["update-ref", "-d", "refs/heads/main"])
+        .status()
+        .expect("hide branch")
+        .success());
+    server.sync.fetch().expect_err("missing remote branch");
     advertise(root.path(), &ask);
     assert!(inbox(&mut server).is_none());
     advertise(root.path(), &vote);
