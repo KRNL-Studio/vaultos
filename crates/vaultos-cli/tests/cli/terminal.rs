@@ -235,7 +235,8 @@ fn drain_pipe(mut stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiv
     rx
 }
 
-/// Drain both pipes independently so a large report cannot strand a test.
+/// Drain both outputs and write stdin independently. Even a stalled child
+/// that never reads a large input cannot block the deadline check.
 pub(super) fn piped(command: &mut Command, input: &str) -> Out {
     let mut child = command
         .stdin(Stdio::piped())
@@ -245,10 +246,19 @@ pub(super) fn piped(command: &mut Command, input: &str) -> Out {
         .unwrap();
     let stdout = drain_pipe(child.stdout.take().unwrap());
     let stderr = drain_pipe(child.stderr.take().unwrap());
-    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_owned();
+    let (sent, written) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sent.send(stdin.write_all(input.as_bytes()));
+    });
     let deadline = Instant::now() + LIMIT;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
+            // A command that did not read stdin may already have exited.
+            if let Err(e) = written.recv_timeout(LIMIT).unwrap() {
+                assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
+            }
             return Out {
                 code: status.code().unwrap_or(-1),
                 stdout: stdout.recv_timeout(LIMIT).unwrap(),

@@ -91,23 +91,9 @@ impl Env {
             .env_remove("VAULTOS_SYNC_REPO")
             .env_remove("VAULTOS_AGENT_TOKEN")
             .env_remove("VAULTOS_AGENT_TOKEN_FILE")
-            .env_remove("VAULTOS_AGENT")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env_remove("VAULTOS_AGENT");
         cmd.envs(vars.iter().copied());
-        let mut child = cmd.spawn().unwrap();
-        // A command that does not read stdin may have exited already; its result tells.
-        let written = child.stdin.take().unwrap().write_all(stdin.as_bytes());
-        if let Err(e) = written {
-            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe, "{e}");
-        }
-        let out = child.wait_with_output().unwrap();
-        Out {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8(out.stdout).unwrap(),
-            stderr: String::from_utf8(out.stderr).unwrap(),
-        }
+        terminal::piped(&mut cmd, stdin)
     }
 
     fn human(&self, args: &[&str], stdin: &str) -> Out {

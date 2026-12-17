@@ -27,12 +27,8 @@ pub(super) fn install_tools(env: &Env) {
     if fs::hard_link(cli, &local).is_err() {
         // Across filesystems, copy in a child. A concurrent fork in this test
         // process could otherwise inherit the writer and cause ETXTBSY on exec.
-        assert!(Command::new("cp")
-            .arg(cli)
-            .arg(&local)
-            .status()
-            .unwrap()
-            .success());
+        let copied = super::terminal::piped(Command::new("cp").arg(cli).arg(&local), "");
+        assert_eq!(copied.code, 0);
     }
     // The MCP executable is registered, never started by the setup command.
     // This also works when only the vaultos-cli package is built.
@@ -73,15 +69,17 @@ pub(super) fn with_owner(env: &Env, test: impl FnOnce(&Handle)) {
         confirm: None,
     };
     let (ready, handle) = mpsc::channel();
-    let daemon = std::thread::spawn(move || {
-        tokio::runtime::Runtime::new()
+    let (finished, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()))
+            .block_on(run_embedded(cfg, |handle| ready.send(handle).unwrap()));
+        let _ = finished.send(result);
     });
     let handle = handle.recv_timeout(Duration::from_secs(10)).unwrap();
     test(&handle);
     handle.shutdown();
-    daemon.join().unwrap().unwrap();
+    done.recv_timeout(Duration::from_secs(15)).unwrap().unwrap();
 }
 
 fn config(path: &Path) -> Value {
