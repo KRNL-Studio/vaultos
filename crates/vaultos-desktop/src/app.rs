@@ -10,6 +10,8 @@
 //! still waiting (for its turn, for Touch ID, for another process to hand over the vault)
 //! cannot finish after a later Lock.
 
+mod remote;
+
 use crate::enclave::{self, Unsealed};
 use crate::keyring::{self, Keyring};
 use crate::platform::{self, Clipboard};

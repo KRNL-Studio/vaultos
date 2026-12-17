@@ -3,7 +3,8 @@
 //! dialog). A grant applies only to that project, lives only in the owner's memory and ends
 //! when it expires, when the vault locks, when the human ends it, or when the owner stops.
 //! A request may name a project that does not exist yet; confirming it creates the project.
-//! The vault records the grant in the audit log and nothing else.
+//! A headless agent server instead queues a remote review. The remote owner
+//! can sign a one-use credit or an encrypted, project-scoped grant.
 
 use crate::api::Reply;
 use crate::human::{clean, Peer};
@@ -11,11 +12,13 @@ use crate::server::{Confirm, Confirming, Shared};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use vaultos_core::agents::ALL_SCOPES;
+use vaultos_core::admin::{Admin, ProjectChange};
+use vaultos_core::agents::{Agent, ALL_SCOPES};
 use vaultos_core::model::{agent_ref, HUMAN};
+use vaultos_core::SecretString;
 
 pub const DEFAULT_MINUTES: u64 = 15;
 pub const MAX_MINUTES: u64 = 60;
@@ -32,6 +35,16 @@ pub struct Grant {
     pub project: String,
     pub scopes: Vec<String>,
     pub expires_at: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
+    #[serde(skip)]
+    consumed: Option<Arc<AtomicBool>>,
+    // Retained by a running command so ending access can stop it even
+    // though the credit no longer appears in the agent's live grants.
+    #[serde(skip)]
+    revoked: Arc<AtomicBool>,
+    #[serde(skip)]
+    credential: Option<SecretString>,
     #[serde(skip)]
     until: Instant,
     #[serde(skip)]
@@ -43,8 +56,82 @@ impl Grant {
         self.project_id == project_id && self.scopes.iter().any(|s| s == scope)
     }
 
+    pub(crate) fn belongs_to(&self, agent: &Agent) -> bool {
+        self.agent_id == agent.id
+            && self
+                .credential
+                .as_ref()
+                .is_none_or(|h| Some(h.expose()) == agent.credential_hash())
+    }
+
+    /// A single request can check several keys or scopes. All checks and
+    /// the next live() snapshot are serialized by the owner's store lock.
+    pub(crate) fn use_for(&self, project: &str, scope: &str) -> bool {
+        if self.until <= Instant::now() || !self.allows(project, scope) {
+            return false;
+        }
+        if let Some(used) = &self.consumed {
+            used.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    pub(crate) fn claimed(&self) -> bool {
+        self.consumed
+            .as_ref()
+            .is_some_and(|v| v.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
     pub(crate) fn expires_in(&self) -> Duration {
         self.until.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Resolve names under the same store lock as a grant edit. Only discard
+/// in-memory access once the matching encrypted change has committed.
+pub(crate) enum Revocations {
+    All,
+    Projects(Vec<String>),
+}
+
+impl Revocations {
+    pub(crate) fn for_command(
+        command: &Admin,
+        store: &vaultos_core::Store,
+    ) -> vaultos_core::Result<Self> {
+        Ok(match command {
+            Admin::Enroll(_)
+            | Admin::Revoke { .. }
+            | Admin::Grant {
+                scopes: Some(_), ..
+            }
+            | Admin::Grant {
+                projects: Some(ProjectChange::Replace(_)),
+                ..
+            } => Self::All,
+            Admin::Grant {
+                projects: Some(ProjectChange::Edit { remove, .. }),
+                ..
+            } => Self::Projects(store.grant_project_ids(remove)?),
+            _ => Self::Projects(Vec::new()),
+        })
+    }
+
+    pub(crate) fn apply(self, access: &Access, agent_id: &str) {
+        match self {
+            Self::All => {
+                access.end(agent_id, None);
+            }
+            Self::Projects(ids) => {
+                for id in ids {
+                    access.end(agent_id, Some(&id));
+                }
+            }
+        }
     }
 }
 
@@ -66,11 +153,63 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Access {
+    pub(crate) fn decline(&self, agent_id: &str) {
+        lock(&self.declined).insert(agent_id.into(), Instant::now());
+    }
+
+    pub(crate) fn check_declined(&self, agent_id: &str) -> Result<(), Reply> {
+        let mut declined = lock(&self.declined);
+        declined.retain(|_, at| at.elapsed() < DECLINED_PAUSE);
+        if declined.contains_key(agent_id) {
+            return Err(Reply::error(
+                429,
+                "The human declined this agent's last request; wait a minute before asking again",
+            ));
+        }
+        Ok(())
+    }
+
     /// The grants still in force while the vault's lock count is `locks`.
     pub(crate) fn live(&self, locks: u64) -> Vec<Grant> {
         let mut g = lock(&self.grants);
-        g.retain(|g| g.locks == locks && g.until > Instant::now());
-        g.clone()
+        g.retain(|g| {
+            g.locks == locks
+                && g.until > Instant::now()
+                && (!g.claimed() || Arc::strong_count(&g.revoked) > 1)
+        });
+        g.iter().filter(|g| !g.claimed()).cloned().collect()
+    }
+
+    /// One credit across the whole reviewed set, including multi-project
+    /// connection requests. It cannot outlive the session or a token change.
+    pub(crate) fn once(
+        &self,
+        agent: &Agent,
+        projects: &[(String, String)],
+        scopes: &[String],
+        locks: u64,
+        ttl: Duration,
+    ) {
+        let Some(hash) = agent.credential_hash() else {
+            return;
+        };
+        let consumed = Arc::new(AtomicBool::new(false));
+        let until = Instant::now() + ttl;
+        let expires_at = vaultos_core::model::iso_after(ttl);
+        lock(&self.grants).extend(projects.iter().map(|(id, name)| Grant {
+            agent_id: agent.id.clone(),
+            agent: agent.name.clone(),
+            project_id: id.clone(),
+            project: name.clone(),
+            scopes: scopes.to_vec(),
+            expires_at: expires_at.clone(),
+            once: true,
+            consumed: Some(consumed.clone()),
+            revoked: Arc::default(),
+            credential: Some(SecretString::new(hash)),
+            until,
+            locks,
+        }));
     }
 
     pub(crate) fn set_confirm(&self, confirm: Option<Confirm>) {
@@ -81,16 +220,22 @@ impl Access {
     pub(crate) fn end(&self, agent_id: &str, project_id: Option<&str>) -> usize {
         let mut g = lock(&self.grants);
         let before = g.len();
-        g.retain(|g| g.agent_id != agent_id || project_id.is_some_and(|p| p != g.project_id));
+        g.retain(|g| {
+            let keep = g.agent_id != agent_id || project_id.is_some_and(|p| p != g.project_id);
+            if !keep {
+                g.revoked.store(true, Ordering::Release);
+            }
+            keep
+        });
         before - g.len()
     }
 }
 
-struct Ask {
-    project: String,
-    scopes: Vec<String>,
-    minutes: u64,
-    reason: String,
+pub(crate) struct Ask {
+    pub project: String,
+    pub scopes: Vec<String>,
+    pub minutes: u64,
+    pub reason: String,
 }
 
 fn parse(body: &[u8]) -> Result<Ask, Reply> {
@@ -175,19 +320,16 @@ pub(crate) async fn request(
         Some((id, name)) => (Some(id), name),
         None => (None, ask.project.clone()),
     };
-    if let Some(at) = lock(&shared.access.declined).get(&agent.id) {
-        if at.elapsed() < DECLINED_PAUSE {
-            return Reply::error(
-                429,
-                "The human declined this agent's last request; wait a minute before asking again",
-            );
-        }
+    if let Err(reply) = shared.access.check_declined(&agent.id) {
+        return reply;
     }
-    let Some(confirm) = lock(&shared.access.confirm).clone() else {
-        return Reply::error(
-            503,
-            "No one can confirm access requests here. Ask the human to grant access in the app or with `vaultos agents grant`",
-        );
+    let confirm = lock(&shared.access.confirm).clone();
+    let Some(confirm) = confirm else {
+        return tokio::task::spawn_blocking(move || {
+            crate::remote::access(&shared, agent, ask, pid)
+        })
+        .await
+        .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     };
     if shared.confirming.swap(true, Ordering::SeqCst) {
         return Reply::error(429, "Another request is waiting for confirmation");
@@ -212,7 +354,7 @@ pub(crate) async fn request(
         .ok()
         .flatten();
     if answer != Some(true) {
-        lock(&shared.access.declined).insert(agent.id.clone(), Instant::now());
+        shared.access.decline(&agent.id);
         return not_granted();
     }
     let ttl = Duration::from_secs(ask.minutes * 60);
@@ -248,6 +390,10 @@ pub(crate) async fn request(
                 project,
                 scopes,
                 expires_at: vaultos_core::model::iso_after(ttl),
+                once: false,
+                consumed: None,
+                revoked: Arc::default(),
+                credential: None,
                 until: Instant::now() + ttl,
                 locks,
             })
@@ -268,4 +414,27 @@ pub(crate) async fn request(
         "minutes": ask.minutes,
         "expiresAt": grant.expires_at,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decline_pause_is_shared_by_agent_and_expires_after_one_minute() {
+        let access = Access::default();
+        access.decline("reader");
+        assert_eq!(
+            access
+                .check_declined("reader")
+                .expect_err("cooldown")
+                .status,
+            429
+        );
+        assert!(access.check_declined("other").is_ok());
+        assert_eq!(DECLINED_PAUSE, Duration::from_secs(60));
+        lock(&access.declined).insert("reader".into(), Instant::now() - DECLINED_PAUSE);
+        assert!(access.check_declined("reader").is_ok());
+        assert!(lock(&access.declined).is_empty());
+    }
 }

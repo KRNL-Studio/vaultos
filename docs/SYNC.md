@@ -251,6 +251,22 @@ still runs. A successful nudge pull updates received counts while preserving
 the last full sync time and any undelivered push warning.
 See the [threat model](../SECURITY.md#sync-format-4).
 
+## Server approval delivery
+
+A paired **agent server** can request [remote approval](REMOTE-APPROVALS.md)
+from an **owner**. Enable automatic sync on both devices. Each sender batches
+age-encrypted messages in an optional `approvals` array in its signed manifest.
+Only current owners eligible for every affected project can open the
+request. The signed decision goes to those owners and the requesting
+server. If the eligible set is empty, use the server password. Peers drop completed messages
+from the current tree in their next full rounds. Unchanged batches reuse their
+ciphertext. The one-byte Tailscale signal carries no approval data.
+
+A locked vault, halted sync, missing verified history or pending history
+transition cannot authorize an operation. Local password authorization remains
+available for eligible commands. For the limits of Git delivery, see
+[remote approval security](../SECURITY.md#remote-approvals).
+
 ## Routine use
 
 | Command | What it does |

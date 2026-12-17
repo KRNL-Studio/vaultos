@@ -95,6 +95,7 @@ pub async fn vault(
     let a = Args(args);
     match channel.as_str() {
         "state" => return Ok(app.state()),
+        "remoteApprovals" => return app.remote_approvals().await,
         "providers" => return serde_json::from_str(PROVIDERS).map_err(|e| e.to_string()),
         "init" => return app.create(a.opt_str(0)).await,
         "unlock" => return Ok(app.unlock_password(a.opt_str(0), a.opt_str(1)).await),
@@ -141,6 +142,7 @@ fn changes(channel: &str) -> bool {
             | "revealConflict"
             | "syncResolve"
             | "accessRequests"
+            | "decideRemote"
             | "previewEnv"
             | "cancelEnv"
             | "history"
@@ -648,6 +650,25 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "accessRequests" => store(app, |s| s.access_requests())
             .await
             .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+        "decideRemote" => {
+            let id = a.str(0, "request ID")?;
+            let choice = serde_json::from_value(a.get(1).clone()).map_err(|_| "Invalid approval choice")?;
+            app.decide_remote(id, choice, a.opt_str(2)).await
+        }
+        "revokeProjectAccess" => {
+            let agent = a.str(0, "agent")?;
+            let project = a.str(1, "project")?;
+            let generation = app.generation();
+            app.gate("revoke project access").await?;
+            let me = app.clone();
+            store(app, move |s| {
+                if !me.human_unlocked() || me.generation() != generation {
+                    return Err(Error::Locked);
+                }
+                s.revoke_scoped(&agent, Some(&project))
+            }).await?;
+            Ok(json!({"ok": true}))
+        }
         "decideAccess" => {
             let reviews: Vec<AccessReview> = serde_json::from_value(a.get(0).clone())
                 .map_err(|_| "Invalid access requests")?;

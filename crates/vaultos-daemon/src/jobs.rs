@@ -444,9 +444,15 @@ impl Jobs {
         let mut next = grants
             .iter()
             .map(|g| g.expires_in())
+            .chain(agents.iter().filter_map(|a| a.next_expiry()))
             .min()
             .unwrap_or(RETENTION);
         for job in &mut *entries {
+            if let Some(until) = job.grant.deadline {
+                if let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                    next = next.min(remaining);
+                }
+            }
             if job.done() {
                 job.finish(store);
             }

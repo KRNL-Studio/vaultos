@@ -38,7 +38,7 @@ have a namespace prefix. Discover available tools instead of inventing commands.
   Keep generated secret files outside version control.
 - A permission denial is an access boundary. Do not work around it with the
   recovery CLI, the owner's session token, the daemon socket, or direct vault
-  access. Human grants and approval use the desktop or password-authorized CLI.
+  access. Only the human decides. A paired server can send a request to an owner desktop. See [remote requests](references/operations.md#remote-requests) for how to check your own request.
 - Installing a skill does not authorize enabling remembered passwords, trusting a
   sync peer, uploading backups, changing provider credentials, or deleting data.
   Perform those only when included in the user's task.

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 
 const TRAY: &str = "main";
@@ -316,12 +316,13 @@ pub fn refresh_tray(app: &AppHandle) {
     };
     let s = state(app);
     let unlocked = s.store_unlocked();
-    let pending = if unlocked {
+    let local = if unlocked {
         s.with_store(|st| Ok(st.pending_approvals()?.len() + st.access_requests()?.len()))
             .unwrap_or(0)
     } else {
         0
     };
+    let pending = local + s.remote_ids().len();
     let sync = s.sync_status().unwrap_or(Value::Null);
     let attention = pending > 0
         || sync["halted"] == json!(true)
@@ -341,15 +342,15 @@ pub fn refresh_tray(app: &AppHandle) {
         let _ = tray.set_menu(Some(menu));
     }
     // Notifications name no keys: they can show on the lock screen.
-    let last = s.last_pending.swap(pending, Ordering::SeqCst);
-    if last != pending && s.human_unlocked() {
+    let last = s.last_pending.swap(local, Ordering::SeqCst);
+    if last != local && s.human_unlocked() {
         s.emit("main", "vault:reviews-changed");
     }
-    if lock(&s.prefs).notify_approvals && pending > last {
-        let body = if pending == 1 {
+    if lock(&s.prefs).notify_approvals && local > last {
+        let body = if local == 1 {
             "1 request is waiting in Projects.".to_owned()
         } else {
-            format!("{pending} requests are waiting in Projects.")
+            format!("{local} requests are waiting in Projects.")
         };
         notify(app, "Agent approval needed", &body);
     }
@@ -615,6 +616,35 @@ pub fn quit(app: &AppHandle) {
     });
 }
 
+/// Coalesce simultaneous requests. A compromised server cannot raise a
+/// notification on every poll by rotating its signed manifest.
+#[derive(Default)]
+struct RemoteAlerts {
+    ids: Vec<String>,
+    last: Option<Instant>,
+}
+
+impl RemoteAlerts {
+    fn update(&mut self, ids: Vec<String>, now: Instant) -> (bool, Option<String>) {
+        if self.ids == ids {
+            return (false, None);
+        }
+        let alert = ids
+            .iter()
+            .find(|id| !self.ids.contains(id))
+            .filter(|_| {
+                self.last
+                    .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30))
+            })
+            .cloned();
+        self.ids = ids;
+        if alert.is_some() {
+            self.last = Some(now);
+        }
+        (true, alert)
+    }
+}
+
 /// Every two seconds: the idle timer, screen lock, sleep (the wall clock jumps past the
 /// monotonic one), a server stopped or a vault locked elsewhere, and the menu bar.
 pub fn watch(app: AppHandle) {
@@ -623,8 +653,32 @@ pub fn watch(app: AppHandle) {
         let mut was_locked = false;
         let (mut wall, mut mono) = (SystemTime::now(), Instant::now());
         let mut ticks: u64 = 0;
+        let mut alerts = RemoteAlerts::default();
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Only a small in-memory ID list on the fast path. Never poll
+            // the vault from the renderer or keep the idle timer alive.
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let (changed, alert) = alerts.update(s.remote_ids(), Instant::now());
+                if !changed {
+                    continue;
+                }
+                refresh_tray(&app);
+                if let Some(id) = alert.filter(|_| lock(&s.prefs).notify_remote_approvals) {
+                    let body = match alerts.ids.len() {
+                        1 => "1 request is waiting in Projects.".to_owned(),
+                        n => format!("{n} requests are waiting in Projects."),
+                    };
+                    notify(&app, "Remote approval needed", &body);
+                    if s.human_unlocked() && !was_locked && s.prompting.load(Ordering::SeqCst) == 0
+                    {
+                        show_main(&app, None);
+                        let _ = app.emit_to(MAIN, "vault:remote-review", id);
+                        continue;
+                    }
+                }
+                s.emit(MAIN, "vault:remote-update");
+            }
             ticks += 1;
             let (now_wall, now_mono) = (SystemTime::now(), Instant::now());
             let wall_gap = now_wall.duration_since(wall).unwrap_or_default();
@@ -660,4 +714,55 @@ async fn blocking_screen_locked() -> bool {
         .ok()
         .flatten()
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn replacing_or_repeating_batches_cannot_flood_popups() {
+        let mut alerts = RemoteAlerts::default();
+        let now = Instant::now();
+        assert_eq!(
+            alerts.update(vec!["first".into(), "second".into()], now),
+            (true, Some("first".into()))
+        );
+        assert_eq!(
+            alerts.update(vec!["first".into(), "second".into()], now),
+            (false, None)
+        );
+        for i in 1..30 {
+            assert_eq!(
+                alerts.update(vec![format!("new-{i}")], now + Duration::from_secs(i)),
+                (true, None)
+            );
+        }
+        assert_eq!(
+            alerts.update(vec![], now + Duration::from_secs(30)),
+            (true, None)
+        );
+        assert_eq!(
+            alerts.update(vec!["next".into()], now + Duration::from_secs(31)),
+            (true, Some("next".into()))
+        );
+    }
+
+    #[test]
+    fn alerts_identify_the_new_request_even_with_an_older_review_waiting() {
+        let mut alerts = RemoteAlerts::default();
+        let now = Instant::now();
+        alerts.update(vec!["old".into()], now);
+        assert_eq!(
+            alerts.update(
+                vec!["old".into(), "new".into()],
+                now + Duration::from_secs(31)
+            ),
+            (true, Some("new".into()))
+        );
+        assert_eq!(
+            alerts.update(vec!["old".into()], now + Duration::from_secs(62)),
+            (true, None)
+        );
+    }
 }

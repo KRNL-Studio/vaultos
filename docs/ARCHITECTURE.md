@@ -90,6 +90,25 @@ staging reuses the verified three-way comparison, including before an
 access change can publish records. A fast-forward of the checkout alone
 cannot settle concurrent edits.
 
+## Remote approvals
+
+`vaultos-daemon/src/remote.rs` holds the operation, a private result claim
+and a fresh digest key in memory. `remote/operation.rs` constructs a typed
+review and binds the command and target state. The sync engine carries
+opaque batches in the sender's existing signed manifest. A verified pull at
+the advertised remote tip feeds `vaultos-sync/src/approvals.rs`. The daemon
+checks the current authority and revalidates the operation under the store
+lock before applying a decision. `agents/remote.rs` enforces credential and
+per-project deadlines in encrypted local state. `access.rs` keeps one-use
+project credits in memory.
+
+`renderer/remote-approvals.js` displays text-only reviews.
+`vaultos-desktop/src/app/remote.rs` requires a fresh human check for each
+decision and rechecks the unlock generation. The owner CLI uses the
+password-authenticated admin route. The server CLIs share their wait and
+cancellation logic in `vaultos-cli/src/remote.rs`. See
+[Remote approvals](REMOTE-APPROVALS.md) for the user flow.
+
 ## Desktop
 
 `main.rs` builds the Tauri app; `commands.rs` holds the two commands the pages call, `vault` for the main window and `quick` for Quick Access. `from_page` accepts a call only from its own window label at its own page (`index.html` or `quick.html` on the app's origin), so Quick Access cannot reach settings, agents or sync, and every non-public call needs the human's unlock and resets the idle timer. `renderer/tauri-bridge.js` gives the pages the `window.vault` / `window.quick` objects they use, over those commands. The pages never receive a value unless the human reveals or edits it; copies go through `platform.rs`, which on macOS writes concealed, transient, current-host-only pasteboard data and clears it only if unchanged.

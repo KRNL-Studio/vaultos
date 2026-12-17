@@ -111,6 +111,7 @@ struct State {
     halted: bool,
     commit_failures: u32,
     soon: Option<Instant>,
+    approval: Option<Instant>,
     next: Option<Instant>,
 }
 
@@ -154,7 +155,7 @@ fn first_line(s: &str) -> String {
 }
 
 /// `autoSync` from the vault's settings: off unless the human turned it on.
-fn settings(store: &Store) -> (bool, u64) {
+pub(crate) fn settings(store: &Store) -> (bool, u64) {
     let Some(a) = store
         .settings()
         .ok()
@@ -193,6 +194,7 @@ impl AutoSync {
                 halted: false,
                 commit_failures: 0,
                 soon: None,
+                approval: None,
                 next: None,
             }),
             wake: Notify::new(),
@@ -211,6 +213,27 @@ impl AutoSync {
             s.rerun = true;
         } else if s.next.is_some() {
             s.soon = Some(Instant::now() + DEBOUNCE);
+        }
+        drop(s);
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn sync(&self, store: &Store) -> Sync {
+        Sync::new(store.data_dir(), &self.repo)
+    }
+
+    pub(crate) fn approval_ready(&self) -> bool {
+        let state = self.st();
+        !state.stopping && !state.halted
+    }
+
+    /// Coalesce simultaneous asks and decisions without waiting for the
+    /// ordinary save debounce or postponing a previously scheduled round.
+    pub(crate) fn approval_changed(&self) {
+        let mut s = self.st();
+        if !s.halted && !s.stopping {
+            s.approval
+                .get_or_insert_with(|| Instant::now() + Duration::from_millis(180));
         }
         drop(s);
         self.wake.notify_one();
@@ -272,12 +295,14 @@ impl AutoSync {
     fn halt(&self, shared: &Shared, state: &str, error: &str) {
         let mut s = self.st();
         s.halted = true;
+        s.approval = None;
         s.next = None;
         s.soon = None;
         drop(s);
         eprintln!("vaultosd: autosync halted ({state}): {error}");
         // Otherwise sync can stop for good with nothing saying why.
         shared.with_store(|store| {
+            shared.remote.clear();
             let _ = store.audit("sync_halted", &format!("{state}: {error}"), "autosync");
         });
     }
@@ -306,6 +331,7 @@ impl AutoSync {
         let idle = IDLE.contains(&s.state.as_str());
         let eligible = unlocked && enabled && !s.halted && configured;
         if !eligible {
+            s.approval = None;
             s.next = None;
             s.soon = None;
         }
@@ -360,10 +386,12 @@ impl AutoSync {
             let _ = tokio::task::spawn_blocking(move || s2.autosync.refresh(&s2)).await;
             let due = {
                 let s = shared.autosync.st();
-                match (s.next, s.soon) {
-                    (Some(n), Some(soon)) => Some(n.min(soon)),
-                    (n, soon) => n.or(soon),
-                }
+                s.next.map(|next| {
+                    [s.soon, s.approval]
+                        .into_iter()
+                        .flatten()
+                        .fold(next, Instant::min)
+                })
             };
             let address = due.and_then(|_| nudge::local_address());
             Listener::update(&mut listener, address).await;
@@ -380,6 +408,10 @@ impl AutoSync {
             } else if due.is_some_and(|d| Instant::now() >= d) {
                 let mut s = shared.autosync.st();
                 s.soon = None;
+                s.approval = None;
+                if s.running {
+                    s.rerun = true;
+                }
                 s.next = Some(Instant::now() + Duration::from_secs(s.interval));
             } else {
                 continue;
@@ -592,10 +624,16 @@ impl AutoSync {
             r
         })?;
         sync.merge_fetched()?;
-        let plan = shared.with_store(|store| {
-            let r = sync.reload_and_pull(store, false);
+        let plan = shared.with_store(|store| -> Result<_, SyncError> {
+            let result = sync.reload_and_pull(store, false);
             let _ = sync.flush_control_audit(store);
-            r
+            let mut plan = result?;
+            if let Some(inbox) = plan.approvals.take() {
+                shared
+                    .remote
+                    .receive(shared, store, &sync, inbox, pull_only);
+            }
+            Ok(plan)
         })?;
         if pull_only {
             // Never turn a forged nudge into a push or a notification loop.
@@ -606,7 +644,12 @@ impl AutoSync {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned();
-            let staged = sync.stage_push(store, Some(&format!("autosync from {id}")));
+            let packets = shared.remote.packets(shared, store, &sync);
+            let staged = sync.stage_with_approvals(
+                store,
+                Some(&format!("autosync from {id}")),
+                packets.as_deref(),
+            );
             if staged.is_err() && store.is_unlocked() {
                 let _ = sync.flush_control_audit(store);
             }

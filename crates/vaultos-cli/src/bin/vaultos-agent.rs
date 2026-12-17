@@ -8,7 +8,10 @@ use serde_json::{json, Map, Value};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vaultos_cli::{emit, enroll_live, read_stdin, Enroll, Fail, JobCommand, Result};
+use vaultos_cli::{
+    emit, enroll_live, read_stdin, remote, unsaved_token, write_token, Enroll, Fail, JobCommand,
+    Result,
+};
 use vaultos_client::run::{RunMode, JOB_DEFAULT_SECONDS, JOB_MAX_SECONDS, RUN_SECONDS};
 use vaultos_client::{enc, Client};
 use vaultos_core::admin::JobQuery;
@@ -25,6 +28,8 @@ data directory.";
     after_help = TOKEN_HELP
 )]
 struct Cli {
+    #[command(flatten)]
+    remote: remote::Options,
     #[command(subcommand)]
     command: Command,
 }
@@ -59,6 +64,8 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Check this agent's own access or key approval by ID
+    RequestStatus { id: String },
     /// Approved projects
     Projects,
     /// Key names and metadata
@@ -199,13 +206,38 @@ fn split_keys(k: &str) -> Vec<String> {
         .collect()
 }
 
-fn run(command: Command, client: &Client) -> Result<()> {
+fn run(command: Command, client: &Client, options: &remote::Options) -> Result<()> {
+    options.validate()?;
+    let wait = if options.remote {
+        if !matches!(
+            command,
+            Command::RequestEnroll(_)
+                | Command::RequestAccess { .. }
+                | Command::Add { .. }
+                | Command::Import { .. }
+        ) {
+            return Err(Fail::usage(
+                "Use --remote with request-enroll, request-access, add or import",
+            ));
+        }
+        options.prepare(Some(client))?
+    } else {
+        None
+    };
     let get = |route: &str| client.request("GET", route, None).map_err(Fail::from);
     match command {
         Command::Status => emit(&client.status()),
         Command::Whoami => emit(&get("/whoami")?),
         Command::RequestEnroll(enroll) => {
             let (request, file) = enroll.prepare(client.data_dir())?;
+            if let Some(wait) = wait {
+                let reply = wait.command(&vaultos_core::admin::Admin::Enroll(request), None)?
+                    .ok_or_else(|| Fail::new("Enrollment request was canceled"))?;
+                let (token, mut summary) = Client::take_enrollment(reply)?;
+                write_token(&file, &token).map_err(unsaved_token)?;
+                summary["tokenFile"] = json!(file);
+                return emit(&summary);
+            }
             enroll_live(client, &request, &file)
         }
         Command::RequestAccess {
@@ -215,8 +247,12 @@ fn run(command: Command, client: &Client) -> Result<()> {
             reason,
         } => {
             let body = json!({ "project": project, "scopes": scopes, "minutes": minutes, "reason": reason });
+            if let Some(wait) = wait {
+                return emit(&wait.access(&body)?);
+            }
             emit(&client.request("POST", "/access/request", Some(&body))?)
         }
+        Command::RequestStatus { id } => remote::agent_status(client, &id),
         Command::Projects => emit(&get("/projects")?),
         Command::Keys { project } => emit(&get(&format!("/projects/{}/secrets", enc(&project)))?),
         Command::Search { text } => emit(&get(&format!("/search?q={}", enc(&text.join(" "))))?),
@@ -306,17 +342,29 @@ fn run(command: Command, client: &Client) -> Result<()> {
             }
             let mut body = Value::Object(body);
             let route = format!("/projects/{}/secrets", enc(&project));
-            let r = client.request("POST", &route, Some(&body));
+            let wait = wait.map(remote::Wait::arm).transpose()?;
+            let r = if wait.is_some() {
+                client.request_within("POST", &route, Some(&body), remote::STATUS_TIMEOUT)
+            } else {
+                client.request("POST", &route, Some(&body))
+            };
             if let Some(Value::String(v)) = body.get_mut("value") {
                 zeroize::Zeroize::zeroize(v);
             }
             let r = r?;
-            emit(&json!({
+            let mut out = json!({
                 "project": project,
                 "stored": r["key"],
                 "owner": r["owner"],
                 "injectApproved": r["injectApproved"],
-            }))
+            });
+            if let Some(approval) = r.get("approval") {
+                out["approval"] = approval.clone();
+            }
+            match wait {
+                Some(wait) => emit(&wait.keys(out)?),
+                None => emit(&out),
+            }
         }
         Command::Import {
             project,
@@ -327,7 +375,16 @@ fn run(command: Command, client: &Client) -> Result<()> {
             if create_project {
                 body["createProject"] = json!(true);
             }
-            emit(&client.request("POST", "/import", Some(&body))?)
+            let wait = wait.map(remote::Wait::arm).transpose()?;
+            let result = if wait.is_some() {
+                client.request_within("POST", "/import", Some(&body), remote::STATUS_TIMEOUT)?
+            } else {
+                client.request("POST", "/import", Some(&body))?
+            };
+            match wait {
+                Some(wait) => emit(&wait.keys(result)?),
+                None => emit(&result),
+            }
         }
         Command::Job(AgentJob::Start { args, timeout_seconds }) =>
             emit(&args.submit(client, RunMode::Job, timeout_seconds)?),
@@ -406,10 +463,17 @@ fn main() -> ExitCode {
     } else {
         Client::from_env(data_dir)
     };
-    match run(cli.command, &client) {
+    let client = if cli.remote.remote {
+        client.with_busy_wait(std::time::Duration::ZERO)
+    } else {
+        client
+    };
+    match run(cli.command, &client, &cli.remote) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
-            if !f.message.is_empty() {
+            if cli.remote.remote {
+                remote::error(&f);
+            } else if !f.message.is_empty() {
                 eprintln!("vaultos-agent: {}", f.message);
             }
             ExitCode::from(f.code)

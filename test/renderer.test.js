@@ -14,6 +14,7 @@ function element(html = "") {
     const buttons = Array.from(html.matchAll(/<button\b/g), () => ({ focus() {} }));
     return {
         html, children: [], isConnected: true, textContent: "",
+        scrollHeight: 100, clientHeight: 100, scrollTop: 0,
         appendChild(child) { this.children.push(child); },
         replaceChildren() { this.children = []; },
         querySelector(key) {
@@ -140,4 +141,204 @@ test("closing the file picker or navigating away never commits an import", async
     assert.deepEqual(canceled, ["obsolete"]);
     assert.equal(actions.length, 0);
     assert.equal(context.modal, undefined);
+});
+
+const remoteSource = readFileSync(join(__dirname, "../renderer/remote-approvals.js"), "utf8");
+
+function remotePage() {
+    const { context, actions } = page({ remoteApprovals: async () => [] });
+    context.isUnlockedView = () => true;
+    context.document = { querySelector: () => null };
+    runInNewContext(remoteSource, context);
+    return { context, actions };
+}
+
+function remoteRequest(access = true) {
+    return {
+        id: "a".repeat(64), server: "b".repeat(16), device: "Build <host>",
+        access, createdAt: Math.floor(Date.now() / 1000), expiresAt: Math.floor(Date.now() / 1000) + 600,
+        description: {
+            command: access ? "request-access" : "edit",
+            details: [
+                [ "agent", [ "<img src=x>" ] ],
+                [ "projects", [ "Demo" ] ],
+                access ? [ "scopes", [ "read", "inject" ] ] : [ "replaceKeys", [ "DEMO_KEY" ] ]
+            ]
+        }
+    };
+}
+
+test("remote text rejects the same default-ignorable and blank characters as the signed protocol", () => {
+    const { context } = remotePage();
+    const ranges = JSON.parse(readFileSync(join(__dirname, "remote-untrusted-codepoints.json"), "utf8"));
+    for (const [start, end] of ranges) {
+        for (let point = parseInt(start, 16); point <= parseInt(end, 16); point++) {
+            assert.throws(() => context.remoteText("A" + String.fromCodePoint(point) + "B"), /invalid text/, "U+" + point.toString(16));
+        }
+    }
+    assert.equal(context.remoteText("Build server 東京"), '"Build server 東京"');
+    assert.throws(() => context.remoteText("    "), /invalid text/);
+});
+
+test("the remote review renders untrusted text literally and signs only the chosen request", async () => {
+    for (const [index, choice] of [ "once", "hour", "until-revoked", "deny" ].entries()) {
+        const { context, actions } = remotePage();
+        const request = remoteRequest();
+        context.reviewRemote(request);
+        const { modal } = context;
+        const rows = modal.querySelector(".remote-overview").children;
+        assert.equal(rows[0].querySelector("dd").children[0].textContent, '"Build <host>"');
+        assert.equal(rows[1].querySelector("dd").children[0].textContent, '"<img src=x>"');
+        assert.ok(!modal.html.includes("<host>") && !rows[1].html.includes("<img"));
+        assert.equal(rows[3].querySelector("dd").children.length, 2);
+        const choices = modal.querySelector(".remote-actions").children;
+        assert.deepEqual(choices.map(button => button.textContent), [ "Once", "1 hour", "Until revoked" ]);
+        const selected = [...choices, modal.querySelectorAll("button")[1]][index];
+        await Promise.all([selected.onclick(), selected.onclick()]);
+        assert.deepEqual(actions, [[ "decideRemote", request.id, choice ]]);
+        assert.ok(context.closed);
+    }
+});
+
+test("a remote admin change is single-command only and closing the dialog signs nothing", async () => {
+    const { context, actions } = remotePage();
+    const target = element();
+    context.renderRemoteApprovals(target, [remoteRequest(false)]);
+    target.children[0].querySelector("button").onclick();
+    const modal = context.modal;
+    const choices = modal.querySelector(".remote-actions").children;
+    assert.deepEqual(choices.map(button => button.textContent), [ "Approve once" ]);
+    const row = modal.querySelector(".remote-details").children[1];
+    assert.equal(row.querySelector("dt").textContent, "Overwrite");
+    assert.equal(row.querySelector("dd").children[0].textContent, '"DEMO_KEY"');
+    context.escape();
+    assert.ok(context.closed);
+    assert.deepEqual(actions, []);
+});
+
+test("remote popups skip active editors, bad text and stale lists after a lock", async () => {
+    const { context, actions } = remotePage();
+    const target = element();
+    context.document.activeElement = { matches: () => true };
+    context.window.vault.remoteApprovals = async () => [remoteRequest()];
+    await context.refreshRemoteApprovals(remoteRequest().id, target);
+    assert.equal(target.children.length, 1);
+    assert.equal(context.modal, undefined);
+    for (const bad of [ "fake\nchoice", "ab\u202ecd", "x".repeat(257) ]) {
+        const request = remoteRequest();
+        request.description.details[0][1][0] = bad;
+        assert.throws(() => context.reviewRemote(request), /invalid text/);
+    }
+    context.document.activeElement = null;
+    const inFlight = context.refreshRemoteApprovals(remoteRequest().id, target);
+    context.isUnlockedView = () => false;
+    await inFlight;
+    assert.equal(context.modal, undefined);
+    assert.deepEqual(actions, []);
+});
+
+test("a remote alert opens only its new ID, even across a concurrent list refresh", async () => {
+    const { context, actions } = remotePage();
+    const target = element();
+    const older = remoteRequest(false);
+    const newer = remoteRequest(false);
+    newer.id = "c".repeat(64);
+    newer.createdAt += 3;
+    newer.description.details = [["caller", ["new caller"]], ["newKeys", ["RETRY"]]];
+    context.window.vault.remoteApprovals = async () => [older, newer];
+    await context.refreshRemoteApprovals("withdrawn", target);
+    assert.equal(context.modal, undefined);
+    await Promise.all([context.refreshRemoteApprovals(newer.id, target), context.refreshRemoteApprovals(false, target)]);
+    assert.equal(target.children[1].querySelector(".remote-who").textContent, 'Local process "new caller"');
+    assert.equal(target.children[1].querySelector("time").textContent, context.remoteTime(newer));
+    assert.equal(context.modal.querySelector("time").textContent, "Sent " + context.remoteTime(newer));
+    const caller = context.modal.querySelector(".remote-overview").children[1];
+    assert.equal(caller.querySelector("dd").children[0].textContent, '"new caller"');
+    await context.modal.querySelector(".remote-actions").children[0].onclick();
+    assert.deepEqual(actions, [["decideRemote", newer.id, "once"]]);
+});
+
+test("a new popup defers an older review but never swaps an active password or Touch ID decision", async () => {
+    for (const confirming of [false, true]) {
+        const { context, actions } = remotePage();
+        const older = remoteRequest();
+        const newer = remoteRequest(false);
+        newer.id = "d".repeat(64);
+        context.window.vault.remoteApprovals = async () => [older, newer];
+        let shown;
+        context.openModal = modal => {
+            shown = modal;
+            return () => { shown = undefined; };
+        };
+        context.document.querySelector = selector => selector === ".modal" ? shown : null;
+        await context.refreshRemoteApprovals(older.id);
+        const original = shown;
+        const previous = original.querySelector(".remote-actions").children[0];
+        let finish;
+        context.human = (...args) => {
+            actions.push(args);
+            return new Promise(resolve => { finish = resolve; });
+        };
+        const pending = confirming ? previous.onclick() : undefined;
+        await context.refreshRemoteApprovals(newer.id);
+        if (confirming) {
+            assert.equal(shown, original);
+            finish();
+            await pending;
+            assert.deepEqual(actions, [["decideRemote", older.id, "once"]]);
+        } else {
+            assert.notEqual(shown, original);
+            assert.equal(shown.querySelector(".card-title").textContent, "Edit a key");
+            await previous.onclick();
+            assert.deepEqual(actions, []);
+        }
+    }
+});
+
+test("remote approvals stay blocked until the end while risky scopes and all projects stay in the summary", async () => {
+    const { context, actions } = remotePage();
+    const open = context.openModal;
+    context.openModal = (modal, cancel) => {
+        modal.querySelector(".remote-details").scrollHeight = 2000;
+        return open(modal, cancel);
+    };
+    const request = remoteRequest();
+    request.description.details.push(["allProjects", ["Includes future projects"]]);
+    request.description.details.push(["allowedCommands", Array.from({ length: 50 }, (_, i) => "build " + i)]);
+    request.description.details.push(["scopes", ["reveal", "run"]]);
+    context.reviewRemote(request);
+    const summary = context.modal.querySelector(".remote-overview").children;
+    const risks = summary.flatMap(row => row.querySelector("dd").children.filter(item => item.html.includes("remote-risk")));
+    assert.deepEqual(risks.map(item => item.textContent), ['"All projects"', '"reveal"', '"run"']);
+    const details = context.modal.querySelector(".remote-details");
+    const choices = context.modal.querySelector(".remote-actions").children;
+    assert.equal(context.modal.querySelectorAll("button")[1].disabled, false);
+    assert.ok(choices.every(button => button.disabled));
+    details.scrollTop = 1000;
+    details.onscroll();
+    await choices[1].onclick();
+    assert.deepEqual(actions, []);
+    assert.ok(choices.every(button => button.disabled));
+    details.scrollTop = 1900;
+    details.onscroll();
+    assert.ok(choices.every(button => !button.disabled));
+    await choices[1].onclick();
+    assert.deepEqual(actions, [["decideRemote", request.id, "hour"]]);
+});
+
+test("withdrawn and expired reviews close without submitting an old selection", async () => {
+    for (const expired of [ false, true ]) {
+        const { context, actions } = remotePage();
+        const request = remoteRequest();
+        if (expired) request.expiresAt = Math.floor(Date.now() / 1000) - 1;
+        context.reviewRemote(request);
+        const button = context.modal.querySelector(".remote-actions").children[0];
+        if (!expired) {
+            await context.refreshRemoteApprovals(false);
+            assert.ok(context.closed);
+        }
+        await button.onclick();
+        assert.ok(context.closed);
+        assert.deepEqual(actions, []);
+    }
 });

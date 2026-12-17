@@ -205,6 +205,12 @@ fn the_bridge_speaks_for_the_enrolled_agent() {
         .owner("POST", "/unlock", Some(&json!({ "password": PW })))
         .unwrap();
     assert_eq!(mcp.ok("whoami", json!({}))["name"], "Bridge Agent");
+    let unknown = "a".repeat(64);
+    assert_eq!(
+        mcp.ok("request_status", json!({"id":unknown})),
+        json!({"id":unknown,"status":"expired"}),
+        "only this agent's own request may be polled"
+    );
     let secrets = mcp.ok("list_secrets", json!({ "project": "Example App" }));
     assert_eq!(secrets[0]["key"], "HUMAN_KEY");
     assert!(

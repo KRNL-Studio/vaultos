@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 use vaultos_cli::{
-    emit, list, prepare_private_file, read_stdin, say, unsaved_token, write_token, Access, Enroll,
-    Fail, Result,
+    emit, list, prepare_private_file, read_stdin, remote, say, unsaved_token, write_token, Access,
+    Enroll, Fail, Result,
 };
 use vaultos_client::Client;
 use vaultos_core::admin::{Admin, ProjectChange, Request as AdminRequest};
@@ -62,6 +62,8 @@ change the vault directly need it to themselves: quit the desktop app, or pass -
 to stop vaultosd first."
 )]
 struct Cli {
+    #[command(flatten)]
+    remote: remote::Options,
     /// Read the master password from stdin (rotate-password: the new one on the next line)
     #[arg(long, global = true)]
     password_stdin: bool,
@@ -247,6 +249,9 @@ enum Command {
     Agents(AgentsCommand),
     /// Connect Claude Code or Codex and request project access
     Connect(connect::Connect),
+    /// Review remote requests on this paired owner device
+    #[command(subcommand)]
+    Approvals(ApprovalsCommand),
     /// List pending agent enrollments and permanent project access requests
     Requests,
     /// Approve the specified access requests together, or --all
@@ -500,6 +505,20 @@ enum AgentsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum ApprovalsCommand {
+    /// List waiting requests with their verified device and exact changes
+    List,
+    /// Approve by the full ID from approvals list. A command always runs once
+    Approve {
+        id: String,
+        #[arg(long = "for", default_value = "once", value_parser = ["once","1h","hour","until-revoked"])]
+        choice: String,
+    },
+    /// Deny by the full ID from approvals list
+    Deny { id: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum ApproverCommand {
     /// Issue a new relay token and write it to a private file
     Set {
@@ -527,6 +546,7 @@ enum SecretKeyCommand {
 }
 
 struct Ctx {
+    remote: remote::Options,
     data_dir: PathBuf,
     password_stdin: bool,
     secret_key_file: Option<PathBuf>,
@@ -803,7 +823,13 @@ impl Ctx {
             Ok(lock) => Ok(AdminOwner::Direct(lock)),
             Err(Error::Busy) => {
                 let client = self.owner_client();
-                let info = client.owner("GET", "/human/admin", None)?;
+                let info = if self.remote.remote {
+                    client
+                        .owner_within("GET", "/human/admin", None, remote::STATUS_TIMEOUT)
+                        .map_err(|e| remote::unavailable(&e.message))?
+                } else {
+                    client.owner("GET", "/human/admin", None)?
+                };
                 Ok(AdminOwner::Running {
                     client,
                     secret_key: info["secretKeyRequired"] == true,
@@ -814,8 +840,71 @@ impl Ctx {
         }
     }
 
+    fn remote<'a>(&self, owner: &'a AdminOwner) -> Result<Option<remote::Wait<'a>>> {
+        if self.password_stdin || self.stop_backend {
+            return Ok(None);
+        }
+        let client = match owner {
+            AdminOwner::Running {
+                desktop_enrollment: true,
+                ..
+            } if !self.remote.remote => return Ok(None),
+            AdminOwner::Running { client, .. } => Some(client),
+            AdminOwner::Direct(_) => None,
+        };
+        self.remote.prepare(client)
+    }
+
     fn admin(&self, command: Admin) -> Result<()> {
-        emit(&self.execute(self.admin_owner()?, None, || Ok(command))?)
+        let owner = self.admin_owner()?;
+        if command.changes_store() && !matches!(command, Admin::Deny { .. }) {
+            emit(&self.execute(owner, None, || Ok(command))?)
+        } else {
+            emit(&self.with_admin(owner, None, |send| send(command))?)
+        }
+    }
+
+    fn approvals(&self, cmd: ApprovalsCommand) -> Result<()> {
+        let owner = self.admin_owner()?;
+        if matches!(owner, AdminOwner::Direct(_)) {
+            return Err(Fail::new(
+                "Remote approvals require a running, unlocked owner device",
+            ));
+        }
+        let (id, choice) = match cmd {
+            ApprovalsCommand::List => {
+                return emit(&self.with_admin(owner, None, |send| send(Admin::RemoteApprovals))?)
+            }
+            ApprovalsCommand::Approve { id, choice } => (
+                id,
+                if choice == "1h" {
+                    "hour".to_owned()
+                } else {
+                    choice
+                },
+            ),
+            ApprovalsCommand::Deny { id } => (id, "deny".to_owned()),
+        };
+        emit(&self.with_admin(owner, None, |send| {
+            let reviews = send(Admin::RemoteApprovals)?;
+            let review = reviews
+                .as_array()
+                .and_then(|items| items.iter().find(|item| item["id"] == id))
+                .ok_or_else(|| {
+                    Fail::new("No waiting request with that ID. Run vaultos approvals list.")
+                })?;
+            if review["access"] != true && !matches!(choice.as_str(), "once" | "deny") {
+                return Err(Fail::usage("An admin command can only be approved once"));
+            }
+            let question =
+                if review["description"]["command"] == "approve-requests" && choice == "once" {
+                    "Grant all listed access until revoked?".to_owned()
+                } else {
+                    format!("Send this decision ({choice})?")
+                };
+            self.confirm_review(review, &question)?;
+            send(Admin::DecideRemote { id, choice })
+        })?)
     }
 
     fn execute(
@@ -824,6 +913,13 @@ impl Ctx {
         password: Option<SecretString>,
         build: impl FnOnce() -> Result<Admin>,
     ) -> Result<Value> {
+        if let Some(wait) = self.remote(&owner)? {
+            let command = build()?;
+            if let Some(reply) = wait.command(&command, None)? {
+                return Ok(reply);
+            }
+            return self.with_admin(owner, password, |send| send(command));
+        }
         self.with_admin(owner, password, |send| send(build()?))
     }
 
@@ -937,7 +1033,22 @@ impl Ctx {
             return Err(Fail::usage("Specify an absolute file path"));
         }
         let contents = vaultos_core::env::read_import(file)?;
-        let result = self.with_admin(self.admin_owner()?, None, |send| {
+        let owner = self.admin_owner()?;
+        if !dry_run {
+            if let Some(wait) = self.remote(&owner)? {
+                let command = Admin::ImportEnv {
+                    project: project.clone(),
+                    contents: contents.clone(),
+                    expect: expect.clone(),
+                };
+                if let Some(reply) =
+                    wait.command(&command, (!overwrite.is_empty()).then_some(&overwrite))?
+                {
+                    return emit(&reply);
+                }
+            }
+        }
+        let result = self.with_admin(owner, None, |send| {
             let preview = send(Admin::ImportEnv {
                 project: project.clone(),
                 contents: contents.clone(),
@@ -1359,6 +1470,9 @@ fn enroll_agent(ctx: &Ctx, enroll: Enroll) -> Result<()> {
         ..
     } = &owner
     {
+        if ctx.remote.remote {
+            return Err(Fail::usage("Request remote approval on an agent server"));
+        }
         return vaultos_cli::enroll_live(client, &request, &file);
     }
     let reply = ctx.execute(owner, None, || Ok(Admin::Enroll(request)))?;
@@ -1594,8 +1708,36 @@ fn sync(ctx: &Ctx, cmd: SyncCommand) -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    cli.remote.validate()?;
+    if cli.remote.remote
+        && (cli.password_stdin
+            || cli.stop_backend
+            || !matches!(
+                &cli.command,
+                Command::Add(_)
+                    | Command::Edit(_)
+                    | Command::Remove { .. }
+                    | Command::Import { dry_run: false, .. }
+                    | Command::Project(
+                        ProjectCommand::Create { .. }
+                            | ProjectCommand::Rename { .. }
+                            | ProjectCommand::Delete { .. }
+                    )
+                    | Command::Agents(
+                        AgentsCommand::Grant { .. }
+                            | AgentsCommand::Revoke { .. }
+                            | AgentsCommand::Enroll(_)
+                    )
+                    | Command::Approve { .. }
+                    | Command::Pending { command: Some(pending::Command::Approve(_)) }
+                    | Command::Connect(connect::Connect { dry_run: false, .. })
+            ))
+    {
+        return Err(Fail::usage("--remote requires a supported change and a running agent server. Omit --password-stdin and --stop-backend."));
+    }
     let data_dir = vaultos_core::paths::default_data_dir()?;
     let ctx = Ctx {
+        remote: cli.remote,
         data_dir,
         password_stdin: cli.password_stdin,
         secret_key_file: cli.secret_key_file,
@@ -1630,7 +1772,7 @@ fn run(cli: Cli) -> Result<()> {
             if matches!(owner, AdminOwner::Direct(_)) {
                 return Err(Fail::new("Jobs require a running VaultOS owner"));
             }
-            emit(&ctx.execute(owner, None, || Ok(Admin::Job(command.into())))?)
+            emit(&ctx.with_admin(owner, None, |send| send(Admin::Job(command.into())))?)
         }
         Command::Backup { directory } => ctx.backup(&directory),
         Command::RotatePassword => ctx.rotate_password(),
@@ -1773,6 +1915,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Agents(c) => agents(&ctx, c),
         Command::Connect(c) => connect::run(&ctx, c),
+        Command::Approvals(c) => ctx.approvals(c),
         Command::Requests => ctx.admin(Admin::AccessRequests),
         Command::Approve { ids, all } => connect::decide(&ctx, ids, all, true),
         Command::Deny { ids } => connect::decide(&ctx, ids, false, false),
@@ -2331,10 +2474,14 @@ impl Ctx {
 
 fn main() -> ExitCode {
     vaultos_core::hardening::harden_process();
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    let remote = cli.remote.remote;
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
-            if !f.message.is_empty() {
+            if remote {
+                remote::error(&f);
+            } else if !f.message.is_empty() {
                 eprintln!("vaultos: {}", f.message);
             }
             ExitCode::from(f.code)

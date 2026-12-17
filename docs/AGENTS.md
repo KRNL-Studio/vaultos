@@ -15,12 +15,14 @@ vaultos connect claude --project "Example App"
 vaultos connect codex --project "Example App" --project Staging
 ```
 
-1. Supply the master password at the hidden prompt and `--secret-key-file PATH` if required. Each `--project` names an existing project or its ID. Omit it to set up the client without requesting project access. `--name NAME` chooses a plain agent name in place of `claude` or `codex`.
+1. On a paired agent server, review the [remote connection](REMOTE-APPROVALS.md) on the owner device. For local authorization supply the master password at the hidden prompt and `--secret-key-file PATH` if required. Each `--project` names an existing project or its ID. Omit it to set up the client without requesting project access. `--name NAME` chooses a plain agent name in place of `claude` or `codex`.
 2. From **Projects** or **Settings → Agents**, open **Needs your review** and look under **Agent access requests**. Check each agent's projects, scopes, folders and permitted commands. Select one or several rows and choose **Approve** or **Deny**. When the desktop owns the vault, a new token stays inactive until you approve enrollment and the projects together in the desktop. Denying that enrollment revokes the unused credential.
 3. Restart the tool. Ask it to call `whoami` and `list_projects` via MCP. Its shell can run `"$VAULTOS_AGENT_CLI" whoami`. New agents have `read` and `inject`. No folder is included. For a persistent `.env`, grant a specific folder in **Settings → Agents** or use `vaultos agents grant NAME --roots /absolute/project`.
 
-With `vaultosd`, the background service or no running owner, your password
-authorizes enrollment. Projects still await a human decision. Start and unlock
+Remote review can authorize enrollment and the displayed project selection
+together. With local password authorization through `vaultosd`, the background
+service or an offline CLI, the password authorizes enrollment. Projects still
+await a human decision. Start and unlock
 an owner before using the client. Review requests with the human CLI.
 
 ```sh
@@ -30,11 +32,11 @@ vaultos approve --all       # alternatively, review the entire pending list
 vaultos deny ID1 ID2        # decline selected requests
 ```
 
-The CLI shows the selected requests before applying a decision. Review the
+For local approval the CLI shows the selected requests before applying a decision. Review the
 grants and confirm on the controlling terminal (`/dev/tty`). Press Enter to
 cancel. With `--password-stdin`, pass the exact request IDs. The CLI prints
 those requests to stderr and applies the decision without another prompt.
-`approve --all` requires interactive confirmation and rejects `--password-stdin`.
+Local `approve --all` requires interactive confirmation and rejects `--password-stdin`. A remote bulk approval displays each grant on the owner device.
 Approval adds projects to existing grants and leaves other permissions alone.
 Requests that arrive after review stay pending. A changed selection needs a
 fresh review. Granting a requested project with `--add-project` removes it
@@ -207,9 +209,10 @@ Choose **Allow** to approve, then confirm with Touch ID when available. If Vault
 requires Touch ID for human actions and it is unavailable, enroll in Settings →
 Agents with the master password. The request expires after two minutes. Dismiss
 an expired dialog before asking again. Denying it, letting it expire, or locking the vault during
-review prevents issuance. The headless service and standalone `vaultosd` cannot
-approve `vaultos-agent request-enroll`. The human can use `vaultos agents enroll`
-with the master password while either owner is unlocked.
+review prevents issuance. On a paired agent server, use
+`vaultos-agent --remote request-enroll NAME --projects PROJECT` to request
+[review by an owner device](REMOTE-APPROVALS.md). The human can still use
+`vaultos agents enroll` with the master password while the service is unlocked.
 
 Both commands save the token to `<data directory>/agents/NAME.token` with mode
 0600 and never print it. Use a plain agent name for the default path or pass an
@@ -221,7 +224,28 @@ New enrollments default to `read,inject` with no approved projects or folders.
 
 ### Just-in-time access
 
-An agent that needs more than it was enrolled with can ask instead of failing: `request_access` takes `{project, scopes, minutes?, reason}` (minutes 1 to 60, default 15), or `vaultos-agent request-access --project P --scope reveal --minutes 10 --reason "check the staging key"`. The app asks the human with Touch ID or a dialog that shows the agent, scopes, project, minutes and reason. A grant covers that project only, lives in the owner's memory and ends when it expires, when the vault locks, or when the human chooses End temporary access in Settings → Agents; `whoami` lists it under `grants`. A refused request returns 403, and the same agent must wait a minute before asking again (429). The background service and `vaultosd` cannot ask anyone and return 503. The project may be one that does not exist yet: the dialog says it will be created, and confirming creates it for this grant. A grant never lets an agent create other projects, and allowed run commands still come only from enrollment. Scope and project refusals say how to ask.
+An agent that needs more than it was enrolled with can ask instead of failing: `request_access` takes `{project, scopes, minutes?, reason}` (minutes 1 to 60, default 15), or `vaultos-agent request-access --project P --scope reveal --minutes 10 --reason "check the staging key"`. The app asks the human with Touch ID or a dialog that shows the agent, scopes, project, minutes and reason. A grant covers that project only, lives in the owner's memory and ends when it expires, when the vault locks, or when the human chooses End temporary access in Settings → Agents; `whoami` lists it under `grants`. A refused request returns 403, and the same agent must wait a minute before asking again (429). With no local review window, a paired agent server can send a remote request. If no review channel is available, the request returns 503. The project may be one that does not exist yet: the dialog says it will be created, and confirming creates it for this grant. A grant never lets an agent create other projects, and allowed run commands still come only from enrollment. Scope and project refusals say how to ask.
+
+### Remote agent requests
+
+The local desktop flow above uses the requested minutes. With
+[remote approval](REMOTE-APPROVALS.md), the owner chooses **Once**,
+**1 hour** or **Until revoked**. `whoami` shows temporary credits under
+`grants`, scoped grants under `projectAccess` and a limited credential's
+deadline under `credentialExpiresAt`. Keep the reason value-free.
+
+`request_access` may return `pending` with an `id`. Agent key writes can
+include an `approval` with its own ID. Use MCP `request_status` with
+`{"id":"REQUEST_ID"}` or `vaultos-agent request-status REQUEST_ID`.
+The finished result is available once, to the same credential. Agents can
+only list their own pending keys. For a bounded CLI wait use, for example,
+`vaultos-agent --remote --wait 60 request-access --project Demo --scope read --reason "Check key names"`.
+Respect a denial. It pauses requests from that agent for one minute.
+A pending result means the request is still live. Poll its ID instead of
+resubmitting. New attempts by the same caller for the same target replace
+the old review. Multiple writes to one project can share a review while
+keeping separate status IDs. The reviewer must be an owner on the device
+list for every affected project.
 
 ### All-access grants
 
@@ -261,7 +285,7 @@ Successful enrollment and other metadata commands return JSON without secret val
 
 ## Human CLI: `vaultos`
 
-`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. The CLI asks for the master password at a hidden prompt on each command (or reads it with `--password-stdin`). If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
+`vaultos` ships next to the bridge (`VaultOS.app/Contents/Helpers/vaultos` on macOS). You can manage projects, keys, agents and pending approvals while `vaultosd`, the desktop or the background service owns the vault. Unlock the owner first. On a paired agent server with automatic sync, eligible changes default to [remote approval](REMOTE-APPROVALS.md). Press Enter to use the usual hidden password prompt. Local authorization asks for the master password on each command or reads it with `--password-stdin`. If the vault has a Secret Key, use `--secret-key-file PATH`. Desktop enrollment uses [desktop approval](#request-enrollment-in-the-running-desktop).
 
 The running owner saves changes, so agents see new keys and grants on their next request. With no owner, the CLI claims the owner lock and opens the vault itself. `--stop-backend` explicitly stops a running owner before taking the lock. Commands that still need exclusive access include password rotation, Secret Key changes, `import-items`, human injection, one-time codes and approval relay configuration. Lock or close the desktop first for those commands.
 

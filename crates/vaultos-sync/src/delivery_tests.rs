@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "delivery_tests/approvals.rs"]
+mod approvals;
+
 struct Peer {
     store: Store,
     sync: Sync,
@@ -1728,6 +1731,7 @@ fn withheld_change_delivered_before_void_is_reported_truthfully_and_can_be_undon
         .pull_remote(&mut owner.store, false)
         .expect_err("must stop on withheld delivery");
     assert_eq!(pull_err.code, "CONTROL_DELIVERED", "{pull_err}");
+    assert!(owner.sync.approval_channel(&owner.store).is_err());
     owner.restart();
 
     // Retrying cancel reports truthful delivery and writes sync_trust audit.
@@ -1819,6 +1823,7 @@ fn withheld_change_delivered_before_void_is_reported_truthfully_and_can_be_undon
         .pull_remote(&mut owner.store, false)
         .expect_err("must stop on discarded delivery");
     assert_eq!(pull_err2.code, "CONTROL_DELIVERED", "{pull_err2}");
+    assert!(owner.sync.approval_channel(&owner.store).is_err());
     owner.restart();
 
     let reported2 = owner

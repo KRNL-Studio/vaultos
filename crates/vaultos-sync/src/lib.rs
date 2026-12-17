@@ -4,6 +4,7 @@
 //! Only the originating writer can authorize a new ciphertext. See `scope` for the
 //! membership rules, scope rotations and the explicit upgrade from repository formats 2 and 3.
 
+pub mod approvals;
 mod authority;
 mod conflicts;
 mod control;
@@ -577,6 +578,8 @@ impl Accepted {
 /// and each device's newest accepted counter.
 #[derive(Debug, Default)]
 struct Checked {
+    batches: BTreeMap<String, approvals::Batch>,
+    outbox: Vec<String>,
     authority: Option<Authority>,
     scopes: Scopes,
     frozen: BTreeMap<String, String>,
@@ -623,7 +626,7 @@ impl Checked {
         let pushed_at = now_iso();
         let mut frozen = self.frozen.clone();
         frozen.remove(&keys.machine_id);
-        let manifest = json!({
+        let mut manifest = json!({
             "syncVersion": MARKER_VERSION,
             "authority": self.authority.as_ref().map(Authority::head),
             "scopes": self.scopes,
@@ -636,6 +639,9 @@ impl Checked {
             "seen": seen,
             "files": files,
         });
+        if !self.outbox.is_empty() {
+            manifest["approvals"] = json!(self.outbox);
+        }
         json!({ "manifest": manifest, "signature": keys.sign(MANIFEST_CONTEXT, &manifest) })
     }
 }
@@ -850,6 +856,9 @@ impl Merge {
 /// What a pull would change, or changed.
 #[derive(Debug, Default)]
 pub struct Plan {
+    /// Only populated by a verified, applied pull at the fetched Git tip.
+    /// Neither the public plan nor status reports expose these messages.
+    pub approvals: Option<approvals::Inbox>,
     pub added: Vec<Payload>,
     pub updated: Vec<Payload>,
     pub deleted: Vec<String>,
@@ -1333,6 +1342,7 @@ impl Sync {
             }
         }
         let mut accepted: Vec<Accepted> = Vec::new();
+        let mut batches = BTreeMap::new();
         let mut present = BTreeSet::new();
         // Sync never reads a file under a name it does not write. If only this checkout has
         // one, this account made it and it is ignored. One that arrived in a commit came from
@@ -1410,6 +1420,14 @@ impl Sync {
                 if a.counter < seen.counter || (a.counter == seen.counter && seen.hash != a.hash) {
                     problem("ROLLBACK or manifest equivocation".into());
                     continue;
+                }
+            }
+            if authority
+                .as_ref()
+                .is_some_and(|h| a.authority.as_deref() == Some(h.head()))
+            {
+                if let Some(batch) = approvals::Batch::read(&m, &a) {
+                    batches.insert(a.id.clone(), batch);
                 }
             }
             accepted.push(a);
@@ -1654,6 +1672,10 @@ impl Sync {
             .collect();
         Ok(Checked {
             originals,
+            outbox: batches
+                .get(&keys.machine_id)
+                .map_or_else(Vec::new, |b| b.messages.clone()),
+            batches,
             authority,
             current_snapshot,
             problems,
@@ -1678,6 +1700,14 @@ impl Sync {
     /// Writes changes and deletions in this device's projects, carries opaque
     /// entries forward unchanged and signs the snapshot. Local only.
     pub fn push_local(&self, store: &Store) -> Result<Wrote> {
+        self.write_snapshot(store, None)
+    }
+
+    fn write_snapshot(
+        &self,
+        store: &Store,
+        messages: Option<&[approvals::Packet]>,
+    ) -> Result<Wrote> {
         let keys = self.keys(store)?;
         self.finish_transition(&keys)?;
         if self.read_index(&keys)?.transition.is_some() {
@@ -1707,6 +1737,7 @@ impl Sync {
             merge.checked,
             merge.local,
             &BTreeSet::new(),
+            messages,
         )
     }
 
@@ -1719,6 +1750,7 @@ impl Sync {
         mut checked: Checked,
         local: BTreeMap<String, SyncRecord>,
         leftover: &BTreeSet<String>,
+        messages: Option<&[approvals::Packet]>,
     ) -> Result<Wrote> {
         let recipients_hash = Some(file_digest(&self.dir("recipients.txt"))?);
         let previous = self.read_index(&keys)?.recipients_hash;
@@ -1734,6 +1766,9 @@ impl Sync {
         let mut idx = self.read_index(&keys)?;
         // A counter never goes back, even when the index was restored from an older backup
         // or lost: the manifest already in the repository says where this device got to.
+        if let Some(messages) = messages {
+            checked.outgoing(&keys, messages)?;
+        }
         let counter = checked.next_counter(&keys, &idx)?;
         let mut fresh = BTreeMap::new();
         let scopes = &checked.scopes;
@@ -2011,6 +2046,17 @@ impl Sync {
     /// Writes a push and commits it: sync's files by name, then this device's signed
     /// heartbeat. Local only; [`Sync::deliver`] sends it.
     pub fn stage_push(&self, store: &Store, message: Option<&str>) -> Result<Staged> {
+        self.stage_with_approvals(store, message, None)
+    }
+
+    /// Replacing this device's batch also removes finished requests. With
+    /// no change, push_local's idle-snapshot optimization still applies.
+    pub fn stage_with_approvals(
+        &self,
+        store: &Store,
+        message: Option<&str>,
+        messages: Option<&[approvals::Packet]>,
+    ) -> Result<Staged> {
         if let Some(staged) = self.prepare_control(store, message)? {
             return Ok(staged);
         }
@@ -2019,7 +2065,7 @@ impl Sync {
         if idx.has_unacknowledged_delivery() {
             return Err(control::unacknowledged_delivery_error(&idx));
         }
-        let wrote = self.push_local(store)?;
+        let wrote = self.write_snapshot(store, messages)?;
         self.commit_push(store, message, wrote)
     }
 
@@ -2366,7 +2412,7 @@ impl Sync {
 
     /// Fetches remote tracking refs without changing `HEAD` or the working tree.
     pub fn fetch_refs(&self) -> Result<()> {
-        Self::remote_result(self.git.fetch()).map(|_| ())
+        Self::remote_result(self.git.fetch_branch()).map(|_| ())
     }
 
     /// Fast-forwards or rebases onto the already-fetched remote tracking branch.
@@ -2416,6 +2462,11 @@ impl Sync {
             merge.require_resolved()?;
             None
         };
+        // Only deliver approvals after a verified pull at the advertised tip.
+        // Status, preview, push preflights and ahead checkouts carry no inbox.
+        if self.git.head().is_some_and(|head| Some(head) == self.git.remote_head()) {
+            merge.plan.approvals = Some(merge.checked.inbox(&merge.keys));
+        }
         self.apply_merge(store, merge, reviewed)
     }
 

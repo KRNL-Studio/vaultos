@@ -461,7 +461,8 @@ async function human(name, ...args) {
     } catch (e) {
         const msg = cleanError(e);
         if (!msg.startsWith("NEED_PASSWORD")) throw e;
-        if (!await askPassword(msg.replace(/^NEED_PASSWORD: /, ""))) throw new Error("Not confirmed, so nothing was done.");
+        const why = msg.replace(/^NEED_PASSWORD: /, "");
+        if (!await askPassword(why)) throw new Error("Not confirmed, so nothing was done.");
         return window.vault[name](...args);
     }
 }
@@ -531,6 +532,10 @@ async function renderProjects() {
     }
     scroll.appendChild(tools);
     scroll.appendChild(el(`<div class="section"><h1 class="label">Projects</h1><span class="label">${projects.length}</span></div>`));
+    const remote = el('<div class="remote-approvals"></div>');
+    scroll.appendChild(remote);
+    await refreshRemoteApprovals(false, remote);
+    if (revision !== renderVersion) return;
     const addToggle = el(`<button class="addtoggle"><span class="plus">+</span> New project</button>`);
     const addForm = el(`<div class="addrow" style="display:none"></div>`);
     const nameInput = el(`<input type="text" placeholder="Project name" />`);
@@ -1445,6 +1450,7 @@ async function renderSettings() {
     scroll.appendChild(shortcutNote);
     const atLogin = desktopBox(mac ? "Open at login, locked in the menu bar" : "Open at login, locked in the tray", dp.launchAtLogin, !dp.loginItemSupported);
     const notifyApprovals = desktopBox("Notify me when an agent requests access or adds a key", dp.notifyApprovals);
+    const notifyRemote = desktopBox("Show remote approval requests from paired servers", dp.notifyRemoteApprovals);
     const notifyExpiry = desktopBox("Notify me about keys that expire within 7 days", dp.notifyExpiry);
     scroll.appendChild(el(`<p class="note">Notifications never include key names, because they can appear on the lock screen.</p>`));
     scroll = panel(page, "Updates", {
@@ -1553,6 +1559,7 @@ git config --global commit.gpgsign true`;
                 shortcut: shortcut,
                 launchAtLogin: atLogin.checked,
                 notifyApprovals: notifyApprovals.checked,
+                notifyRemoteApprovals: notifyRemote.checked,
                 notifyExpiry: notifyExpiry.checked,
                 sshAgent: sshAgent.checked,
                 checkUpdates: checkUpdates.checked
@@ -1752,6 +1759,10 @@ async function renderAgents() {
     const actions = el('<div class="actionrow"></div>');
     actions.appendChild(reviewLink());
     scroll.appendChild(actions);
+    const remote = el('<div class="remote-approvals"></div>');
+    scroll.appendChild(remote);
+    await refreshRemoteApprovals(false, remote);
+    if (revision !== renderVersion) return;
     const list = await window.vault.agents();
     if (revision !== renderVersion) return;
     const allScopes = await window.vault.allScopes();
@@ -1763,11 +1774,12 @@ async function renderAgents() {
         const card = el(`<div class="secret card">\n      <div class="head"><span class="key">${esc(a.name)}</span><span class="pname">${a.revoked ? "revoked" : "active"}</span></div>\n      <div class="badges">${a.scopes.map(x => `<span class="badge ${x === "reveal" ? "exp-amber" : "perm"}">${esc(x)}</span>`).join("")}${a.allProjects ? `<span class="badge allaccess">all projects</span>` : ""}${a.anyRoot ? `<span class="badge allaccess">any folder</span>` : ""}</div>\n      ${(a.runCommands || []).length ? `<div class="note">Runs with secrets: ${a.runCommands.map(c => `<span class="mono">${esc(c)}</span>`).join(", ")}</div>` : ""}<div class="note"><span class="mono">${esc(a.ref)}</span> · enrolled ${esc((a.enrolledAt || "").slice(0, 10))}${a.lastSeenAt ? ` · last seen ${esc(a.lastSeenAt.slice(0, 16).replace("T", " "))}` : " · never used"}</div>\n      <div class="val" data-tok style="display:none"></div>\n      <div class="actions"></div></div>`);
         const actions = card.querySelector(".actions");
         const tok = card.querySelector("[data-tok]");
+        scopedAccess(card, a, actions);
         // Temporary access the human confirmed when the agent asked: in memory only.
         const mine = grants.filter(g => g.agentId === a.id);
         if (mine.length) {
             const temp = el(`<div class="note"></div>`);
-            temp.textContent = "Temporary access: " + mine.map(g => `${g.scopes.join(", ")} on ${g.project} until ${new Date(g.expiresAt).toLocaleTimeString([], {
+            temp.textContent = "Temporary access: " + mine.map(g => `${g.once ? "Once · " : ""}${g.scopes.join(", ")} on ${g.project} until ${new Date(g.expiresAt).toLocaleTimeString([], {
                 hour: "2-digit",
                 minute: "2-digit"
             })}`).join("; ");
@@ -2420,6 +2432,8 @@ window.vault.onUnlocked(() => {
 });
 
 window.vault.onCommand(() => runCommand());
+window.vault.onRemoteReview(id => refreshRemoteApprovals(id));
+window.vault.onRemoteUpdate(() => refreshRemoteApprovals(false));
 
 document.addEventListener("keydown", e => {
     const mod = document.documentElement.dataset.platform === "mac" ? e.metaKey : e.ctrlKey;

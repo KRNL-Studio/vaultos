@@ -78,7 +78,7 @@ up after logout. Host policy may require administrator approval. Neither option
 remembers a password.
 
 Once the service is unlocked, the human can add a test key and connect Codex
-or Claude Code. Each command asks for the master password and any required
+or Claude Code. Before pairing, supply the master password and any required
 Secret Key. The prompts hide the password and test value. Run `connect`
 under the account that runs the coding tool.
 
@@ -198,6 +198,18 @@ leave polling in place. An unauthenticated hint only prompts a rate-limited
 fetch and verified pull. See [automatic sync](SYNC.md#automatic-sync) for
 the timing, metadata and opt-out. Agent servers cannot approve peers, change
 roles or alter any project list. Grant local agents access separately.
+
+## Review server changes on a Mac
+
+With automatic sync running on both sides, use `vaultos add PROJECT KEY` or
+another supported change in a server terminal. Review the request on the
+owner desktop with Touch ID or the master password. Press Enter on the
+server to cancel the wait and use local password authorization instead.
+`vaultos approvals list` shows waiting requests on an unlocked owner device.
+
+For unattended calls, use `--remote` and a bounded `--wait SECONDS`.
+[Remote approvals](REMOTE-APPROVALS.md) covers eligible commands, agent
+access choices, exit codes and recovery after sleep or a missed decision.
 
 ## Lock, rotate or remove
 

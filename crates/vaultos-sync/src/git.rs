@@ -534,10 +534,23 @@ impl GitRepo {
     }
 
     pub fn fetch(&self) -> Remote {
+        self.fetch_refs(None)
+    }
+
+    /// Require the server to advertise the branch. A wildcard fetch can
+    /// otherwise leave a stale tracking ref that looks like a fresh decision.
+    pub(super) fn fetch_branch(&self) -> Remote {
+        self.fetch_refs(self.branch().as_deref())
+    }
+
+    fn fetch_refs(&self, branch: Option<&str>) -> Remote {
         let Some(remote) = self.remote_name() else {
             return Remote::fail("NO_REMOTE", "no git remote configured");
         };
-        let r = self.net(&["fetch", "--quiet", &remote], &remote);
+        let tracking = branch.map(|b| format!("+refs/heads/{b}:refs/remotes/{remote}/{b}"));
+        let mut args = vec!["fetch", "--quiet", &remote];
+        args.extend(tracking.as_deref());
+        let r = self.net(&args, &remote);
         if !r.ok {
             return Remote::fail("REMOTE_UNREACHABLE", r.error);
         }
@@ -1067,7 +1080,7 @@ impl GitRepo {
     /// Brings the checkout up to the remote: fast-forward, or rebase this device's own
     /// commits on top.
     pub fn pull_ff(&self) -> Remote {
-        let f = self.fetch();
+        let f = self.fetch_branch();
         if !f.ok {
             return f;
         }

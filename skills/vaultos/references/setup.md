@@ -129,8 +129,9 @@ every command that opens the vault needs `--secret-key-file PATH`, and
 `vaultos secret-key kit FILE` writes its Emergency Kit, a printable PDF with the
 key, to a new 0600 file. The human can manage projects, keys, agents (including
 enrollment and grants) and pending approvals through an unlocked `vaultosd`.
-Each command requires the master password and any Secret Key. With no owner,
-the CLI opens the vault itself. Password rotation still needs exclusive access.
+A paired agent server with automatic sync asks an owner desktop to review
+eligible changes. Press Enter for the master password and any required
+Secret Key instead. With no owner, the CLI opens the vault itself. Password rotation still needs exclusive access.
 For a manually started daemon, use `--stop-backend` for that operation, then
 `vaultos start` and `vaultos unlock` again. No agent client starts the daemon.
 A manual `vaultos start` logs to `vaultosd.log` in the data directory.
@@ -155,8 +156,9 @@ secrets there. See the [server guide](../../../docs/LINUX-SERVER.md).
 
 Have the human unlock VaultOS and create a project. Use the `vaultos` binary
 next to `vaultos-mcp` and `vaultos-agent`. The human runs one command under
-the account that runs the coding tool, entering the master password locally.
-Choose the line for that tool. Supply `--secret-key-file PATH` if required.
+the account that runs the coding tool. Choose the line for that tool. On a
+paired agent server, the human may approve on their Mac. For local password
+authorization supply `--secret-key-file PATH` if required.
 
 ```sh
 vaultos connect claude --project "Example App"
@@ -177,8 +179,9 @@ vaultos connect codex --project "Example App" --project Staging
 - From **Projects** or **Settings → Agents**, the human opens **Needs your
   review**. Under **Agent access requests** they select the intended rows and approve
   enrollment and projects together. A new desktop token stays inactive until
-  approval. With an unlocked headless owner or offline CLI, the password
-  authorizes enrollment. The human reviews `vaultos requests` and uses
+  approval. Remote approval can grant enrollment and the displayed projects
+  in one decision. With local password authorization on a server or offline,
+  the password authorizes enrollment. The human reviews `vaultos requests` and uses
   `vaultos approve ID1 ID2` or `vaultos approve --all`. `vaultos deny ID`
   declines a request. Review the displayed requests and confirm on `/dev/tty`.
   With `--password-stdin`, the CLI requires explicit IDs and prints the
@@ -229,6 +232,11 @@ for the dry-run digest and noninteractive options.
    CLI saves it directly to `<data dir>/agents/NAME.token` (0600) or an
    absolute `--token-file PATH`. Configure the client for that file and
    skip the manual token save in step 2.
+
+   On a paired agent server, use `vaultos-agent --remote --wait 300 request-enroll NAME --scopes read,inject --projects "Example App"` for
+   [remote review](operations.md#remote-requests). Leave the CLI running to
+   receive the private credential. A timeout cancels enrollment. Do not
+   display the token or enter a password on the human's behalf.
 
    To update existing access the human can run `vaultos agents grant NAME
    --add-project "Example App"` or `--remove-project "Example App"`. Repeat

@@ -36,7 +36,7 @@ fn shown(values: &[String]) -> String {
     }
 }
 
-fn caller(who: &Peer) -> String {
+pub(crate) fn caller(who: &Peer) -> String {
     if let Some(exe) = &who.exe {
         return format!("{:?}", exe.to_string_lossy());
     }
@@ -216,4 +216,27 @@ pub(crate) async fn request(shared: Arc<Shared>, body: Vec<u8>, pid: Option<i32>
         shared.autosync.poke();
     }
     reply
+}
+
+#[cfg(test)]
+mod caller_tests {
+    use super::*;
+
+    #[test]
+    fn distinguish_a_lookalike_path_from_an_unverified_process_name() {
+        let peer = Peer {
+            pid: None,
+            exe: Some("/synthetic/untrusted/vaultos".into()),
+        };
+        assert_eq!(caller(&peer), "\"/synthetic/untrusted/vaultos\"");
+        assert_eq!(caller(&Peer::default()), "Executable unavailable");
+        #[cfg(target_os = "linux")]
+        {
+            let hardened = Peer {
+                pid: Some(std::process::id().try_into().expect("pid")),
+                exe: None,
+            };
+            assert!(caller(&hardened).starts_with("Executable unavailable (process name "));
+        }
+    }
 }

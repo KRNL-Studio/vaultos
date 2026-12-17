@@ -13,6 +13,7 @@ use crate::browser;
 use crate::enrollment::{self, Review};
 use crate::human;
 use crate::jobs::{self, Jobs, Viewer};
+use crate::remote::{self, Remote};
 use crate::ssh_agent::{self, SshAgent};
 use crate::unlock::{self, Source};
 use bytes::Bytes;
@@ -94,6 +95,7 @@ pub(crate) struct Shared {
     pub(crate) confirming: AtomicBool,
     pub(crate) ssh: SshAgent,
     pub(crate) access: Access,
+    pub(crate) remote: Remote,
     pub(crate) enrollment_review: Mutex<Option<(Review, Duration)>>,
     pub(crate) runtime: tokio::runtime::Handle,
     runs: Arc<AtomicUsize>,
@@ -118,8 +120,14 @@ impl Shared {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&mut Store) -> R) -> R {
         let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let before = store.change_count();
+        let locks = store.lock_count();
         let r = f(&mut store);
         self.unlocked.store(store.is_unlocked(), Ordering::SeqCst);
+        if store.lock_count() != locks
+            || (before != store.change_count() && !crate::autosync::settings(&store).0)
+        {
+            self.remote.clear();
+        }
         if before != store.change_count() {
             self.jobs.permissions_changed(&mut store, &self.access);
         }
@@ -232,7 +240,7 @@ impl Handle {
     }
 
     /// How the app asks the human about an agent's request for just-in-time access (see
-    /// [`crate::access`]). Without one, such requests are refused.
+    /// [`crate::access`]). A paired server without a local reviewer can ask an owner.
     pub fn set_access_confirm(&self, confirm: Option<Confirm>) {
         self.0.access.set_confirm(confirm);
     }
@@ -255,6 +263,39 @@ impl Handle {
             .browser_confirm
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = confirm;
+    }
+
+    /// Opaque IDs solely for the local tray and notification watcher.
+    pub fn remote_ids(&self) -> Vec<String> {
+        self.0.remote.review_ids()
+    }
+
+    /// For a human-unlocked main window only. Deciding additionally
+    /// requires the desktop's fresh Touch ID or password gate.
+    pub fn remote_approvals(&self) -> Result<Value, String> {
+        self.remote_owner(None)
+    }
+
+    pub fn decide_remote(
+        &self,
+        id: &str,
+        choice: vaultos_sync::approvals::Choice,
+    ) -> Result<Value, String> {
+        self.remote_owner(Some((id, choice)))
+    }
+
+    fn remote_owner(
+        &self,
+        decision: Option<(&str, vaultos_sync::approvals::Choice)>,
+    ) -> Result<Value, String> {
+        self.0
+            .with_store(|s| remote::owner(&self.0, s, decision))
+            .map_err(|r| {
+                r.body["error"]
+                    .as_str()
+                    .unwrap_or("Cannot review this request")
+                    .to_owned()
+            })
     }
 
     /// The just-in-time grants in force.
@@ -335,6 +376,7 @@ async fn serve(
         confirming: AtomicBool::new(false),
         ssh: SshAgent::default(),
         access: Access::default(),
+        remote: Remote::default(),
         enrollment_review: Mutex::new(None),
         runtime: tokio::runtime::Handle::current(),
         runs: Arc::new(AtomicUsize::new(0)),
@@ -474,6 +516,10 @@ impl AsRef<[u8]> for Wiped {
 
 /// The reply as JSON, in a buffer sized up front so growing it leaves no copies behind.
 fn encode(v: &impl serde::Serialize) -> Zeroizing<Vec<u8>> {
+    try_encode(v).unwrap_or_default()
+}
+
+pub(crate) fn try_encode(v: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -485,10 +531,10 @@ fn encode(v: &impl serde::Serialize) -> Zeroizing<Vec<u8>> {
         }
     }
     let mut n = Count(0);
-    let _ = serde_json::to_writer(&mut n, v);
+    serde_json::to_writer(&mut n, v)?;
     let mut out = Zeroizing::new(Vec::with_capacity(n.0));
-    let _ = serde_json::to_writer(&mut *out, v);
-    out
+    serde_json::to_writer(&mut *out, v)?;
+    Ok(out)
 }
 
 async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i32>) -> Reply {
@@ -515,6 +561,31 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
     if !authorized {
         return Reply::error(401, "Unauthorized");
     }
+    if target.starts_with("/remote/") {
+        let token = header(&req, "x-vault-agent-token");
+        if req.headers().contains_key("x-vault-agent-token")
+            && (target != "/remote/status" || token.is_none())
+        {
+            return Reply::error(403, "Agents cannot administer remote approvals");
+        }
+        let limit = if target == "/remote/request" {
+            remote::MAX_BODY
+        } else {
+            4096
+        };
+        if method != "POST" {
+            return Reply::error(405, "Method not allowed");
+        }
+        let body = match read_body(req, limit).await {
+            Ok(b) => Zeroizing::new(b),
+            Err(r) => return r,
+        };
+        return tokio::task::spawn_blocking(move || {
+            remote::route(&shared, &target, &body, token.as_deref(), pid)
+        })
+        .await
+        .unwrap_or_else(|_| Reply::error(500, "Internal error"));
+    }
     if target == "/human/admin" {
         // Reject even an empty or non-text agent header before parsing credentials.
         if req.headers().contains_key("x-vault-agent-token") {
@@ -534,7 +605,7 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             }
             _ => return Reply::error(405, "Method not allowed"),
         };
-        return tokio::task::spawn_blocking(move || human_admin(&shared, request))
+        return tokio::task::spawn_blocking(move || human_admin(&shared, request, pid))
             .await
             .unwrap_or_else(|_| Reply::error(500, "Internal error"));
     }
@@ -643,7 +714,9 @@ async fn route(shared: Arc<Shared>, req: hyper::Request<Incoming>, pid: Option<i
             }
             request.grants = s.access.live(store.lock_count());
             let Some(reply) = api::owner(store, &request) else {
-                return api::handle(store, &request);
+                return api::handle_with(store, &request, |store, agent, reply| {
+                    remote::added(&s, store, agent, &request, reply, pid);
+                });
             };
             if s.auto_unlock && reply.status == 200
                 && unlock::manual_lock(&s.data_dir, !store.is_unlocked()).is_err()
@@ -746,15 +819,20 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         project,
         held_for_approval,
         too_short,
+        grant,
         ..
     } = plan;
+    let grant = Arc::new(grant);
+    let permission = grant.clone();
     let abandoned = Arc::new(AtomicBool::new(false));
     let _abandon = Abandon(abandoned.clone());
     let s = shared.clone();
     let out = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         vaultos_client::run::capture_until(&program, timeout, MAX_RUN_OUTPUT, &|| {
-            abandoned.load(Ordering::SeqCst) || !s.unlocked.load(Ordering::SeqCst)
+            abandoned.load(Ordering::SeqCst)
+                || !s.unlocked.load(Ordering::SeqCst)
+                || permission.expired()
         })
     })
     .await;
@@ -771,6 +849,12 @@ async fn run_command(shared: Arc<Shared>, mut request: Request) -> Reply {
         return Reply::error(
             423,
             "VaultOS locked while the command ran; its output is withheld",
+        );
+    }
+    if grant.expired() {
+        return Reply::error(
+            403,
+            "Run permission ended. The command's output is withheld.",
         );
     }
     match out {
@@ -822,7 +906,11 @@ impl Drop for Confirming<'_> {
 
 /// GET supplies prompt requirements only. POST always verifies fresh credentials
 /// and executes under the same store lock, even if the caller skipped GET.
-fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -> Reply {
+fn human_admin(
+    shared: &Shared,
+    request: Option<vaultos_core::admin::Request>,
+    pid: Option<i32>,
+) -> Reply {
     use vaultos_core::admin::Admin;
     shared
         .with_store(|store| {
@@ -853,6 +941,15 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Err(Reply::from_error(&e));
             }
             let command = request.command;
+            if matches!(command, Admin::RemoteApprovals) {
+                return remote::owner(shared, store, None).map(Reply::ok);
+            }
+            if let Admin::DecideRemote { id, choice } = command {
+                let choice = serde_json::from_value(Value::String(choice))
+                    .map_err(|_| Reply::error(400, "Invalid approval choice"))?;
+                return remote::owner(shared, store, Some((&id, choice))).map(Reply::ok);
+            }
+            let connect = matches!(command, Admin::Connect { dry_run: false, .. });
             if let Admin::Job(query) = command {
                 let result = shared
                     .jobs
@@ -861,14 +958,15 @@ fn human_admin(shared: &Shared, request: Option<vaultos_core::admin::Request>) -
                 return Ok(Reply::ok(result));
             }
             let changes = command.changes_store();
-            let end_access = matches!(command, Admin::Enroll(_) | Admin::Revoke { .. });
+            let revocations = access::Revocations::for_command(&command, store)?;
             let result = command
                 .execute_for_owner(store, desktop)
                 .map_err(|e| Reply::from_error(&e))?;
-            if end_access {
-                if let Some(id) = result["id"].as_str() {
-                    shared.access.end(id, None);
-                }
+            if connect {
+                remote::connected(shared, store, &result, pid);
+            }
+            if let Some(id) = result["id"].as_str() {
+                revocations.apply(&shared.access, id);
             }
             shared.touch();
             if changes {
@@ -961,6 +1059,7 @@ async fn guard_loop(shared: Arc<Shared>, idle_lock: Option<Duration>) {
         if !shared.unlocked.load(Ordering::SeqCst) {
             continue;
         }
+        shared.remote.prune(&shared);
         let idle = idle_lock.is_some_and(|limit| shared.idle_for() >= limit);
         let s = shared.clone();
         let changed = tokio::task::spawn_blocking(move || {

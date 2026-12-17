@@ -396,6 +396,11 @@ fn a_verified_push_prompts_only_a_pull_and_a_missed_signal_falls_back_to_polling
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let error = receiver
+        .owner
+        .owner("POST", "/remote/available", None)
+        .expect_err("cannot request while halted");
+    assert_eq!(error.status, Some(503));
     assert_eq!(sa.git.head(), sb.git.head(), "no push after rejection");
     drop(receiver);
     let mut verified = Store::new(server.join("data")).expect("synthetic store");
@@ -642,3 +647,6 @@ fn autosync_keeps_a_discarded_removal_visible_across_successful_rounds() {
         .any(|e| e.action == "sync_discard" && e.detail.contains(&peer_id)));
     assert!(!entries.iter().any(|e| e.action == "sync_untrust"));
 }
+
+#[path = "sync_nudge/remote.rs"]
+mod remote;

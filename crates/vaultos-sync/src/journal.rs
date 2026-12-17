@@ -144,7 +144,7 @@ impl Sync {
                     .into_iter()
                     .map(|r| (format!("{}:{}", r.project_id, r.record.id), r))
                     .collect();
-                self.write_push(store, keys, checked, local, &legacy)?;
+                self.write_push(store, keys, checked, local, &legacy, None)?;
                 return Ok(());
             }
         }
