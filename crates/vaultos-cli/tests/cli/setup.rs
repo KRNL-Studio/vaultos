@@ -82,6 +82,12 @@ case "${0##*/} $1" in
     action encrypt
     [ "$*" = 'encrypt --user --name=vaultos-password - -' ] || exit 1
     [ "$(/bin/cat)" = 'synthetic-cli-password' ] || exit 1
+    if [ -e competing-credential ]; then
+        (umask 077; echo 'created during encryption' > .config/vaultos-headless/vaultos-password.cred)
+    fi
+    if [ -e competing-drop-in ]; then
+        echo '# another manager' > .config/systemd/user/vaultosd.service.d/50-vaultos-auto-unlock.conf
+    fi
     echo 'synthetic encrypted bytes' ;;
 *) : > unexpected; exit 1 ;;
 esac
@@ -676,4 +682,47 @@ fn noninteractive_setup_rejects_missing_choices_extra_input_and_different_units(
     assert_eq!(fs::read_to_string(&unit).unwrap(), other);
     assert!(!s.env.data.exists());
     assert!(s.actions().is_empty());
+}
+
+#[test]
+fn setup_never_replaces_files_created_while_encryption_was_running() {
+    for (marker, file, other, text) in [
+        (
+            "competing-credential",
+            CREDENTIAL,
+            DROP_IN,
+            "created during encryption",
+        ),
+        (
+            "competing-drop-in",
+            DROP_IN,
+            CREDENTIAL,
+            "# another manager",
+        ),
+    ] {
+        let s = Server::new(Env::with_vault());
+        s.mark(marker);
+        let out = s.run(&["--no-sync", "--auto-unlock"]);
+        assert_ne!(out.code, 0);
+        assert!(out.stderr.contains("changed during encryption"));
+        assert!(fs::read_to_string(s.path(file)).unwrap().trim() == text);
+        assert!(!s.path(other).exists());
+        assert_eq!(s.actions(), "encrypt\n");
+    }
+}
+
+#[test]
+fn an_existing_owner_or_missing_pairing_choices_fail_before_installing_a_credential() {
+    let s = Server::new(Env::with_vault());
+    let missing = s.run(&["--auto-unlock"]);
+    assert_ne!(missing.code, 0);
+    assert!(missing.stderr.contains("--repo"));
+    assert!(!s.path(CREDENTIAL).exists());
+    group(&s.env);
+    let owner = s.run(&["--auto-unlock"]);
+    assert_ne!(owner.code, 0);
+    assert!(owner.stderr.contains("already a sync owner"));
+    assert!(!s.path(CREDENTIAL).exists());
+    assert!(s.actions().is_empty());
+    assert_eq!(human(&s.env, &["sync", "identity"])["role"], "owner");
 }

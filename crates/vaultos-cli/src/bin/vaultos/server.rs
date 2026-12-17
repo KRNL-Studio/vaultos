@@ -275,12 +275,29 @@ impl Config {
     ) -> Result<()> {
         fs_safe::private_dir(&self.overrides)?;
         let file = self.secrets.join(method.file());
-        method.stage(&file, password, signals)?.commit()?;
-        if let Err(e) = fs_safe::atomic_write(
-            &self.overrides.join(DROP_IN),
-            method.drop_in(start).as_bytes(),
-        ) {
-            remove(&file)?;
+        let drop_in = self.overrides.join(DROP_IN);
+        let snapshot = || -> Result<_> {
+            Ok((
+                fs_safe::file_id(&self.unit)?,
+                fs_safe::file_id(&file)?,
+                fs_safe::file_id(&drop_in)?,
+            ))
+        };
+        let before = snapshot()?;
+        let credential = method.stage(&file, password, signals)?;
+        let config = fs_safe::StagedWrite::new(&drop_in, method.drop_in(start).as_bytes())?;
+        // Encryption may take time. An editor outside configure.lock can
+        // create or change either target while the helper is running.
+        if snapshot()? != before {
+            return Err(Fail::new("The user unit or credential configuration changed during encryption. Review it and retry."));
+        }
+        credential.commit()?;
+        if let Err(e) = config.commit() {
+            // A failed directory flush leaves the new drop-in in place.
+            // Never remove a credential it might now reference.
+            if before.1.is_none() && !matches!(e, vaultos_core::Error::Unconfirmed(_)) {
+                remove(&file)?;
+            }
             return Err(e.into());
         }
         Ok(())

@@ -372,14 +372,9 @@ impl Setup {
         credentials: &Credentials,
         reviewed: Option<bool>,
     ) -> Result<bool> {
-        if self.install_credential {
-            self.install(credentials)?;
-        }
-        if self.options.pairing.no_sync {
-            return Ok(false);
-        }
         let interactive = self.options.interactive();
         let needed = match reviewed {
+            _ if self.options.pairing.no_sync => false,
             Some(needed) => needed,
             None => self.options.pairing.needed(
                 &self.sync,
@@ -387,6 +382,9 @@ impl Setup {
                 interactive,
             )?,
         };
+        if self.install_credential {
+            self.install(credentials)?;
+        }
         if needed {
             return self.options.pairing.finish(&self.sync, store, interactive);
         }
@@ -420,6 +418,7 @@ impl Setup {
         let mut reviewed = None;
         let restart = self.service.active;
         if restart {
+            let mut original = None;
             if !self.new {
                 let (session, mut auth) = credentials.authorize(ctx, &self.service)?;
                 let needed = if self.options.pairing.no_sync {
@@ -437,6 +436,7 @@ impl Setup {
                     return Ok((session, auth, false));
                 }
                 reviewed = Some(needed);
+                original = Some(auth);
             }
             eprintln!(
                 "Finishing setup needs exclusive access. Stopping vaultosd ends supervised jobs."
@@ -452,6 +452,9 @@ impl Setup {
             let current = Service::read(&self.config)?;
             if current.pid != self.service.pid {
                 return Err(Fail::new("The running service changed. Retry setup."));
+            }
+            if let Some(auth) = original {
+                auth.check(Duration::from_secs(3))?;
             }
             systemctl("stop")?;
             self.service.active = false;
