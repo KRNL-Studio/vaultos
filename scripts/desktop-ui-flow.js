@@ -95,6 +95,16 @@
         await until(() => card("DEMO_API_KEY")?.querySelector(".badge")?.textContent === "Override", "saved override");
         await action("DEMO_API_KEY", "Reveal");
         await text("Value: " + override);
+        // Simulate changes arriving while the project screen is already open.
+        await action("DEMO_API_KEY", "Hide");
+        await window.vault.deleteSecret("Example App", "DEMO_API_KEY", { environment: "dev" });
+        await action("DEMO_API_KEY", "Reveal");
+        await until(() => card("DEMO_API_KEY").querySelector("[data-value-source]").textContent === "Fallback to normal", "actual fallback");
+        await action("DEMO_API_KEY", "Hide");
+        await window.vault.setSecret("Example App", { key: "DEMO_API_KEY", value: override }, { environment: "dev" });
+        await action("DEMO_API_KEY", "Reveal");
+        await text("Value: " + override);
+        assert(card("DEMO_API_KEY").querySelector("[data-value-source]").textContent === "Override", "actual override");
         await create("prod");
         assert(!document.body.innerText.includes(override), "switch hides the previously revealed value");
         await text("Missing override");

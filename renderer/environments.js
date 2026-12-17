@@ -147,7 +147,10 @@ const projectValues = (() => {
                 key.scope = "row";
                 if (item.linked) key.append(element("span", "badge", "Linked"));
                 row.append(key);
-                for (const source of [ item.left, item.right ]) row.append(element("td", "", sourceNames[source]));
+                for (const [ side, source ] of [ [ result.left, item.left ], [ result.right, item.right ] ]) {
+                    const label = side === "normal" && source === "missing" ? "No normal value" : sourceNames[source];
+                    row.append(element("td", "", label));
+                }
                 if (item.differs == null) missing++;
                 else if (item.differs) changed++;
                 row.append(element("td", "", item.differs == null ? "Missing" : item.differs ? "Different" : "Same"));
@@ -319,11 +322,29 @@ const projectValues = (() => {
         }
     }
 
+    function sourceClass(source) {
+        return "badge " + (source === "override" ? "" : source === "fallback" ? "exp-amber" : "exp-red");
+    }
+
+    // A sync can finish between listing a key and using it. Report what the
+    // owner actually returned, never the earlier guess from the card.
+    function report(card, origin, action) {
+        const badge = card.querySelector("[data-value-source]");
+        if (badge && origin.environment) {
+            badge.className = sourceClass(origin.source);
+            badge.textContent = sourceNames[origin.source];
+        }
+        const details = [ origin.environment, origin.linked && "Linked",
+            origin.environment && sourceNames[origin.source] ].filter(Boolean);
+        if (details.length || action === "Copied") {
+            announce([ action + " " + origin.key, ...details ].join(" · "));
+        }
+    }
+
     function badges(s) {
         const result = s.linked ? [ '<span class="badge perm">Linked</span>' ] : [];
         if (s.source && s.source !== "normal") {
-            const level = s.source === "override" ? "" : s.source === "fallback" ? "exp-amber" : "exp-red";
-            result.push(`<span class="badge ${level}">${sourceNames[s.source]}</span>`);
+            result.push(`<span class="${sourceClass(s.source)}" data-value-source>${sourceNames[s.source]}</span>`);
         }
         return result;
     }
@@ -391,5 +412,5 @@ const projectValues = (() => {
         }));
     }
 
-    return { toolbar, focus, badges, actions, override, reviewDelete, remove, agentAccess };
+    return { toolbar, focus, badges, report, actions, override, reviewDelete, remove, agentAccess };
 })();

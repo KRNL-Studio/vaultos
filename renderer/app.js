@@ -910,6 +910,7 @@ async function renderProject() {
             }
             const r = await human("reveal", project, s.key, lookup);
             if (revision !== renderVersion) return;
+            projectValues.report(card, r.origin, "Revealed");
             const lines = [ (s.provider === "password" ? "Password: " : "Value: ") + (r.value || "(empty)") ];
             if (r.password) lines.push("Account pw: " + r.password);
             valEl.textContent = lines.join("\n");
@@ -920,9 +921,9 @@ async function renderProject() {
         };
         const copyBtn = el(`<button class="iconbtn">Copy</button>`);
         copyBtn.onclick = async () => {
-            await human("copy", project, s.key, lookup);
+            const r = await human("copy", project, s.key, lookup);
             if (revision !== renderVersion) return;
-            announce(`Copied ${s.key}`);
+            projectValues.report(card, r.origin, "Copied");
             copyBtn.textContent = "Copied";
             copyBtn.classList.add("copied");
             setTimeout(() => {
