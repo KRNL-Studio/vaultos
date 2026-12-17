@@ -104,6 +104,12 @@ impl Watch {
             return Ok(());
         }
         self.poll()?;
+        if values
+            .iter()
+            .any(|v| !v.is_empty() && !vaultos_core::mask::maskable(v))
+        {
+            eprintln!("vaultos: short whitespace-only values cannot be masked in reload output");
+        }
         let next = Cell::new(Instant::now() + POLL);
         let failure = RefCell::new(None);
         let stop = || {

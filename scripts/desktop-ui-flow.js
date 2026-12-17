@@ -36,7 +36,7 @@
     const button = (name, exact = true) => until(() => [ ...document.querySelectorAll("button, [role=button], .crumb") ].find(b => shown(b) && named(b, name, exact)), `button ${name}`);
     const field = placeholder => until(() => [ ...document.querySelectorAll("input, textarea") ].find(e => shown(e) && e.placeholder === placeholder), `field ${placeholder}`);
     const query = selector => until(() => [ ...document.querySelectorAll(selector) ].find(shown), selector);
-    const text = t => until(() => document.body.innerText.includes(t), `text ${t}`);
+    const text = t => until(() => document.body.innerText.includes(t), t.startsWith("Value:") ? "revealed value" : `text ${t}`);
     const click = async name => (await button(name)).click();
     const fill = (e, v) => {
         e.focus();
@@ -132,6 +132,11 @@
         await action("ORIGINAL", "Move to Trash");
         await text("Example App/ALIAS");
         await click("Cancel");
+        await window.vault.deleteSecret("Shared source", "ORIGINAL", {}, [ "Example App/ALIAS" ]);
+        assert((await window.vault.trashLinks()).includes("Example App/ALIAS"), "Trash review lists aliases");
+        assert(await failure(window.vault.purgeSecret("Shared source", "ORIGINAL")), "permanent deletion requires review");
+        assert(await failure(window.vault.emptyTrash()), "emptying the Trash requires review");
+        await window.vault.restoreSecret("Shared source", "ORIGINAL");
         (await button("Projects", false)).click();
         (await button("Example App", false)).click();
         await until(() => card("ALIAS"), "returned to the project");

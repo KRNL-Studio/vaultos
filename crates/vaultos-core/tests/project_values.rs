@@ -521,6 +521,10 @@ fn old_question_marks_and_explicit_queries_round_trip() -> Test {
     assert_eq!(r.project, "Which?");
     assert_eq!(r.field, "question?");
     assert_eq!(r, SecretRef::parse(&r.to_uri())?);
+    let older = SecretRef::parse("vault://Which/KEY/field?tag=one")?;
+    assert_eq!(older.field, "field?tag=one");
+    assert_eq!(older.lookup, Lookup::default());
+    assert_eq!(older, SecretRef::parse(&older.to_uri())?);
     let r = SecretRef::parse("vault://Which%3F/KEY%3F?env=dev")?;
     assert_eq!(r.item, "KEY?");
     assert_eq!(r.lookup, Lookup::named("dev"));

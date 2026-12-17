@@ -261,7 +261,7 @@ const projectValues = (() => {
 
     async function reviewDelete(project, key, action) {
         const revision = renderVersion;
-        const names = await window.vault.linkedFrom(project, key || null);
+        const names = project ? await window.vault.linkedFrom(project, key || null) : await window.vault.trashLinks();
         if (revision !== renderVersion) return null;
         if (!names.length) return [];
         return new Promise(resolve => {

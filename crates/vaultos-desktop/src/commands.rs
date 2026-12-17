@@ -128,6 +128,7 @@ fn changes(channel: &str) -> bool {
         "projects"
             | "environments"
             | "compareEnvironments"
+            | "trashLinks"
             | "linkedFrom"
             | "linkSource"
             | "secrets"
@@ -551,8 +552,9 @@ async fn main_call(app: &Arc<App>, handle: &AppHandle, channel: &str, a: &Args) 
         "search" => search_items(app, a.get(0)).await,
         "trash" => items::trash(app).await,
         "restoreSecret" => items::restore(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "purgeSecret" => items::purge(app, a.str(0, "project")?, a.str(1, "key")?).await,
-        "emptyTrash" => items::empty_trash(app).await,
+        "trashLinks" => store(app, |s| Ok(json!(s.linked_from_trash(HUMAN)?))).await,
+        "purgeSecret" => items::purge(app, Some((a.str(0, "project")?, a.str(1, "key")?)), a.strings(2, "linked keys")?).await,
+        "emptyTrash" => items::purge(app, None, a.strings(0, "linked keys")?).await,
         "generate" => items::generate(a.get(0)),
         "generateSshKey" => items::generate_ssh_key(&a.str(0, "comment")?),
         "browsers" => {

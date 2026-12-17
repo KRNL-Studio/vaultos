@@ -22,15 +22,19 @@ pub(super) fn reviewed_links(
     key: Option<&str>,
     reviewed: &[String],
 ) -> Result<(), Error> {
-    if store.linked_from(project, key, HUMAN)? != reviewed {
-        return Err(Error::Conflict(
-            "The linked keys changed. Review them again before deleting.".into(),
-        ));
-    }
-    Ok(())
+    super::items::check_link_review(&store.linked_from(project, key, HUMAN)?, reviewed)
 }
 
 pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
+    let generation = app.generation();
+    let me = app.clone();
+    let check_window = move || {
+        if me.human_unlocked() && me.generation() == generation {
+            Ok(())
+        } else {
+            Err(Error::Locked)
+        }
+    };
     let project = a.str(0, "project")?;
     let command = match channel {
         "environments" => ProjectValues::List { project },
@@ -82,6 +86,7 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
             let reviewed = a.get(5).clone();
             app.gate("share a linked value between projects").await?;
             return store(app, move |s| {
+                check_window()?;
                 let destination = s
                     .find_project(&project)?
                     .ok_or_else(|| Error::NotFound("Project no longer exists".into()))?;
@@ -121,6 +126,7 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
             let reviewed = a.get(3).clone();
             app.gate("change an agent's environment access").await?;
             return store(app, move |s| {
+                check_window()?;
                 if json!(s.environments(&project)?) != reviewed {
                     return Err(Error::Conflict(
                         "The environments changed. Review access again.".into(),
@@ -142,6 +148,7 @@ pub(super) async fn call(app: &Arc<App>, channel: &str, a: &Args) -> Reply {
         _ => return Err("Unknown project action".into()),
     };
     store(app, move |s| {
+        check_window()?;
         Admin::ProjectValues(command).execute_for_owner(s, true)
     })
     .await

@@ -38,7 +38,12 @@ impl SecretRef {
         let rest = match rest.rsplit_once('?') {
             // Keep older references containing a literal question mark in a
             // project, key or field. A trailing query reserves the env syntax.
-            Some((path, query)) if query.contains('=') && !query.contains('/') => {
+            Some((path, query))
+                if !query.contains('/')
+                    && query
+                        .split('&')
+                        .any(|part| part.starts_with("env=") || part.starts_with("strict=")) =>
+            {
                 for part in query.split('&') {
                     match part.split_once('=') {
                         Some(("env", name)) if lookup.environment.is_none() => {

@@ -11,6 +11,44 @@ fn unavailable() -> Error {
 }
 
 impl State {
+    /// A device with the source alone sees only opaque destination IDs. Count
+    /// unmatched approvals too, without persisting a foreign key name. Scan the
+    /// projects only twice even when emptying the entire Trash.
+    fn link_warnings(&self, selected: impl Fn(&Project, &Item) -> bool) -> Vec<String> {
+        let mut targets = std::collections::HashSet::new();
+        let mut approvals = std::collections::HashSet::new();
+        for p in &self.projects {
+            for i in p.items.iter().filter(|i| selected(p, i)) {
+                targets.insert((&p.id, &i.id));
+                for s in &i.meta.shares {
+                    approvals.insert((&p.id, &i.id, &s.project_id, &s.item_id, &s.approval));
+                }
+            }
+        }
+        let mut names = Vec::new();
+        for p in &self.projects {
+            for i in &p.items {
+                if let Some(l) = i
+                    .meta
+                    .link
+                    .as_ref()
+                    .filter(|l| targets.contains(&(&l.project_id, &l.item_id)))
+                {
+                    approvals.remove(&(&l.project_id, &l.item_id, &p.id, &i.id, &l.approval));
+                    names.push(format!("{}/{}", p.meta.name, i.meta.key));
+                }
+            }
+        }
+        names.sort();
+        if !approvals.is_empty() {
+            names.push(format!(
+                "Link approvals without a matching alias on this device: {}",
+                approvals.len()
+            ));
+        }
+        names
+    }
+
     /// After a permanent purge, retire only the approval for that exact alias.
     /// Trashing the alias keeps its approval so restoring it is lossless.
     pub(super) fn retire_link(
@@ -258,38 +296,14 @@ impl Store {
         let id = key
             .map(|key| st.item(pi, key).map(|ii| &st.projects[pi].items[ii].id))
             .transpose()?;
-        // A device with the source alone sees only opaque destination ids. Warn
-        // about those approvals too, without persisting a foreign key name.
-        let mut approvals = st.projects[pi]
-            .items
-            .iter()
-            .filter(|i| id.is_none_or(|id| *id == i.id))
-            .flat_map(|i| {
-                i.meta
-                    .shares
-                    .iter()
-                    .map(|s| (&i.id, &s.project_id, &s.item_id, &s.approval))
-            })
-            .collect::<std::collections::HashSet<_>>();
-        let mut names = Vec::new();
-        for p in &st.projects {
-            for i in &p.items {
-                if let Some(l) = i.meta.link.as_ref().filter(|l| {
-                    l.project_id == st.projects[pi].id && id.is_none_or(|id| *id == l.item_id)
-                }) {
-                    approvals.remove(&(&l.item_id, &p.id, &i.id, &l.approval));
-                    names.push(format!("{}/{}", p.meta.name, i.meta.key));
-                }
-            }
-        }
-        names.sort();
-        if !approvals.is_empty() {
-            names.push(format!(
-                "Link approvals without a matching alias on this device: {}",
-                approvals.len()
-            ));
-        }
-        Ok(names)
+        Ok(st.link_warnings(|p, i| p.id == st.projects[pi].id && id.is_none_or(|id| *id == i.id)))
+    }
+
+    pub fn linked_from_trash(&self, actor: &str) -> Result<Vec<String>> {
+        forbidden_unless_human(actor, "Listing links")?;
+        Ok(self
+            .state()?
+            .link_warnings(|_, i| !i.meta.trashed_at.is_empty()))
     }
 
     /// Rename by stable identity, retaining overrides, source approvals and backlinks.

@@ -39,16 +39,43 @@ pub async fn restore(app: &Arc<App>, project: String, key: String) -> Reply {
     Ok(json!({ "ok": true, "key": key }))
 }
 
-pub async fn purge(app: &Arc<App>, project: String, key: String) -> Reply {
-    app.gate("delete an item permanently").await?;
-    let key = store(app, move |s| s.purge_item(&project, &key, HUMAN)).await?;
-    Ok(json!({ "ok": true, "key": key }))
+pub fn check_link_review(current: &[String], reviewed: &[String]) -> Result<(), Error> {
+    if current != reviewed {
+        return Err(Error::Conflict(
+            "The linked keys changed. Review them again before deleting.".into(),
+        ));
+    }
+    Ok(())
 }
 
-pub async fn empty_trash(app: &Arc<App>) -> Reply {
-    app.gate("empty the Trash").await?;
-    let n = store(app, |s| s.empty_trash(HUMAN)).await?;
-    Ok(json!({ "ok": true, "purged": n }))
+pub async fn purge(
+    app: &Arc<App>,
+    target: Option<(String, String)>,
+    reviewed: Vec<String>,
+) -> Reply {
+    let generation = app.generation();
+    app.gate(if target.is_some() {
+        "delete an item permanently"
+    } else {
+        "empty the Trash"
+    })
+    .await?;
+    let me = app.clone();
+    store(app, move |s| {
+        if !me.human_unlocked() || me.generation() != generation {
+            return Err(Error::Locked);
+        }
+        if let Some((project, key)) = target {
+            check_link_review(&s.linked_from(&project, Some(&key), HUMAN)?, &reviewed)?;
+            let key = s.purge_item(&project, &key, HUMAN)?;
+            Ok(json!({ "ok": true, "key": key }))
+        } else {
+            check_link_review(&s.linked_from_trash(HUMAN)?, &reviewed)?;
+            let n = s.empty_trash(HUMAN)?;
+            Ok(json!({ "ok": true, "purged": n }))
+        }
+    })
+    .await
 }
 
 /// A new Ed25519 SSH key for an item's value, with its public key and fingerprint. Nothing

@@ -465,7 +465,9 @@ async function renderTrash() {
                 return;
             }
             try {
-                await human("emptyTrash");
+                const reviewed = await projectValues.reviewDelete(null, null, "Empty Trash");
+                if (!reviewed) return;
+                await human("emptyTrash", reviewed);
                 render();
             } catch (e) {
                 err.textContent = cleanError(e);
@@ -500,8 +502,9 @@ async function renderTrash() {
                 return;
             }
             try {
-                if (!await projectValues.reviewDelete(project, item.key, "Delete for good")) return;
-                await human("purgeSecret", project, item.key);
+                const reviewed = await projectValues.reviewDelete(project, item.key, "Delete for good");
+                if (!reviewed) return;
+                await human("purgeSecret", project, item.key, reviewed);
                 render();
             } catch (e) {
                 err.textContent = cleanError(e);
