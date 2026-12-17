@@ -3036,6 +3036,8 @@ pub fn prune_backups(dir: &Path, now: i128) {
 mod role_tests;
 
 #[cfg(test)]
+mod control_model_tests;
+#[cfg(test)]
 mod delivery_tests;
 
 #[cfg(test)]
