@@ -24,7 +24,7 @@ ed25519-dalek = { version = "3", features = ["rand_core", "zeroize"] }
 hkdf = "0.13"
 hmac = "0.13"
 idna = "1"
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 # Passkeys: ES256 (ECDSA P-256) signing for the browser extension.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 percent-encoding = "2"

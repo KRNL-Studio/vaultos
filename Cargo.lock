@@ -5976,7 +5976,7 @@ dependencies = [
  "hmac 0.13.0",
  "idna",
  "libc",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "p256",
  "percent-encoding",
  "proptest",
